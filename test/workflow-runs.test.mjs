@@ -1,0 +1,445 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import { stripVTControlCharacters } from "node:util";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { registerWorkflows } from "../src/features/workflow/index.ts";
+import { listWorkflowRuns, openJournal } from "../src/features/workflow/journal.ts";
+
+async function setup(t, runAgent) {
+  const cwd = await mkdtemp(join(tmpdir(), "factorio-runs-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+  await mkdir(dir, { recursive: true });
+  const manager = SessionManager.inMemory(cwd);
+  const commands = new Map(), tools = new Map(), events = new Map();
+  const pi = {
+    registerCommand: (name, command) => commands.set(name, command),
+    registerTool: (tool) => tools.set(tool.name, tool),
+    appendEntry: (...args) => manager.appendCustomEntry(...args),
+    getAllTools: () => ctx.tools,
+    on(name, callback) { events.set(name, [...(events.get(name) ?? []), callback]); },
+  };
+  registerWorkflows(pi, runAgent);
+  const holder = { renders: 0, opened: 0 };
+  const ctx = {
+    cwd, sessionManager: manager, mode: "tui", hasUI: true, tools: [],
+    isIdle: () => false, isProjectTrusted: () => true,
+    ui: {
+      select: async () => "Run workflow",
+      setWidget() {},
+      notify: (...args) => { holder.notification = args; },
+      custom: (factory, options) => new Promise((resolve) => {
+        holder.opened++;
+        assert.equal(options.overlay, true);
+        const keys = { matches: (input, key) => ({ up: "\x1b[A", down: "\x1b[B", confirm: "\r", cancel: "\x1b" })[key.split(".").at(-1)] === input };
+        holder.component = factory({ terminal: { rows: 40 }, requestRender: () => { holder.renders++; } }, { fg: (_c, s) => s, bg: (_c, s) => s }, keys, () => {
+          holder.component?.dispose?.();
+          resolve();
+        });
+      }),
+    },
+  };
+  const show = (overrides = {}) => commands.get("workflow-runs").handler("", { ...ctx, ...overrides });
+  const text = () => holder.component.render(90).map((line) => stripVTControlCharacters(line).trimEnd()).join("\n");
+  const key = (data) => holder.component.handleInput(data);
+  const record = (name) => openJournal(pi, ctx, name, "", undefined, false);
+  const run = () => tools.get("workflow_run").execute("workflow", { name: "live" }, undefined, undefined, ctx);
+  const shutdown = () => { for (const handler of events.get("session_shutdown")) handler({}, ctx); };
+  const save = (body, tools = ["read", "subagent"]) => writeFile(join(dir, "live.js"), `export const meta = { name: "Live", description: "test", phases: ["Gather", "Review"], tools: ${JSON.stringify(tools)} };\n${body}`);
+  return { ctx, manager, show, key, text, record, holder, run, shutdown, save, commands };
+}
+
+test("workflow-runs lists only workflow entries on the current branch and supports detail navigation", async (t) => {
+  const h = await setup(t);
+  assert.ok(!h.commands.has("workflow-history"));
+  h.manager.appendCustomEntry("subagent-run", { name: "STANDALONE" });
+  const first = h.record("older");
+  await assert.rejects(first.dispatch(() => { throw new Error("private input"); })({ sequence: 1, name: "read", phase: "確認" }, new AbortController().signal));
+  first.finish("failed", "Activity failed.");
+  const leaf = h.manager.getLeafId();
+  h.record("other-branch").finish("completed", "");
+  h.manager.branch(leaf);
+  h.record("latest").finish("cancelled", "");
+  const open = h.show();
+  assert.match(h.text(), /› cancelled — latest[\s\S]*failed — older/);
+  assert.doesNotMatch(h.text(), /STANDALONE|other-branch/);
+  h.key("\x1b[B"); h.key("\r");
+  assert.match(h.text(), /older — failed[\s\S]*Run ID: [a-f0-9-]{36}[\s\S]*#1 read — failed · 確認/);
+  assert.doesNotMatch(h.text(), /private input/);
+  for (const width of [12, 24, 60]) assert.ok(h.holder.component.render(width).every((line) => visibleWidth(line) <= width));
+  h.key("\x1b[D");
+  assert.match(h.text(), /› failed — older/);
+  await h.show(); // Does not create another overlay.
+  assert.equal(h.holder.opened, 1);
+  h.key("\x1b");
+  await open;
+});
+
+test("active detail follows phase, pending activity and final status without polling or cancellation", async (t) => {
+  const h = await setup(t);
+  let dispatches = 0;
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const started = [Promise.withResolvers(), Promise.withResolvers()];
+  h.ctx.executeTool = async () => {
+    const i = dispatches++;
+    started[i].resolve();
+    return await [first.promise, second.promise][i];
+  };
+  await h.save(`phase("Gather"); await activity("read", { path: "private path" });\nphase("Review"); await activity("subagent", { agent: "PRIVATE_AGENT", task: "PRIVATE_TASK" });`);
+  const run = h.run();
+  await started[0].promise;
+  const open = h.show();
+  assert.match(h.text(), /live — running[\s\S]*Current phase: Gather[\s\S]*#1 read — running/);
+  const renders = h.holder.renders;
+  first.resolve({ result: { content: [{ type: "text", text: "PRIVATE_PAYLOAD" }] }, isError: false });
+  await started[1].promise;
+  await Promise.resolve();
+  assert.ok(h.holder.renders > renders);
+  assert.match(h.text(), /Current phase: Review[\s\S]*#2 subagent — running · Review[\s\S]*#1 read — completed/);
+  second.resolve({ result: { content: [] }, isError: false });
+  assert.equal((await run).details.status, "completed");
+  assert.match(h.text(), /live — completed[\s\S]*#2 subagent — completed/);
+  assert.doesNotMatch(h.text(), /PRIVATE|private path|interrupted/);
+  h.key("\x1b[D");
+  assert.match(h.text(), /› completed — live/);
+  h.key("\x1b");
+  await open;
+});
+
+test("lists workflow agents in submission order and inspects one across out-of-order updates", { timeout: 5_000 }, async (t) => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), started = Promise.withResolvers();
+  let launched = 0;
+  const h = await setup(t, ({ task }) => {
+    if (++launched === 16) started.resolve();
+    return task.endsWith("0") ? first.promise : second.promise;
+  });
+  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
+  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nPRIVATE INSTRUCTIONS\n");
+  await h.save(`await Promise.all(Array.from({length:17}, (_, i) => activity("agent", { key: "item-" + i, agent: "reviewer", task: "PRIVATE TASK " + i })));`, ["agent"]);
+  const run = h.run();
+  await started.promise;
+  const open = h.show();
+  t.after(async () => { first.resolve({ status: "completed", text: "done" }); second.resolve({ status: "completed", text: "done" }); h.shutdown(); await Promise.all([run, open]); });
+  assert.match(h.text(), /17 agents.*1 queued.*16 running/);
+  h.key("\r");
+  assert.match(h.text(), /item-0 — running[\s\S]*item-1 — running/);
+  h.key("\x1b[B"); h.key("\r");
+  assert.match(h.text(), /Agent: item-1[\s\S]*Status: running[\s\S]*Elapsed: /);
+  const before = h.holder.renders;
+  second.resolve({ status: "failed", text: "PRIVATE ERROR\x1b[31m" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(h.holder.renders > before);
+  assert.match(h.text(), /Agent: item-1[\s\S]*Status: failed[\s\S]*Agent attempt failed\./);
+  assert.doesNotMatch(h.text(), /PRIVATE/);
+  h.key("\x1b[D");
+  assert.match(h.text(), /item-0 — running[\s\S]*› item-1 — failed/);
+  h.key("\x1b[6~"); h.key("\r");
+  assert.match(h.text(), /Agent: item-16/);
+  first.resolve({ status: "completed", text: "PRIVATE OUTPUT" });
+  assert.equal((await run).details.status, "completed");
+  assert.match(h.text(), /Agent: item-16[\s\S]*Status: failed/);
+  h.key("\x1b"); await open;
+  const reopened = h.show();
+  h.key("\r"); h.key("\r");
+  assert.match(h.text(), /item-0 — completed[\s\S]*item-1 — failed/);
+  assert.doesNotMatch(h.text(), /PRIVATE/);
+  h.key("\x1b"); await reopened;
+});
+
+test("groups agents by phase, skips headings, and filters live and historical rows", { timeout: 5_000 }, async (t) => {
+  const hold = Promise.withResolvers(), launched = Promise.withResolvers();
+  let count = 0;
+  const h = await setup(t, ({ task }) => {
+    if (++count === 4) launched.resolve();
+    if (task === "Hold") return hold.promise;
+    return Promise.resolve({ status: task === "Fail" ? "failed" : "completed", text: "Result" });
+  });
+  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
+  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
+  await h.save(`
+    const submit = (key, task) => activity("agent", { key, task, agent: "reviewer" });
+    const unphased = submit("unphased", "Done");
+    phase("Gather"); const first = submit("first", "Done");
+    phase("Review"); const running = submit("pending", "Hold");
+    phase("Gather"); const last = submit("last", "Fail");
+    await Promise.all([unphased, first, running, last]);`, ["agent"]);
+  const run = h.run();
+  await launched.promise;
+  await tick();
+  const panel = h.show();
+  t.after(async () => {
+    hold.resolve({ status: "completed", text: "Result" });
+    h.shutdown();
+    await Promise.all([run, panel]);
+  });
+  h.key("\r");
+  assert.match(h.text(), /agents · all[\s\S]*No phase \(1\)[\s\S]*unphased — completed[\s\S]*Gather \(2\)[\s\S]*first — completed[\s\S]*last — failed[\s\S]*Review \(1\)[\s\S]*pending — running/);
+  h.key("\x1b[B"); h.key("\r");
+  assert.match(h.text(), /Agent: first[\s\S]*Phase: Gather/);
+  h.key("\x1b[D"); h.key("f");
+  assert.match(h.text(), /agents · running[\s\S]*Review \(1\)[\s\S]*› pending — running/);
+  assert.doesNotMatch(h.text(), /Gather|unphased|last —/);
+  h.key("\r");
+  hold.resolve({ status: "completed", text: "Result" });
+  assert.equal((await run).details.status, "completed");
+  assert.match(h.text(), /Agent: pending[\s\S]*Phase: Review[\s\S]*Status: completed/);
+  h.key("\x1b[D");
+  assert.match(h.text(), /No agents match this filter/);
+  h.key("\r"); // An empty filter does not open a hidden agent.
+  assert.match(h.text(), /No agents match this filter/);
+  h.key("f");
+  assert.match(h.text(), /agents · completed/);
+  assert.doesNotMatch(h.text(), /last — failed/);
+  h.key("f");
+  assert.match(h.text(), /agents · failed[\s\S]*Gather \(1\)[\s\S]*› last — failed/);
+  h.key("\x1b"); await panel;
+  const reopened = h.show();
+  h.key("\r"); h.key("\r");
+  assert.match(h.text(), /Gather \(2\)[\s\S]*last — failed[\s\S]*Review \(1\)[\s\S]*pending — completed/);
+  h.key("\x1b"); await reopened;
+});
+
+test("opt-in terminal preview shows bounded task, tool names and output without adding records", { timeout: 5_000 }, async (t) => {
+  const started = Promise.withResolvers(), stop = Promise.withResolvers();
+  const h = await setup(t, async (options) => { started.resolve(options); return stop.promise; });
+  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
+  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\ntools: [read]\n---\nPRIVATE INSTRUCTIONS\n");
+  await h.save(`await activity("agent", { key: "inspect", agent: "reviewer", task: "VIEW TASK\\x1b[31m\\u202e" });`, ["agent"]);
+  const run = h.run();
+  const { parentTools, localTools, onToolStart } = await Promise.race([started.promise, run.then((result) => assert.fail(result.content[0].text))]);
+  assert.deepEqual(parentTools, []);
+  assert.deepEqual(localTools, ["read"]);
+  const panel = h.show();
+  t.after(async () => { stop.resolve({ status: "completed", text: "done" }); h.shutdown(); await Promise.all([run, panel]); });
+  h.key("\r"); h.key("\r");
+  assert.doesNotMatch(h.text(), /VIEW TASK|Recent tool calls/);
+  h.key("v");
+  assert.match(h.text(), /Task prompt\s+VIEW TASK/);
+  for (let i = 0; i < 9; i++) onToolStart("read");
+  await tick();
+  assert.equal(h.text().split("\n").filter((line) => line.trim() === "read").length, 8);
+  stop.resolve({ status: "completed", text: "VIEW OUTPUT\n" + "x".repeat(2_000) });
+  assert.equal((await run).details.status, "completed");
+  h.key("\x1b[6~");
+  assert.match(h.text(), /Result preview\s+VIEW OUTPUT/);
+  h.key("\x1b[6~");
+  assert.match(h.text(), /preview truncated/);
+  assert.doesNotMatch(h.text(), /PRIVATE ARG|PRIVATE INSTRUCTIONS|\u202e/);
+  h.key("v");
+  assert.doesNotMatch(h.text(), /VIEW OUTPUT|VIEW TASK/);
+  assert.doesNotMatch(JSON.stringify(h.manager.getEntries()), /VIEW OUTPUT|VIEW TASK|PRIVATE ARG/);
+  h.key("\x1b"); await panel;
+});
+
+test("stall warnings follow live model progress, not tools, recovery, or the journal", { timeout: 5_000 }, async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  let attempts = 0;
+  const h = await setup(t, (options) => { attempts++; started.resolve(options); return result.promise; });
+  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
+  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
+  await h.save(`await activity("agent", { key: "review", agent: "reviewer", task: "Review" });`, ["agent"]);
+  const run = h.run();
+  const child = await started.promise;
+  const panel = h.show();
+  t.after(async () => { result.resolve({ status: "completed", text: "done" }); h.shutdown(); await Promise.all([run, panel]); });
+  const noWarning = () => assert.doesNotMatch(h.text(), /Possible stall/i);
+
+  now = 301_000;
+  noWarning(); // Startup or an uninstrumented runner is not a model wait.
+  child.onActivity("model");
+  await tick();
+  now += 299_999;
+  noWarning();
+  child.onActivity("model"); // Streaming delta resets the deadline.
+  now += 299_999;
+  noWarning();
+  now++;
+  assert.match(h.text(), /Possible stall: 1 agent has shown no model activity/);
+  h.key("\r");
+  assert.match(h.text(), /review — possible stall/);
+  h.key("\r");
+  assert.match(h.text(), /Status: running[\s\S]*Possible stall/);
+  assert.equal(child.signal.aborted, false);
+  assert.equal(attempts, 1);
+
+  child.onActivity("tool");
+  await tick();
+  now += 600_000;
+  noWarning();
+  assert.match(h.text(), /Waiting on a tool or approval/);
+  child.onActivity("recovery");
+  await tick();
+  now += 600_000;
+  noWarning();
+  assert.match(h.text(), /Waiting for Pi retry or context compaction/);
+  child.onActivity("model");
+  await tick();
+  noWarning();
+  now += 300_000;
+  assert.match(h.text(), /Possible stall/);
+  child.onActivity("idle");
+  await tick();
+  noWarning();
+  result.resolve({ status: "completed", text: "done" });
+  assert.equal((await run).details.status, "completed");
+  child.onActivity("model"); // Late callbacks cannot revive a settled attempt.
+  await tick();
+  now += 600_000;
+  noWarning();
+  assert.match(h.text(), /Status: completed/);
+  assert.equal(attempts, 1);
+  assert.doesNotMatch(JSON.stringify(h.manager.getEntries()), /Possible stall|Waiting on a tool|Waiting for Pi retry/);
+  h.key("\x1b");
+  await panel;
+});
+
+test("historical checkpoints show elapsed and unknown outcomes without exposing recorded values", async (t) => {
+  const h = await setup(t);
+  const run = h.record("interrupted");
+  const append = (at, record) => h.manager.appendCustomEntry("factorio.workflow.v1", { session: h.manager.getSessionId(), id: run.id, at, kind: "agent", record });
+  const start = (key) => ({ kind: "start", attempt: 1, key, phase: "Gather\x1b[31m\u202e", fingerprint: "a".repeat(64) });
+  const settle = (key, payload) => ({ kind: "settled", attempt: 1, key, payload });
+  append(1_000, start("missing"));
+  append(1_000, start("done"));
+  append(1_000, start("malformed"));
+  append(3_000, settle("done", '{"status":"completed","value":"PRIVATE OUTPUT"}'));
+  append(4_000, settle("malformed", 'PRIVATE INVALID PAYLOAD'));
+  assert.equal(listWorkflowRuns(h.ctx)[0].status, "interrupted");
+  const open = h.show();
+  h.key("\r"); h.key("\r");
+  assert.match(h.text(), /Gather\s*\(3\)[\s\S]*missing — unknown · —[\s\S]*done — completed · 2s[\s\S]*malformed — unknown/);
+  assert.doesNotMatch(h.text(), /\u202e/);
+  h.key("\r");
+  assert.match(h.text(), /Status: unknown[\s\S]*not confirmed/);
+  assert.doesNotMatch(h.text(), /PRIVATE|aaaaaa/);
+  h.key("\x1b[D"); h.key("\x1b[B"); h.key("\r"); h.key("v");
+  // This synthetic journal is not recoverable; stray records do not grant access to values.
+  assert.match(h.text(), /Result preview\s+Not available\./);
+  assert.doesNotMatch(h.text(), /PRIVATE OUTPUT/);
+  h.key("\x1b"); await open;
+});
+
+test("pause holds a later Pi tool; stop is confirmed and releases the paused run", { timeout: 5_000 }, async (t) => {
+  const h = await setup(t);
+  const first = Promise.withResolvers(), firstStarted = Promise.withResolvers(), secondStarted = Promise.withResolvers();
+  let launches = 0;
+  h.ctx.executeTool = async (_tool, _args, { signal }) => {
+    if (++launches === 1) { firstStarted.resolve(signal); await first.promise; }
+    else secondStarted.resolve();
+    return { result: { content: [] }, isError: false };
+  };
+  await h.save('await activity("read", {}); await activity("read", {});', ["read"]);
+  const run = h.run();
+  const firstSignal = await firstStarted.promise;
+  const open = h.show();
+  t.after(async () => { first.resolve(); h.shutdown(); await Promise.all([run, open]); });
+  assert.match(h.text(), /p Pause run/);
+  h.key("p");
+  await tick();
+  assert.match(h.text(), /live — paused[\s\S]*p Resume run/);
+  first.resolve();
+  await tick();
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(launches, 1);
+  h.key("x");
+  assert.match(h.text(), /Stop the workflow\?/);
+  h.key("\x1b");
+  assert.match(h.text(), /live — paused/);
+  h.key("p");
+  await secondStarted.promise;
+  assert.equal((await run).details.status, "completed");
+  assert.doesNotMatch(h.text(), /Stop run/);
+  h.key("\x1b");
+  await open;
+});
+
+test("whole-run stop aborts a running Pi tool and does not admit work held by pause", { timeout: 5_000 }, async (t) => {
+  const h = await setup(t);
+  const started = Promise.withResolvers(), aborted = Promise.withResolvers(), release = Promise.withResolvers();
+  let launches = 0;
+  h.ctx.executeTool = async (_tool, _args, { signal }) => {
+    launches++;
+    signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    started.resolve();
+    await release.promise;
+    return { result: { content: [] }, isError: false };
+  };
+  await h.save('await activity("read", {}); await activity("read", {});', ["read"]);
+  const run = h.run();
+  await started.promise;
+  const open = h.show();
+  t.after(async () => { release.resolve(); h.shutdown(); await Promise.all([run, open]); });
+  h.key("p"); h.key("x"); h.key("\r");
+  await aborted.promise;
+  await tick();
+  assert.match(h.text(), /live — stopping/);
+  release.resolve();
+  assert.equal((await run).details.status, "cancelled");
+  assert.equal(launches, 1);
+  h.key("\x1b"); await open;
+});
+
+test("agent controls require confirmation, show attempts, and never affect a sibling or historical row", { timeout: 5_000 }, async (t) => {
+  const launches = [];
+  const started = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  const exits = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  const h = await setup(t, ({ task, signal }) => {
+    const index = launches.length;
+    launches.push({ task, signal });
+    started[index].resolve();
+    return exits[index].promise;
+  });
+  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
+  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nInstructions\n");
+  await h.save('return await Promise.all([activity("agent", {key:"first", agent:"reviewer", task:"ONE"}), activity("agent", {key:"second", agent:"reviewer", task:"TWO"})]);', ["agent"]);
+  const run = h.run();
+  await started[1].promise;
+  const open = h.show();
+  t.after(async () => { for (const exit of exits) exit.resolve({ status: "completed", text: "Done" }); h.shutdown(); await Promise.all([run, open]); });
+  h.key("\r"); h.key("\r");
+  h.key("r");
+  assert.match(h.text(), /Restart first \(attempt 1\)\?[\s\S]*may repeat side effects/);
+  assert.equal(launches[0].signal.aborted, false);
+  h.key("\x1b"); assert.match(h.text(), /Attempt: 1/);
+  h.key("r"); h.key("\r");
+  assert.equal(launches[0].signal.aborted, true);
+  assert.equal(launches[1].signal.aborted, false);
+  await tick();
+  assert.match(h.text(), /Status: restarting/);
+  assert.equal(launches.length, 2);
+  exits[0].resolve({ status: "completed", text: "Stale" });
+  await started[2].promise;
+  await tick();
+  assert.match(h.text(), /Agent: first[\s\S]*Status: running[\s\S]*Attempt: 2/);
+  h.key("x"); h.key("\r");
+  assert.equal(launches[2].signal.aborted, true);
+  assert.equal(launches[1].signal.aborted, false);
+  exits[2].resolve({ status: "completed", text: "Too late" });
+  exits[1].resolve({ status: "completed", text: "Sibling" });
+  assert.equal((await run).details.status, "completed");
+  assert.match(h.text(), /Status: cancelled[\s\S]*Attempt: 2/);
+  h.key("r"); h.key("\r");
+  assert.equal(launches.length, 3);
+  h.key("\x1b"); await open;
+});
+
+test("shows an empty state, skips non-TUI sessions and closes on shutdown", async (t) => {
+  const h = await setup(t);
+  await h.show({ mode: "rpc" });
+  assert.equal(h.holder.opened, 0);
+  assert.match(h.holder.notification[0], /terminal UI/);
+  const open = h.show();
+  assert.match(h.text(), /No workflow runs/);
+  h.shutdown();
+  await open;
+  await h.show();
+  assert.equal(h.holder.opened, 1);
+});

@@ -1,0 +1,1294 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { registerSubagents } from "../src/features/subagents/index.ts";
+import { createRunner } from "../src/features/subagents/runner.ts";
+import { registerWorkflows } from "../src/features/workflow/index.ts";
+import { listWorkflowRuns, openJournal } from "../src/features/workflow/journal.ts";
+import { createPiToolDispatcher, PiToolActivityError } from "../src/features/workflow/pi-tools.ts";
+import { compileWorkflow } from "../src/features/workflow/script.ts";
+import activate from "../src/index.ts";
+
+const workflow = compileWorkflow(`export const meta = { name: "fixture", description: "Exercise Pi tools" };
+return await activity(args.tool, args.input);`);
+
+async function startSession(t, configure, { call, prepare, uiContext, tools, createSessionManager, directory } = {}) {
+  const cwd = directory ?? await mkdtemp(join(tmpdir(), "factorio-workflow-pi-"));
+  const settingsManager = SettingsManager.inMemory();
+  const agentDir = join(cwd, "config");
+  const errors = [];
+  let session;
+  t.after(async () => {
+    session?.dispose();
+    if (!directory) await rm(cwd, { recursive: true, force: true });
+  });
+  const loader = new DefaultResourceLoader({
+    cwd, agentDir, settingsManager,
+    noExtensions: true, noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true,
+    extensionFactories: [(pi) => {
+      pi.registerProvider("workflow-fixture", {
+        api: "workflow-fixture-api", apiKey: "fixture-only", baseUrl: "http://127.0.0.1",
+        models: [{ id: "fixture", contextWindow: 16_000, maxTokens: 1024 }],
+        streamSimple(model, context) {
+          const stream = createAssistantMessageEventStream();
+          const reply = context.messages.at(-1).role === "toolResult";
+          const message = {
+            role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+            usage: { input: 0, output: 0, totalTokens: 0, cacheRead: 0, cacheWrite: 0, cost: { input: 0, output: 0, total: 0, cacheRead: 0, cacheWrite: 0 } },
+            content: reply ? [{ type: "text", text: "Done" }] : [{ type: "toolCall", id: "workflow_call", name: "workflow_fixture", arguments: {}, ...call }],
+            stopReason: reply ? "stop" : "toolUse",
+          };
+          stream.push({ type: "done", reason: message.stopReason, message });
+          stream.end();
+          return stream;
+        },
+      });
+      configure(pi);
+    }],
+  });
+  await writeFile(join(cwd, "fixture.txt"), "PI READ RESULT\n");
+  await prepare?.(cwd);
+  await loader.reload();
+  ({ session } = await createAgentSession({
+    cwd, agentDir, settingsManager, resourceLoader: loader,
+    sessionManager: await createSessionManager?.(cwd) ?? SessionManager.inMemory(cwd), tools: tools ?? ["read", call?.name ?? "workflow_fixture", "fixture_slow"],
+  }));
+  await session.bindExtensions({ onError: (error) => errors.push(error), uiContext, mode: uiContext ? "tui" : "print" });
+  const model = session.modelRuntime.getModel("workflow-fixture", "fixture");
+  assert.ok(model, "the in-memory provider registered");
+  await session.setModel(model);
+  return { session, errors };
+}
+
+function registerWorkflowFixture(pi, execute) {
+  pi.registerTool({
+    name: "workflow_fixture", label: "Workflow fixture", description: "Run a fixed test script", parameters: Type.Object({}),
+    execute,
+  });
+}
+
+const emptyResult = { content: [{ type: "text", text: "Fixture finished" }], details: {} };
+
+test("the saved launcher receives Pi approval and uses the nested tool policy", { timeout: 10_000 }, async (t) => {
+  const checks = [];
+  const widgets = [];
+  let choice = "Cancel";
+  const { session, errors } = await startSession(t, (pi) => {
+    activate(pi);
+    pi.on("tool_call", (event) => {
+      if (event.toolName === "read") {
+        checks.push([event.parentToolCallId, event.input.path]);
+        if (event.input.path === "blocked.txt") return { block: true, reason: "Nested policy blocked this read" };
+      }
+    });
+  }, {
+    call: { name: "workflow_run", arguments: { name: "review", args: { path: "fixture.txt" } } },
+    async prepare(cwd) {
+      const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "review.js"), `export const meta = { name: "review", description: "Read a fixture", phases: ["Read", "Check", "Unused"] };
+phase("Read");
+const result = await activity("read", { path: args.path });
+phase("Check");
+try { await activity("read", { path: "blocked.txt" }); } catch (error) { return result.content[0].text + error.message; }
+throw new Error("Expected a policy block");`);
+    },
+    uiContext: {
+      setWidget(key, lines) { widgets.push([key, lines]); },
+      async select(title, choices, opts) {
+        assert.match(title, /\.pi\/extensions\/pi-factorio\/workflows\/review\.js/);
+        assert.deepEqual(choices, ["Cancel", "Run workflow"]);
+        assert.equal(opts.blockedKind, "permission");
+        return choice;
+      },
+    },
+  });
+  await session.prompt("Run saved workflow review, but decline the first approval");
+  const latestResult = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(latestResult().toolName, "workflow_run");
+  assert.match(latestResult().content[0].text, /cancelled/i);
+  assert.deepEqual(checks, []);
+  assert.deepEqual(widgets, []);
+  choice = "Run workflow";
+  await session.prompt("Run saved workflow review again");
+  assert.match(latestResult().content[0].text, /PI READ RESULT/);
+  assert.match(latestResult().content[0].text, /Nested policy blocked this read/);
+  assert.deepEqual(checks, [["workflow_call", "fixture.txt"], ["workflow_call", "blocked.txt"]]);
+  assert.deepEqual(widgets.map(([, rows]) => rows), [
+    ["Workflow review — Running", "  · Read", "  · Check", "  · Unused"],
+    ["Workflow review — Running", "  › Read", "  · Check", "  · Unused"],
+    ["Workflow review — Running", "  ✓ Read", "  › Check", "  · Unused"],
+    ["Workflow review — Completed", "  ✓ Read", "  ✓ Check", "  – Unused"],
+  ]);
+  choice = "Cancel";
+  await session.prompt("Decline the next attempt");
+  assert.deepEqual(widgets.at(-1), ["factorio.workflow.progress", undefined]);
+  assert.deepEqual(errors, []);
+});
+
+test("an inline workflow uses real Pi read and honors the nested policy after source approval", { timeout: 15_000 }, async (t) => {
+  const seen = [];
+  let proceed = false;
+  let review = 0;
+  const source = `export const meta = { name: "inline", description: "Read fixture", isolated: true, tools: ["read"], phases: ["Read"] };
+phase("Read");
+const result = await activity("read", { path: args.path });
+try { await activity("read", { path: "blocked.txt" }); } catch (error) {
+  return result.content[0].text + error.message + ":" + typeof process;
+}
+throw new Error("Expected the policy to block the read");`;
+  const { session, errors } = await startSession(t, (pi) => {
+    activate(pi);
+    pi.on("tool_call", ({ toolName, parentToolCallId, input }) => {
+      if (toolName !== "read") return;
+      seen.push([parentToolCallId, input.path]);
+      if (input.path === "blocked.txt") return { block: true, reason: "Blocked by Pi policy" };
+    });
+  }, {
+    call: { name: "workflow_run", arguments: { source, args: { path: "fixture.txt" } } },
+    uiContext: {
+      setWidget() {},
+      async custom(factory) {
+        review++;
+        let decision;
+        const component = factory({ terminal: { rows: 40 }, requestRender() {} }, { fg: (_, text) => text },
+          { matches: (key, name) => key === name }, (value) => { decision = value; });
+        assert.match(component.render(240).join("\n"), /Expected the policy/);
+        component.handleInput(proceed ? "tui.select.confirm" : "tui.select.cancel");
+        component.dispose();
+        return decision;
+      },
+      async select(title, choices) {
+        assert.match(title, /Source SHA-256: [0-9a-f]{64}/);
+        assert.match(title, /Pi activity grants: read/);
+        return choices[1];
+      },
+    },
+  });
+  const latest = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await session.prompt("Run an inline read workflow and decline source review");
+  assert.equal(latest().details.status, "cancelled");
+  assert.deepEqual(seen, []);
+  proceed = true;
+  await session.prompt("Run the same inline read workflow and approve it");
+  assert.equal(latest().details.status, "completed");
+  assert.ok(latest().details.draftId);
+  assert.match(latest().content[0].text, /PI READ RESULT\s+Pi tool "read" failed: Blocked by Pi policy:undefined/);
+  assert.deepEqual(seen, [["workflow_call", "fixture.txt"], ["workflow_call", "blocked.txt"]]);
+  assert.equal(review, 2);
+  assert.deepEqual(errors, []);
+});
+
+test("a reopened Pi session resumes a checkpoint without repeating Bash side effects", { timeout: 10_000 }, async (t) => {
+  const source = `export const meta = { name: "recover", description: "Recover a check", recoverable: true, tools: ["bash"] };
+const first = await activity("bash", { command: "printf FIRST" });
+const second = await activity("bash", { command: "printf SECOND" });
+return first.content[0].text + " / " + second.content[0].text;`;
+  const call = { name: "workflow_run", arguments: { name: "recover" } };
+  const dispatched = [];
+  let runId;
+  const { session, errors } = await startSession(t, (pi) => {
+    activate(pi);
+    pi.on("tool_call", ({ toolName, input }) => {
+      if (toolName === "bash") dispatched.push(input.command);
+    });
+  }, {
+    call, tools: ["workflow_run", "bash"],
+    async prepare(cwd) {
+      const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "recover.js"), source);
+    },
+    async createSessionManager(cwd) {
+      const manager = SessionManager.create(cwd, cwd);
+      manager.appendMessage({ role: "user", content: "Previous run", timestamp: Date.now() });
+      const run = openJournal({ appendEntry: (...a) => manager.appendCustomEntry(...a) }, { sessionManager: manager }, "recover", source, undefined, true);
+      // Seed a durable checkpoint as if the previous Pi exited between activities.
+      await run.dispatch(() => ({ content: [{ type: "text", text: "RECORDED FIRST" }] }))({ sequence: 1, name: "bash", input: { command: "printf FIRST" } }, new AbortController().signal);
+      run.release();
+      runId = run.id;
+      const reopened = SessionManager.open(manager.getSessionFile());
+      assert.equal(listWorkflowRuns({ sessionManager: reopened })[0].status, "interrupted");
+      return reopened;
+    },
+    uiContext: { setWidget() {}, async select(title, choices) {
+      assert.match(title, /Recorded outcomes will be reused if they still match/);
+      assert.deepEqual(choices, ["Cancel", "Resume workflow"]);
+      return "Resume workflow";
+    } },
+  });
+  call.arguments.resumeId = runId;
+  await session.prompt("Resume the interrupted workflow using its run ID");
+  const result = session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.match(result.content[0].text, /RECORDED FIRST \/ SECOND/);
+  assert.equal(result.details.resumed, true);
+  assert.equal(result.details.runId, runId);
+  assert.deepEqual(dispatched, ["printf SECOND"]);
+  assert.deepEqual(errors, []);
+});
+
+test("an approved recoverable inline draft resumes by ID in a reopened Pi session", { timeout: 15_000 }, async (t) => {
+  const source = `export const meta = { name: "inline-recovery", description: "Two reads", isolated: true, recoverable: true, tools: ["read"] };
+const first = await activity("read", { path: args.first });
+const second = await activity("read", { path: args.second });
+return first.content[0].text.trim() + " / " + second.content[0].text.trim();`;
+  const args = { first: "before.txt", second: "fixture.txt" };
+  const directory = await mkdtemp(join(tmpdir(), "factorio-inline-recovery-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let manager, runId, interruptedFile, unknownFile;
+  const seen = [];
+  const configure = (pi) => {
+    activate(pi);
+    pi.on("tool_call", async ({ toolName, input }) => {
+      if (toolName !== "read") return;
+      seen.push(input.path);
+      if (interruptedFile || input.path !== args.second) return;
+      // Snapshot the actual durable journal just before the second read. At
+      // this hook its start is already recorded, so omit only that final start.
+      interruptedFile = join(directory, "interrupted.jsonl");
+      const lines = (await readFile(manager.getSessionFile(), "utf8")).trimEnd().split("\n");
+      const entries = lines.map(JSON.parse);
+      const start = entries.find((e) => e.customType === "factorio.workflow.v1" && e.data.kind === "start");
+      assert.deepEqual(start.data.inline, { source, argsJson: JSON.stringify(args), cwd: directory });
+      runId = start.data.id;
+      const boundary = entries.findIndex((e) => e.customType === "factorio.workflow.v1" && e.data.kind === "activity" && e.data.sequence === 2);
+      assert.ok(boundary > 0);
+      await writeFile(interruptedFile, `${lines.slice(0, boundary).join("\n")}\n`);
+      unknownFile = join(directory, "unknown.jsonl");
+      await writeFile(unknownFile, `${lines.slice(0, boundary + 1).join("\n")}\n`);
+    });
+  };
+  const first = await startSession(t, configure, {
+    directory, call: { name: "workflow_run", arguments: { source, args } },
+    async prepare(cwd) { await writeFile(join(cwd, "before.txt"), "CONFIRMED BEFORE\n"); },
+    createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
+    uiContext: {
+      setWidget() {},
+      async custom(factory) {
+        let decision;
+        const view = factory({ terminal: { rows: 40 }, requestRender() {} }, { fg: (_, text) => text },
+          { matches: (key, name) => key === name }, (value) => { decision = value; });
+        view.render(240);
+        view.handleInput("tui.select.confirm");
+        view.dispose();
+        return decision;
+      },
+      async select(title) { assert.match(title, /Recovery saves this source, args/); return "Run workflow"; },
+    },
+  });
+  await first.session.prompt("Run this recoverable inline workflow.");
+  const latest = (s) => s.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(latest(first.session).details.status, "completed", latest(first.session).content[0].text);
+  assert.deepEqual(first.errors, []);
+  await writeFile(join(directory, "before.txt"), "CHANGED SINCE FIRST READ\n");
+  const call = { name: "workflow_run", arguments: { resumeId: runId, args: { first: "changed" } } };
+  let approvals = 0;
+  const reopened = await startSession(t, configure, {
+    directory, call, createSessionManager: () => SessionManager.open(interruptedFile),
+    uiContext: {
+      setWidget() {},
+      async custom() { assert.fail("must not re-review the already approved exact source"); },
+      async select(title, choices) {
+        approvals++;
+        assert.match(title, /Resume inline workflow inline-recovery/);
+        assert.match(title, /Recorded outcomes will be reused/);
+        assert.deepEqual(choices, ["Cancel", "Resume workflow"]);
+        return choices[1];
+      },
+    },
+  });
+  await reopened.session.prompt("Try overriding the recorded input.");
+  assert.match(latest(reopened.session).content[0].text, /only resumeId/);
+  assert.equal(approvals, 0);
+  delete call.arguments.args;
+  await reopened.session.prompt("Resume the approved inline draft by its run ID.");
+  const result = latest(reopened.session);
+  assert.equal(result.details.status, "completed", result.content[0].text);
+  assert.equal(result.details.resumed, true);
+  assert.equal(result.details.runId, runId);
+  assert.match(result.content[0].text, /CONFIRMED BEFORE \/ PI READ RESULT/);
+  assert.deepEqual(seen, ["before.txt", "fixture.txt", "fixture.txt"]);
+  assert.equal(approvals, 1);
+  assert.deepEqual(reopened.errors, []);
+  const unknown = await startSession(t, configure, {
+    directory, call, createSessionManager: () => SessionManager.open(unknownFile),
+    uiContext: { async select() { assert.fail("unknown checkpoint must not ask for approval"); } },
+  });
+  await unknown.session.prompt("Resume the inline draft whose second read outcome was not confirmed.");
+  assert.match(latest(unknown.session).content[0].text, /Outcome unknown for read #2/);
+  assert.deepEqual(seen, ["before.txt", "fixture.txt", "fixture.txt"]);
+  assert.deepEqual(unknown.errors, []);
+});
+
+test("parallel inline relaunch reuses successful siblings and runs downstream only after explicit approval", { timeout: 20_000 }, async (t) => {
+  const source = `export const meta = {name: "group-check", description: "Parallel check", isolated: true, recoverable: true, parallelRelaunch: true, tools: ["agent"]};
+const job = (key, task = key) => ({key, agent: "worker", task});
+const [prefix] = await activity("agent_group", [job("prefix")]);
+const group = await activity("agent_group", [job("alpha"), job("beta"), job("gamma")]);
+const [report] = await activity("agent_group", [job("report", prefix.value + " " + group.map(x => x.value).join(" "))]);
+return report.value;`;
+  const call = { name: "workflow_run", arguments: { source } };
+  const launches = [];
+  let manager, approve = true, previews = 0, onApproval, interruptedFile;
+  let releaseBeta;
+  const betaReady = new Promise((resolve) => { releaseBeta = resolve; });
+  const definition = "---\nname: worker\ndescription: Work without tools\ntools: []\n---\nWork on the task.\n";
+  const agentFile = () => join(manager.getCwd(), ".pi", "agents", "worker.md");
+  const first = await startSession(t, (pi) => registerWorkflows(pi, async ({ task }) => {
+    launches.push(task);
+    if (task === "unknown") return { status: "unknown", text: "Fixture cleanup not confirmed" };
+    if (task === "gamma") releaseBeta();
+    if (task === "beta" && launches.filter((x) => x === "beta").length === 1) {
+      await betaReady;
+      return { status: "failed", text: "Fixture failure" };
+    }
+    if (task === "beta") {
+      interruptedFile = join(manager.getCwd(), "parallel-interrupted.jsonl");
+      await writeFile(interruptedFile, await readFile(manager.getSessionFile()));
+    }
+    return { status: "completed", text: task.toUpperCase() };
+  }), {
+    call, createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
+    async prepare(cwd) {
+      const dir = join(cwd, ".pi", "agents");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "worker.md"), definition);
+    },
+    uiContext: {
+      setWidget() {},
+      async custom(factory) {
+        let decision;
+        const view = factory({ terminal: { rows: 40 }, requestRender() {} }, { fg: (_, text) => text },
+          { matches: (key, name) => key === name }, (value) => { decision = value; });
+        view.render(240);
+        view.handleInput("tui.select.confirm");
+        view.dispose();
+        return decision;
+      },
+      async select(title, choices) {
+        if (choices[1] === "Relaunch workflow") {
+          previews++;
+          assert.match(title, /Reuse 3 confirmed agent result\(s\)\. Rerun 1 failed agent\(s\) in group 2: beta\. Later groups run fresh\./);
+          assert.deepEqual(launches, ["prefix", "alpha", "beta", "gamma"]);
+          await onApproval?.();
+        }
+        return choices[approve ? 1 : 0];
+      },
+    },
+  });
+  const latest = () => first.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await first.session.prompt("Run the initial parallel check.");
+  assert.equal(latest().details.status, "failed", latest().content[0].text);
+  assert.deepEqual(launches, ["prefix", "alpha", "beta", "gamma"]);
+  const original = latest().details.runId;
+  call.arguments = { relaunchFromId: original };
+  await writeFile(agentFile(), definition.replace("tools: []", "tools: [read]"));
+  await first.session.prompt("Try relaunch with a tool-bearing agent.");
+  assert.match(latest().content[0].text, /fresh tool-free agents/);
+  assert.equal(previews, 0);
+  await writeFile(agentFile(), definition);
+
+  approve = false;
+  await first.session.prompt("Preview the relaunch and decline it.");
+  assert.equal(latest().details.status, "cancelled", latest().content[0].text);
+  assert.equal(listWorkflowRuns({ sessionManager: manager }).length, 1);
+
+  approve = true;
+  onApproval = () => writeFile(agentFile(), definition.replace("Work on the task.", "Changed since preview."));
+  await first.session.prompt("Approve but change the agent definition first.");
+  assert.match(latest().content[0].text, /group 1 changed/);
+  assert.equal(launches.length, 4);
+  await writeFile(agentFile(), definition);
+  onApproval = undefined;
+  await first.session.prompt("Relaunch only beta, then compute the report.");
+  const result = latest();
+  assert.equal(result.details.status, "completed", result.content[0].text);
+  assert.match(result.content[0].text, /PREFIX ALPHA BETA GAMMA/);
+  assert.notEqual(result.details.runId, original);
+  assert.deepEqual(launches, ["prefix", "alpha", "beta", "gamma", "beta", "PREFIX ALPHA BETA GAMMA"]);
+  const newest = listWorkflowRuns({ sessionManager: manager })[0];
+  assert.deepEqual(newest.replayOf, { runId: original, edited: true, parallel: true });
+  assert.deepEqual(newest.agents.map(({ key, reused }) => [key, !!reused]),
+    [["prefix", true], ["alpha", true], ["beta", false], ["gamma", true], ["report", false]]);
+
+  call.arguments = { source: source.replace('job("beta")', 'job("unknown")') };
+  await first.session.prompt("Record an agent with unknown cleanup.");
+  assert.equal(latest().details.status, "failed");
+  call.arguments = { relaunchFromId: latest().details.runId };
+  await first.session.prompt("Reject relaunch when an original agent outcome is unknown.");
+  assert.match(latest().content[0].text, /unknown outcome/);
+  assert.equal(previews, 3);
+  assert.equal(launches[8], "unknown");
+  const afterUnknown = launches.length;
+
+  call.arguments = { source: source.replace(/const \[prefix\][\s\S]+/, 'await Promise.all([activity("agent_group", [job("one")]), activity("agent_group", [job("two")])]);') };
+  await first.session.prompt("Refuse overlapping groups before launching any child.");
+  assert.match(latest().content[0].text, /Await each agent group/);
+  assert.equal(launches.length, afterUnknown);
+  assert.deepEqual(first.errors, []);
+
+  const resumed = [];
+  const reopened = await startSession(t, (pi) => registerWorkflows(pi, async ({ task }) => {
+    resumed.push(task);
+    return { status: "completed", text: task.toUpperCase() };
+  }), {
+    directory: manager.getCwd(), call: { name: "workflow_run", arguments: { resumeId: result.details.runId } },
+    createSessionManager: () => SessionManager.open(interruptedFile),
+    uiContext: { setWidget() {}, async select(title) { assert.match(title, /interrupted tool-free agent\(s\).*beta/); return "Resume workflow"; } },
+  });
+  await reopened.session.prompt("Resume the linked relaunch from its interrupted copy.");
+  const resumedResult = reopened.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(resumedResult.details.status, "completed", resumedResult.content[0].text);
+  assert.equal(resumedResult.details.runId, result.details.runId);
+  assert.deepEqual(resumed, ["beta", "PREFIX ALPHA BETA GAMMA"]);
+  assert.deepEqual(reopened.errors, []);
+});
+
+test("edited inline reruns preview without launching, reuse only the ordered prefix, and journal the linked run", { timeout: 20_000 }, async (t) => {
+  const source = `export const meta = {name: "review", description: "Sequential review", isolated: true, recoverable: true, tools: ["agent"]};
+const gather = await activity("agent", {key: "gather", agent: "worker", task: args.topic});
+const review = await activity("agent", {key: "review", agent: "worker", task: "REVIEW v1 " + gather.value});
+const report = await activity("agent", {key: "report", agent: "worker", task: "REPORT"});
+return [gather.value, review.status, report.value];`;
+  const edited = source.replace("REVIEW v1", "REVIEW v2");
+  const call = { name: "workflow_run", arguments: { source, args: { topic: "GATHER" } } };
+  const launches = [];
+  let manager, cancelled = false, approvals = 0, sourceShown, interruptedFile;
+  let onApproval;
+  const configure = (pi) => registerWorkflows(pi, async ({ task, parentTools }) => {
+    assert.deepEqual(parentTools, []);
+    launches.push(task);
+    if (task === "REVIEW v2 GATHER") {
+      // Copy the durable linked journal before this attempt has a settlement.
+      interruptedFile = join(manager.getCwd(), "edit-interrupted.jsonl");
+      await writeFile(interruptedFile, await readFile(manager.getSessionFile()));
+    }
+    return task === "REVIEW v1 GATHER" ? { status: "failed", text: "Original review failed" } : { status: "completed", text: task };
+  });
+  const first = await startSession(t, configure, {
+    call, createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
+    async prepare(cwd) {
+      await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+      await writeFile(join(cwd, ".pi", "agents", "worker.md"), "---\nname: worker\ndescription: Work without tools\ntools: []\n---\nWork on the task.\n");
+      await writeFile(join(cwd, ".pi", "agents", "tool-worker.md"), "---\nname: tool-worker\ndescription: Work with tools\ntools: [read]\n---\nWork on the task.\n");
+    },
+    uiContext: {
+      setWidget() {},
+      async editor(title, prefill) { assert.equal(title, "Edit inline workflow"); assert.equal(prefill, source); return edited; },
+      async custom(factory) {
+        let decision;
+        const view = factory({ terminal: { rows: 40 }, requestRender() {} }, { fg: (_, text) => text },
+          { matches: (key, name) => key === name }, (value) => { decision = value; });
+        sourceShown = view.render(240).join("\n");
+        view.handleInput("tui.select.confirm");
+        view.dispose();
+        return decision;
+      },
+      async select(title, choices) {
+        approvals++;
+        if (choices[1] === "Run edited workflow") {
+          assert.match(title, /Reuse 1 confirmed agent result\(s\): gather/);
+          assert.match(title, /Run fresh from review onward/);
+          assert.match(title, /"topic":"GATHER"/);
+          assert.deepEqual(launches, ["GATHER", "REVIEW v1 GATHER", "REPORT"]);
+          assert.match(sourceShown, /REVIEW v2/);
+          await onApproval?.();
+        }
+        return choices[cancelled ? 0 : 1];
+      },
+    },
+  });
+  const latest = (s = first.session) => s.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await first.session.prompt("Run the initial review.");
+  assert.equal(latest().details.status, "completed", latest().content[0].text);
+  const original = latest().details.runId;
+  assert.deepEqual(launches, ["GATHER", "REVIEW v1 GATHER", "REPORT"]);
+  call.arguments = { editFromId: original };
+  cancelled = true;
+  await first.session.prompt("Edit the review and decline the rerun.");
+  assert.equal(latest().details.status, "cancelled", latest().content[0].text);
+  assert.equal(listWorkflowRuns({ sessionManager: manager }).length, 1);
+  cancelled = false;
+
+  call.arguments = { editFromId: original, source: edited.replace('agent: "worker", task: "REVIEW', 'agent: "tool-worker", task: "REVIEW') };
+  await first.session.prompt("Try a replacement that grants the review tools.");
+  assert.match(latest().content[0].text, /review has tool grants/);
+  assert.equal(approvals, 2);
+
+  call.arguments = { editFromId: original, source: edited.replace('await activity("agent", {key: "gather", agent: "worker", task: args.topic})',
+    'Promise.all([activity("agent", {key: "gather", agent: "worker", task: args.topic}), activity("agent", {key: "extra", agent: "worker", task: "EXTRA"})])') };
+  await first.session.prompt("Try adding a parallel branch.");
+  assert.match(latest().content[0].text, /must await each agent/);
+  assert.equal(approvals, 2);
+
+  call.arguments = { editFromId: original, source: edited };
+  const agentFile = join(manager.getCwd(), ".pi", "agents", "worker.md");
+  const agentDefinition = await readFile(agentFile, "utf8");
+  onApproval = () => writeFile(agentFile, agentDefinition.replace("Work on the task.", "Changed since preview."));
+  await first.session.prompt("Approve after the agent definition changes.");
+  assert.match(latest().content[0].text, /diverged from its approved preview/);
+  assert.equal(launches.length, 3);
+  await writeFile(agentFile, agentDefinition);
+  onApproval = undefined;
+
+  await first.session.prompt("Run the edited review with only the original gather result reused.");
+  const result = latest();
+  assert.equal(result.details.status, "completed", result.content[0].text);
+  assert.notEqual(result.details.runId, original);
+  assert.deepEqual(result.details.replayOf, { runId: original, edited: true });
+  assert.deepEqual(launches, ["GATHER", "REVIEW v1 GATHER", "REPORT", "REVIEW v2 GATHER", "REPORT"]);
+  assert.deepEqual(listWorkflowRuns({ sessionManager: manager })[0].agents.map(({ key, reused }) => [key, !!reused]),
+    [["gather", true], ["review", false], ["report", false]]);
+  assert.deepEqual(first.errors, []);
+
+  const reopened = await startSession(t, (pi) => registerWorkflows(pi, async ({ task }) => {
+    launches.push(task); return { status: "completed", text: task };
+  }), {
+    directory: manager.getCwd(), call: { name: "workflow_run", arguments: { resumeId: result.details.runId } },
+    createSessionManager: () => SessionManager.open(interruptedFile),
+    uiContext: { setWidget() {}, async select(title) { assert.match(title, /1 interrupted tool-free agent/); return "Resume workflow"; } },
+  });
+  await reopened.session.prompt("Resume the linked edited run after an interruption.");
+  assert.equal(latest(reopened.session).details.status, "completed", latest(reopened.session).content[0].text);
+  assert.equal(latest(reopened.session).details.runId, result.details.runId);
+  assert.deepEqual(launches.slice(5), ["REVIEW v2 GATHER", "REPORT"]);
+  assert.deepEqual(reopened.errors, []);
+});
+
+test("a declared Bash activity runs through the real Pi Bash tool and its policy hook", { timeout: 10_000 }, async (t) => {
+  const seen = [];
+  const { session, errors } = await startSession(t, (pi) => {
+    activate(pi);
+    pi.on("tool_call", (event) => {
+      if (event.toolName !== "bash") return;
+      seen.push([event.parentToolCallId, event.input.command]);
+      if (event.input.command === "printf BLOCKED") return { block: true, reason: "Bash policy refused" };
+    });
+  }, {
+    call: { name: "workflow_run", arguments: { name: "shell" } },
+    tools: ["workflow_run", "bash"],
+    async prepare(cwd) {
+      const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "shell.js"), `export const meta = { name: "shell", description: "Exercise Pi Bash", tools: ["bash"] };
+const result = await activity("bash", { command: "printf CHECK_OK", timeout: 2 });
+try { await activity("bash", { command: "printf BLOCKED" }); } catch (e) { return result.content[0].text + " / " + e.message; }
+throw new Error("Expected Bash policy to block");`);
+    },
+    uiContext: { setWidget() {}, async select(title) {
+      assert.match(title, /Pi activity grants: bash\./);
+      return "Run workflow";
+    } },
+  });
+  await session.prompt("Run the shell workflow");
+  const result = session.messages.find(({ role }) => role === "toolResult");
+  assert.match(result.content[0].text, /CHECK_OK \/ Pi tool "bash" failed: Bash policy refused/);
+  assert.deepEqual(seen, [["workflow_call", "printf CHECK_OK"], ["workflow_call", "printf BLOCKED"]]);
+  assert.deepEqual(errors, []);
+});
+
+test("a saved workflow passes Bash output to attached standalone delegation through Pi", { timeout: 10_000 }, async (t) => {
+  const seen = [];
+  const launched = [];
+  const { session, errors } = await startSession(t, (pi) => {
+    registerSubagents(pi, async ({ task }) => {
+      launched.push(task);
+      return { status: "completed", text: `REVIEWED: ${task}` };
+    });
+    registerWorkflows(pi);
+    pi.on("tool_call", (event) => {
+      if (event.toolName !== "subagent") return;
+      seen.push([event.parentToolCallId, event.input.attachedOnly]);
+      if (event.input.task === "blocked") return { block: true, reason: "Delegation policy refused" };
+    });
+  }, {
+    call: { name: "workflow_run", arguments: { name: "review" } },
+    tools: ["workflow_run", "bash", "subagent"],
+    async prepare(cwd) {
+      await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+      await writeFile(join(cwd, ".pi", "agents", "wf-reviewer.md"), "---\nname: wf-reviewer\ndescription: Workflow fixture\n---\nReview check results.\n");
+      const workflowDir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+      await mkdir(workflowDir, { recursive: true });
+      await writeFile(join(workflowDir, "review.js"), `export const meta = { name: "review", description: "Review a check", tools: ["bash", "subagent"] };
+const check = await activity("bash", { command: "printf CHECK_OK" });
+const child = { agent: "wf-reviewer", task: check.content[0].text, attachedOnly: false };
+let failures = [];
+for (const overrides of [{ timeoutMs: 25 }, { task: "blocked" }]) {
+  try { await activity("subagent", { ...child, ...overrides }); } catch (error) { failures.push(error.message); }
+}
+const review = await activity("subagent", child);
+return [review.content[0].text, ...failures].join("\\n");`);
+    },
+    uiContext: { setWidget() {}, async select(title) {
+      assert.match(title, /Pi activity grants: bash, subagent\./);
+      return "Run workflow";
+    } },
+  });
+  await session.prompt("Run review");
+  const result = session.messages.find(({ role }) => role === "toolResult");
+  assert.match(result.content[0].text, /REVIEWED: CHECK_OK/);
+  assert.match(result.content[0].text, /cannot set a wait limit/);
+  assert.match(result.content[0].text, /Delegation policy refused/);
+  assert.deepEqual(launched, ["CHECK_OK"]);
+  assert.deepEqual(seen, Array.from({ length: 3 }, () => ["workflow_call", true]));
+  assert.deepEqual(errors, []);
+});
+
+test("a workflow-owned agent can delegate locally, but recoverable runs refuse nesting", { timeout: 10_000 }, async (t) => {
+  const launches = [];
+  const args = { name: "tree" };
+  let directory;
+  const { session, errors } = await startSession(t, (pi) => registerWorkflows(pi, async ({ task, parentTools, signal }) => {
+    launches.push(task);
+    if (task === "leaf task") {
+      assert.deepEqual(parentTools.map(({ name }) => name), []);
+      return { status: "completed", text: "LEAF RESULT" };
+    }
+    const delegate = parentTools.find(({ name }) => name === "subagent");
+    assert.ok(delegate);
+    const result = await delegate.invoke({ agent: "leaf", task: "leaf task" }, signal);
+    assert.equal(result.isError, false);
+    return { status: "completed", text: result.result.content[0].text };
+  }), {
+    call: { name: "workflow_run", arguments: args },
+    tools: ["workflow_run"],
+    createSessionManager: (cwd) => SessionManager.create(cwd, join(cwd, "sessions")),
+    async prepare(cwd) {
+      directory = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+      const profiles = join(cwd, ".pi", "agents");
+      await mkdir(directory, { recursive: true });
+      await mkdir(profiles, { recursive: true });
+      await writeFile(join(profiles, "caller.md"), "---\nname: caller\ndescription: Caller\ntools: [subagent]\ndefaultContext: fresh\nextensions: []\n---\nDelegate once.\n");
+      await writeFile(join(profiles, "leaf.md"), "---\nname: leaf\ndescription: Leaf\ntools: []\nextensions: []\n---\nReturn a result.\n");
+      await save(false);
+    },
+    uiContext: { setWidget() {}, async select() { return "Run workflow"; } },
+  });
+  async function save(recoverable) {
+    await writeFile(join(directory, "tree.js"), `export const meta = { name: "tree", description: "Run a tree", recoverable: ${recoverable}, tools: ["agent"] };
+return await activity("agent", { key: "caller", agent: "caller", task: "caller task" });`);
+  }
+  const latest = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await session.prompt("Run the tree");
+  assert.match(latest().content[0].text, /LEAF RESULT/);
+  assert.deepEqual(launches, ["caller task", "leaf task"]);
+  await save(true);
+  await session.prompt("Run the recoverable tree");
+  assert.match(latest().content[0].text, /do not support nested delegation/);
+  assert.deepEqual(launches, ["caller task", "leaf task"]);
+  assert.deepEqual(errors, []);
+});
+
+test("the main Pi model can validate a draft without running its body", { timeout: 10_000 }, async (t) => {
+  const { session, errors } = await startSession(t, registerWorkflows, {
+    call: { name: "workflow_validate", arguments: { source: `export const meta = { name: "draft", description: "Draft", tools: ["agent"] };\nthrow new Error("NOT EXECUTED");` } },
+  });
+  await session.prompt("Validate the draft");
+  const result = session.messages.find(({ role }) => role === "toolResult");
+  assert.equal(result.toolName, "workflow_validate");
+  assert.equal(result.details.valid, true);
+  assert.deepEqual(result.details.grants, ["agent"]);
+  assert.deepEqual(errors, []);
+});
+
+test("real Pi workflow agents validate outputs, resume checkpoints, and replay only selected agents or phases", { timeout: 35_000 }, async (t) => {
+  const visits = [];
+  const policy = [];
+  const stalls = new Map();
+  let bothArrived = Promise.withResolvers();
+  let fixtureError;
+  const server = createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/v1/chat/completions") { res.writeHead(404).end(); return; }
+    try {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const { messages, tools = [] } = JSON.parse(body);
+      const text = (message) => typeof message.content === "string" ? message.content : message.content.map(({ text }) => text).join("\n");
+      const key = text(messages.find(({ role }) => role === "user")).split("\n").at(-1);
+      if (key === "stall-once" || key === "stall-always") {
+        assert.deepEqual(tools, []);
+        const attempt = (stalls.get(key) ?? 0) + 1;
+        stalls.set(key, attempt);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.flushHeaders();
+        if (key === "stall-once" && attempt === 2) {
+          res.end(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta: { role: "assistant", content: "RECOVERED FROM STALL" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+        }
+        return;
+      }
+      if (key === "recoverable-pure") {
+        assert.deepEqual(tools, []);
+        visits.push(key);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta: { role: "assistant", content: "PURE RESULT" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      const expectsSchema = key !== "beta";
+      assert.deepEqual(tools.map(({ function: tool }) => tool.name).sort(), expectsSchema ? ["read", "structured_output"] : ["read"]);
+      if (expectsSchema) assert.equal(tools.find(({ function: tool }) => tool.name === "structured_output").function.parameters.properties.value.properties.count.type, "integer");
+      const last = messages.at(-1);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const emit = (delta, finish_reason) => res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      const submit = (count, id) => {
+        emit({ role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name: "structured_output", arguments: JSON.stringify({ value: { review: `REVIEWED ${key}`, count } }) } }] }, null);
+        emit({}, "tool_calls");
+      };
+      if (key === "gamma") {
+        visits.push(key);
+        emit({ role: "assistant", content: '{"review":"PROSE ONLY","count":1}' }, "stop");
+      } else if (last.role !== "tool") {
+        visits.push(key);
+        if (visits.length === 2) bothArrived.resolve();
+        await bothArrived.promise; // Both real child requests must overlap.
+        if (res.destroyed) return;
+        emit({ role: "assistant", tool_calls: [{ index: 0, id: "child_read", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "fixture.txt" }) } }] }, null);
+        emit({}, "tool_calls");
+      } else if (key === "beta") {
+        assert.match(text(last), /BETA CHILD DIRECTORY/);
+        emit({ role: "assistant", content: `REVIEWED ${key}` }, "stop");
+      } else if (last.tool_call_id === "child_read") {
+        assert.match(text(last), /PI READ RESULT/);
+        submit("1", "child_invalid");
+      } else {
+        assert.equal(last.tool_call_id, "child_invalid", "valid submission must finish the child without another model turn");
+        assert.match(text(last), /Structured output validation failed: \/value\/count must be integer/);
+        submit(1, "child_valid");
+      }
+      res.end("data: [DONE]\n\n");
+    } catch (error) { fixtureError = error; res.destroy(); }
+  }).listen(0, "127.0.0.1");
+  t.after(() => { bothArrived.resolve(); server.closeAllConnections(); server.close(); });
+  await once(server, "listening");
+  const env = process.env.PI_CODING_AGENT_DIR;
+  const previousNoProxy = process.env.NO_PROXY;
+  t.after(() => {
+    if (env === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = env;
+    if (previousNoProxy === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = previousNoProxy;
+  });
+  const source = `export const meta = { name: "agents", description: "Parallel review", recoverable: true, agentReplay: true, tools: ["agent", "bash"], phases: ["Review", "Check"] };
+const outputSchema = { type: "object", properties: { review: { type: "string" }, count: { type: "integer" } }, required: ["review", "count"], additionalProperties: false };
+const run = (key, schema) => activity("agent", { key, agent: key === "beta" ? "workflow-beta" : "workflow-reviewer", task: key, ...(key === "beta" ? { cwd: "beta-dir" } : {}), ...schema });
+phase("Review");
+const [typed, text] = await Promise.all([run("alpha", { outputSchema }), run("beta")]);
+phase("Check");
+const prose = await run("gamma", { outputSchema });
+if (prose.status !== "failed" || !prose.message.includes("structured_output")) throw new Error("Prose must not succeed");
+const check = await activity("bash", { command: "printf DIRECT" });
+return { typed: typed.value, text: text.value, direct: check.content[0].text };`;
+  const call = { name: "workflow_run", arguments: { name: "agents" } };
+  let manager;
+  const activity = new Map();
+  const childToolCalls = new Map();
+  const runner = createRunner();
+  const configure = (pi) => {
+    registerWorkflows(pi, (options) => {
+      const events = [];
+      activity.set(options.task, events);
+      const calls = [];
+      childToolCalls.set(options.task, calls);
+      return runner({ ...options, onActivity(next) {
+        events.push(next);
+        options.onActivity?.(next);
+      }, onToolStart(name) {
+        calls.push(name);
+        options.onToolStart?.(name);
+      } });
+    });
+    pi.on("tool_call", ({ toolName, input, parentToolCallId }) => {
+      if (toolName === "read" || toolName === "bash") policy.push([parentToolCallId, toolName, input.path ?? input.command]);
+      if (toolName === "read") return { block: true, reason: "The parent read must not run for a child" };
+    });
+  };
+  const tools = ["workflow_run", "read", "bash"];
+  const uiContext = { setWidget() {}, async select(_title, choices) { return choices.includes("Resume workflow") ? "Resume workflow" : "Run workflow"; } };
+  const { session, errors } = await startSession(t, configure, {
+    call, tools, uiContext,
+    async prepare(cwd) {
+      const config = process.env.PI_CODING_AGENT_DIR = join(cwd, "config");
+      process.env.NO_PROXY = "127.0.0.1";
+      await mkdir(config, { recursive: true });
+      await writeFile(join(config, "models.json"), JSON.stringify({ providers: { factoriofixture: {
+        baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }],
+      } } }));
+      await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+      await writeFile(join(cwd, ".pi", "agents", "review.md"), "---\nname: workflow-reviewer\ndescription: Test agent\nmodel: factoriofixture/fixture\ntools: read\n---\nReview the fixture.\n");
+      await writeFile(join(cwd, ".pi", "agents", "beta.md"), "---\nname: workflow-beta\ndescription: Test beta agent\nmodel: factoriofixture/fixture\ntools: read\n---\nReview the fixture.\n");
+      await writeFile(join(cwd, ".pi", "agents", "pure.md"), "---\nname: workflow-pure\ndescription: No tools\nmodel: factoriofixture/fixture\ntools: []\n---\nThink only.\n");
+      await mkdir(join(cwd, "beta-dir"));
+      await writeFile(join(cwd, "beta-dir", "fixture.txt"), "BETA CHILD DIRECTORY");
+      const workflowDir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+      await mkdir(workflowDir, { recursive: true });
+      await writeFile(join(workflowDir, "agents.js"), source);
+    },
+    createSessionManager(cwd) { return manager = SessionManager.create(cwd, cwd); },
+  });
+  await session.prompt("Run the attached agent workflow");
+  if (fixtureError) throw fixtureError;
+  const result = session.messages.find(({ role }) => role === "toolResult");
+  assert.equal(result.isError, false, result.content[0].text);
+  const expected = { typed: { review: "REVIEWED alpha", count: 1 }, text: "REVIEWED beta", direct: "DIRECT" };
+  const valueOf = (message) => JSON.parse(message.content[0].text.split("\n").slice(1).join("\n"));
+  assert.deepEqual(valueOf(result), expected);
+  assert.deepEqual(visits.sort(), ["alpha", "beta", "gamma"]);
+  for (const key of ["alpha", "beta"]) {
+    assert.deepEqual(childToolCalls.get(key), ["read"], "preview gets the local tool name, not structured submission");
+    const events = activity.get(key);
+    const tool = events.indexOf("tool");
+    assert.equal(events[0], "model");
+    assert.ok(tool > 0 && events.indexOf("model", tool + 1) > tool, `the next model turn follows tool work: ${events}`);
+    assert.equal(events.at(-1), "idle");
+  }
+  assert.ok(activity.get("gamma").every((event) => event === "model" || event === "idle"));
+  assert.deepEqual(policy, [["workflow_call", "bash", "printf DIRECT"]]);
+  assert.deepEqual(errors, []);
+
+  const records = manager.getEntries().filter((entry) => entry.customType === "factorio.workflow.v1" && entry.data.id === result.details.runId);
+  assert.equal(records.filter(({ data }) => data.kind === "agent").length, 6);
+  const display = records.find(({ data }) => data.kind === "end").data.agents;
+  assert.deepEqual(display.map(({ key, status }) => [key, status]), [["alpha", "completed"], ["beta", "completed"], ["gamma", "failed"]]);
+  assert.equal(display[2].diagnostic, "structured");
+  assert.ok(display.every(({ startedAt, finishedAt }) => Number.isSafeInteger(startedAt) && finishedAt >= startedAt));
+  assert.doesNotMatch(JSON.stringify(display), /REVIEWED|blocked.txt|structured_output/);
+  // Simulate interruption after recorded agent results but before the direct tool.
+  const checkpoint = records.filter(({ data }) => data.kind === "agent").at(-1);
+  const prefix = manager.getEntries().slice(0, manager.getEntries().indexOf(checkpoint) + 1);
+  const file = manager.getSessionFile();
+  const cwd = manager.getCwd();
+  const [header] = (await readFile(file, "utf8")).split("\n");
+  const recover = join(cwd, "interrupted.jsonl");
+  const writeCheckpoint = (path, entries) => writeFile(path, [header, ...entries.map((entry) => JSON.stringify(entry)), ""].join("\n"));
+  await writeCheckpoint(recover, prefix);
+  policy.length = 0;
+  const resumed = await startSession(t, configure, {
+    directory: cwd, tools, uiContext,
+    call: { name: "workflow_run", arguments: { name: "agents", resumeId: result.details.runId } },
+    createSessionManager: () => SessionManager.open(recover),
+  });
+  await resumed.session.prompt("Resume the interrupted attached workflow");
+  const replay = resumed.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(replay.isError, false, replay.content[0].text);
+  assert.deepEqual(valueOf(replay), expected);
+  assert.equal(replay.details.resumed, true);
+  const replayDisplay = SessionManager.open(recover).getEntries().filter((entry) => entry.customType === "factorio.workflow.v1" && entry.data.kind === "end").at(-1).data.agents;
+  assert.deepEqual(replayDisplay.map(({ key, status, reused }) => [key, status, reused]), [["alpha", "completed", true], ["beta", "completed", true], ["gamma", "failed", true]]);
+  assert.ok(replayDisplay.every(({ startedAt, finishedAt }) => Number.isSafeInteger(startedAt) && finishedAt >= startedAt));
+  assert.deepEqual(visits.sort(), ["alpha", "beta", "gamma"], "no child is relaunched");
+  assert.deepEqual(policy, [["workflow_call", "bash", "printf DIRECT"]]);
+  assert.deepEqual(resumed.errors, []);
+
+  // A second snapshot contains the same starts but no outcomes. Neither the
+  // children nor the later direct Bash activity may run from that checkpoint.
+  const firstResult = prefix.findIndex((entry) => entry.customType === "factorio.workflow.v1" && entry.data.record?.kind === "settled");
+  assert.ok(firstResult > 0);
+  const uncertain = join(cwd, "uncertain.jsonl");
+  await writeCheckpoint(uncertain, prefix.slice(0, firstResult));
+  policy.length = 0;
+  let recoveryApprovals = 0;
+  const blocked = await startSession(t, configure, {
+    directory: cwd, tools,
+    uiContext: { ...uiContext, select: async (...args) => { recoveryApprovals++; return uiContext.select(...args); } },
+    call: { name: "workflow_run", arguments: { name: "agents", resumeId: result.details.runId } },
+    createSessionManager: () => SessionManager.open(uncertain),
+  });
+  await blocked.session.prompt("Try to resume without recorded outcomes");
+  const rejected = blocked.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /outcome is unknown/i);
+  assert.equal(recoveryApprovals, 0, "an uncertain checkpoint must be refused before approval");
+  assert.equal(SessionManager.open(uncertain).getEntries().some((entry) => entry.customType === "factorio.workflow.v1" && entry.data.kind === "resume"), false);
+  assert.deepEqual(visits.sort(), ["alpha", "beta", "gamma"]);
+  assert.deepEqual(policy, []);
+  assert.deepEqual(blocked.errors, []);
+
+  const replayCall = { name: "workflow_replay_agent", arguments: { runId: result.details.runId, key: "alpha" } };
+  let approval = "Cancel";
+  let rendered;
+  const selective = await startSession(t, configure, {
+    directory: cwd, tools: ["workflow_replay_agent", "read", "bash"], call: replayCall,
+    uiContext: {
+      async custom(factory) {
+        const confirmed = Promise.withResolvers();
+        const form = factory({ terminal: { rows: 60 }, requestRender() {} }, { fg: (_color, text) => text }, {
+          matches: (data, binding) => (data === "\r" && binding === "tui.select.confirm") || (data === "DOWN" && binding === "tui.select.down"),
+        }, confirmed.resolve);
+        rendered = form.render(120).join("\n");
+        for (let i = 0; i < 200 && !form.render(120).some((line) => line.includes("Enter Continue")); i++) form.handleInput("DOWN");
+        assert.ok(form.render(120).some((line) => line.includes("Enter Continue")), "review scrolled to the end");
+        form.handleInput("\r");
+        const answer = await confirmed.promise;
+        form.dispose();
+        return answer;
+      },
+      async select(title, choices) {
+        assert.match(title, /Replay only agent alpha[^]*downstream work will not rerun/);
+        assert.deepEqual(choices, ["Cancel", "Replay agent"]);
+        return approval;
+      },
+    },
+    createSessionManager: () => SessionManager.open(file),
+  });
+  const last = () => selective.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await selective.session.prompt("Review alpha but decline replay");
+  assert.equal(last().details.status, "cancelled");
+  assert.match(rendered, /Review recorded agent input[^]*"task": "alpha"/);
+  assert.deepEqual(policy, []);
+  approval = "Replay agent";
+  await selective.session.prompt("Replay only alpha");
+  if (fixtureError) throw fixtureError;
+  const targeted = last();
+  assert.equal(targeted.isError, false, targeted.content[0].text);
+  assert.deepEqual(valueOf(targeted), expected.typed);
+  assert.notEqual(targeted.details.runId, result.details.runId);
+  assert.deepEqual(targeted.details.replayOf, { runId: result.details.runId, agentKey: "alpha" });
+  assert.deepEqual(visits.sort(), ["alpha", "alpha", "beta", "gamma"]);
+  assert.deepEqual(policy, []);
+  const history = listWorkflowRuns({ sessionManager: SessionManager.open(file) });
+  assert.deepEqual(history[0].replayOf, targeted.details.replayOf);
+  assert.equal(history[1].id, result.details.runId);
+  assert.deepEqual(history[0].activities, []);
+  const definition = join(cwd, ".pi", "agents", "review.md");
+  await writeFile(definition, `${await readFile(definition, "utf8")}\nCHANGED INSTRUCTIONS\n`);
+  await selective.session.prompt("Try again with a changed agent definition");
+  assert.equal(last().isError, true);
+  assert.match(last().content[0].text, /Agent definition, model, directory or tool grants changed/);
+  assert.deepEqual(visits.sort(), ["alpha", "alpha", "beta", "gamma"]);
+  assert.deepEqual(policy, []);
+  assert.deepEqual(selective.errors, []);
+  await writeFile(definition, (await readFile(definition, "utf8")).replace("\nCHANGED INSTRUCTIONS\n", ""));
+
+  const phaseCall = { name: "workflow_replay_phase", arguments: { runId: result.details.runId } };
+  approval = "Cancel";
+  policy.length = 0;
+  visits.length = 0;
+  let phaseReviews = 0;
+  const notifications = [];
+  const picker = await startSession(t, configure, {
+    directory: cwd, tools: [phaseCall.name, "read", "bash"], call: phaseCall,
+    uiContext: {
+      notify(message) { notifications.push(message); },
+      async custom(factory) {
+        const done = Promise.withResolvers();
+        const form = factory({ terminal: { rows: 60 }, requestRender() {} }, { fg: (_color, text) => text, bg: (_color, text) => text }, {
+          matches: (data, binding) => (data === "\r" && binding === "tui.select.confirm") || (data === "DOWN" && binding === "tui.select.down"),
+        }, done.resolve);
+        if (form.render(120).join("\n").includes("Review recorded phase inputs")) {
+          phaseReviews++;
+          const firstPage = form.render(120).join("\n");
+          assert.match(firstPage, /"phase": "Review"[^]*"task": "alpha"/);
+          for (let i = 0; i < 200 && !form.render(120).some((line) => line.includes("Enter Continue")); i++) form.handleInput("DOWN");
+          const lastPage = form.render(120).join("\n");
+          assert.match(lastPage, /"task": "beta"[^]*Enter Continue/);
+          assert.doesNotMatch(firstPage + lastPage, /"task": "gamma"/);
+          form.handleInput("\r");
+        } else {
+          // The original run is just below the earlier linked replay.
+          form.handleInput("DOWN");
+          form.handleInput("\r");
+          assert.match(form.render(120).join("\n"), /R Replay phase/);
+          form.handleInput("R");
+        }
+        const value = await done.promise;
+        form.dispose();
+        return value;
+      },
+      async select(title, choices) {
+        if (title === "Choose an agent-only phase to review") {
+          assert.deepEqual(choices, ["Cancel", "1. Review"]);
+          return "1. Review";
+        }
+        assert.match(title, /Replay only phase Review[^]*2 recorded agents[^]*downstream work will not rerun/);
+        assert.deepEqual(choices, ["Cancel", "Replay phase"]);
+        return approval;
+      },
+    },
+    createSessionManager: () => SessionManager.open(file),
+  });
+  const lastPhase = () => picker.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  async function launchPhasePicker() {
+    const settled = Promise.withResolvers();
+    const unsubscribe = picker.session.subscribe((event) => { if (event.type === "agent_settled") settled.resolve(); });
+    try {
+      await picker.session.prompt("/workflow-runs");
+      assert.deepEqual(notifications, []);
+      await settled.promise;
+      await picker.session.waitForIdle();
+    } finally { unsubscribe(); }
+  }
+  // Direct calls with no selected phase cannot fall back to a model guess.
+  await picker.session.prompt("Try to replay without supporting details");
+  assert.match(lastPhase().content[0].text, /Supply the exact phase title/);
+  await launchPhasePicker();
+  assert.equal(lastPhase().details.status, "cancelled", lastPhase().content[0].text);
+  assert.deepEqual(visits, []);
+  phaseCall.arguments.phase = "Check";
+  await launchPhasePicker();
+  assert.match(lastPhase().content[0].text, /without model-supplied overrides/);
+  assert.equal(phaseReviews, 1, "a model override never reaches review");
+  delete phaseCall.arguments.phase;
+  approval = "Replay phase";
+  const betaDefinition = join(cwd, ".pi", "agents", "beta.md");
+  const betaSource = await readFile(betaDefinition, "utf8");
+  await writeFile(betaDefinition, `${betaSource}\nCHANGED SECOND AGENT\n`);
+  await launchPhasePicker();
+  assert.match(lastPhase().content[0].text, /tool grants changed for beta/);
+  assert.deepEqual(visits, [], "all phase agents are preflighted before any can launch");
+  assert.deepEqual(policy, []);
+  await writeFile(betaDefinition, betaSource);
+  await launchPhasePicker();
+  if (fixtureError) throw fixtureError;
+  const phaseResult = lastPhase();
+  assert.equal(phaseResult.isError, false, phaseResult.content[0].text);
+  assert.match(phaseResult.content[0].text, /Replayed phase Review: 2\/2/);
+  assert.deepEqual(phaseResult.details.replayOf, { runId: result.details.runId, phase: "Review" });
+  assert.deepEqual(visits, ["alpha", "beta"]);
+  assert.deepEqual(policy, []);
+  assert.equal(phaseReviews, 3);
+  assert.deepEqual(picker.errors, []);
+  const phaseHistory = listWorkflowRuns({ sessionManager: SessionManager.open(file) });
+  assert.deepEqual(phaseHistory[0].replayOf, phaseResult.details.replayOf);
+  assert.deepEqual(phaseHistory[0].activities, []);
+  assert.deepEqual(phaseHistory.find(({ id }) => id === result.details.runId), history[1]);
+
+  // Exercise the same real agents without loading or saving a workflow file.
+  visits.length = 0;
+  policy.length = 0;
+  bothArrived = Promise.withResolvers();
+  const draft = source.replace("recoverable: true, agentReplay: true, tools: [\"agent\", \"bash\"]", "isolated: true, tools: [\"agent\"]")
+    .split('const check = await activity("bash"')[0] + '\nreturn { typed: typed.value, text: text.value, host: typeof process };';
+  let approvals = 0;
+  const inline = await startSession(t, configure, {
+    directory: cwd, tools,
+    call: { name: "workflow_run", arguments: { source: draft } },
+    uiContext: { setWidget() {},
+      async select(title, choices) {
+        approvals++;
+        assert.match(title, /Pi activity grants: agent/);
+        assert.match(title, /This session's tool hooks do not govern child-local tools/);
+        return choices[1];
+      },
+      async custom(factory) {
+        let answer;
+        const view = factory({ terminal: { rows: 80 }, requestRender() {} }, { fg: (_, text) => text },
+          { matches: (key, action) => key === action }, (value) => { answer = value; });
+        view.render(240);
+        for (let i = 0; i < 30; i++) view.handleInput("tui.select.down");
+        view.handleInput("tui.select.confirm");
+        view.dispose();
+        return answer;
+      },
+    },
+  });
+  await inline.session.prompt("Draft and run a parallel review without saving a workflow");
+  if (fixtureError) throw fixtureError;
+  const inlineResult = inline.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(inlineResult.details.status, "completed", inlineResult.content[0].text);
+  assert.ok(inlineResult.details.draftId);
+  assert.deepEqual(JSON.parse(inlineResult.content[0].text.split("\n").slice(2).join("\n")), {
+    typed: expected.typed, text: expected.text, host: "undefined",
+  });
+  assert.equal(approvals, 1);
+  assert.deepEqual(visits.sort(), ["alpha", "beta", "gamma"]);
+  assert.deepEqual(policy, []);
+  assert.deepEqual(inline.errors, []);
+
+  await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "workflows", "pure.js"), `export const meta = { name: "pure", description: "Tool-free recovery", recoverable: true, tools: ["agent", "bash"] };
+await activity("bash", {command: "printf PURE_PREFIX"});
+return (await activity("agent", {key: "pure", agent: "workflow-pure", task: "recoverable-pure"})).value;`);
+  let pureManager;
+  const pure = await startSession(t, configure, {
+    directory: cwd, tools, uiContext, call: { name: "workflow_run", arguments: { name: "pure" } },
+    createSessionManager: () => pureManager = SessionManager.create(cwd, cwd),
+  });
+  await pure.session.prompt("Run a tool-free reasoning stage");
+  if (fixtureError) throw fixtureError;
+  const pureResult = pure.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(pureResult.details.status, "completed", pureResult.content[0].text);
+  const pureEntries = pureManager.getEntries();
+  const pureStart = pureEntries.findIndex(({ data }) => data?.record?.kind === "start");
+  assert.equal(pureEntries[pureStart].data.record.toolFree, true);
+  const [pureHeader] = (await readFile(pureManager.getSessionFile(), "utf8")).split("\n");
+  const pureCheckpoint = join(cwd, "interrupted-pure.jsonl");
+  await writeFile(pureCheckpoint, [pureHeader, ...pureEntries.slice(0, pureStart + 1).map((entry) => JSON.stringify(entry)), ""].join("\n"));
+  visits.length = 0;
+  policy.length = 0;
+  let pureApprovals = 0;
+  const pureResume = await startSession(t, configure, {
+    directory: cwd, tools, call: { name: "workflow_run", arguments: { name: "pure", resumeId: pureResult.details.runId } },
+    createSessionManager: () => SessionManager.open(pureCheckpoint),
+    uiContext: { ...uiContext, async select(title, choices) {
+      pureApprovals++;
+      assert.match(title, /interrupted tool-free agent\(s\) will restart.*: pure/);
+      return choices[1];
+    } },
+  });
+  await pureResume.session.prompt("Resume the interrupted tool-free reasoning stage");
+  if (fixtureError) throw fixtureError;
+  const pureResumed = pureResume.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(pureResumed.details.status, "completed", pureResumed.content[0].text);
+  assert.match(pureResumed.content[0].text, /PURE RESULT/);
+  assert.equal(pureApprovals, 1);
+  assert.deepEqual(visits, ["recoverable-pure"]);
+  assert.deepEqual(policy, [], "the earlier Bash result was reused without executing Bash");
+  const agents = SessionManager.open(pureCheckpoint).getEntries().filter(({ data }) => data?.kind === "agent").map(({ data }) => data.record);
+  assert.deepEqual(agents.map(({ kind, attempt, recovered }) => [kind, attempt, recovered]), [["start", 1, undefined], ["start", 2, true], ["settled", 2, undefined]]);
+
+  await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "workflows", "stall.js"), `export const meta = { name: "stall", description: "Test model stalls", recoverable: true, tools: ["agent"] };
+const run = key => activity("agent", { key, agent: "workflow-pure", task: key });
+return await Promise.all([run("stall-once"), run("stall-always")]);`);
+  let stallManager;
+  const stalled = await startSession(t, configure, {
+    directory: cwd, tools, uiContext, call: { name: "workflow_run", arguments: { name: "stall" } },
+    createSessionManager: () => stallManager = SessionManager.create(cwd, cwd),
+  });
+  const watchdog = process.env.FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS;
+  try {
+    process.env.FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS = "700";
+    await stalled.session.prompt("Run the generation-stall checks");
+  } finally {
+    if (watchdog === undefined) delete process.env.FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS;
+    else process.env.FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS = watchdog;
+  }
+  if (fixtureError) throw fixtureError;
+  assert.deepEqual(stalls, new Map([["stall-once", 2], ["stall-always", 2]]));
+  const stallResult = stalled.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.equal(stallResult.details.status, "completed", stallResult.content[0].text);
+  assert.match(stallResult.content[0].text, /RECOVERED FROM STALL/);
+  const reopenedStall = listWorkflowRuns({ sessionManager: SessionManager.open(stallManager.getSessionFile()) })[0];
+  assert.deepEqual(reopenedStall.agents.map(({ key, status, diagnostic }) => [key, status, diagnostic]), [
+    ["stall-once", "completed", undefined], ["stall-always", "failed", "watchdog"],
+  ]);
+});
+
+test("the main Pi model can read workflow status, but nested tools cannot call it", { timeout: 10_000 }, async (t) => {
+  const call = { name: "workflow_status", arguments: {} };
+  const { session, errors } = await startSession(t, (pi) => {
+    registerWorkflows(pi);
+    registerWorkflowFixture(pi, async (_id, _args, _signal, _onUpdate, ctx) => {
+      const outcome = await ctx.executeTool("workflow_status", {}).then(
+        (result) => ({ ok: !result.isError, message: result.result.content[0].text }),
+        (error) => ({ ok: false, message: String(error) }),
+      );
+      assert.equal(outcome.ok, false);
+      assert.match(outcome.message, /not callable|not available|not found|unknown/i);
+      return emptyResult;
+    });
+  }, {
+    call, tools: ["workflow_status", "workflow_fixture"],
+    createSessionManager(cwd) {
+      const manager = SessionManager.inMemory(cwd);
+      manager.appendCustomEntry("factorio.workflow.v1", {
+        kind: "start", name: "Review", id: "a".repeat(36), session: manager.getSessionId(), at: Date.now(),
+      });
+      return manager;
+    },
+  });
+  const last = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await session.prompt("Show workflow status");
+  assert.equal(last().isError, false);
+  assert.equal(last().details.runs[0].status, "interrupted");
+  call.name = "workflow_fixture";
+  await session.prompt("Try the same lookup from inside a tool");
+  assert.equal(last().isError, false, last().content[0].text);
+  assert.equal(last().content[0].text, "Fixture finished");
+  assert.deepEqual(errors, []);
+});
+
+test("workflow activities use real Pi validation, restrictions, permission hooks, and result hooks", { timeout: 10_000 }, async (t) => {
+  const outcomes = [];
+  const checked = [];
+  const finished = [];
+  const { session, errors } = await startSession(t, (pi) => {
+    pi.on("tool_call", (event) => {
+      if (event.toolName !== "read") return;
+      checked.push([event.parentToolCallId, event.input.path]);
+      if (event.input.path === "blocked.txt") return { block: true, reason: "Fixture policy declined this read" };
+    });
+    pi.on("tool_result", (event) => {
+      if (event.toolName === "read") return { structuredContent: { passedResultHook: true } };
+    });
+    pi.on("tool_execution_end", (event) => {
+      if (event.parentToolCallId) finished.push([event.parentToolCallId, event.toolName, event.isError]);
+    });
+    registerWorkflowFixture(pi, async (_id, _params, signal, _update, ctx) => {
+      const grants = ["read", "write"];
+      const dispatch = createPiToolDispatcher(ctx, grants);
+      grants.push("bash");
+      for (const [tool, input] of [
+        ["read", { path: "fixture.txt" }],
+        ["read", { path: "blocked.txt" }],
+        ["read", {}],
+        ["write", { path: "not-written", content: "should not run" }],
+        ["bash", { command: "echo should-not-run" }],
+      ]) outcomes.push(await workflow.run({ tool, input }, { dispatch, signal }));
+      return emptyResult;
+    });
+  });
+  await session.prompt("Run the fixed workflow test");
+  assert.deepEqual(errors, []);
+  assert.equal(outcomes.length, 5);
+  assert.equal(outcomes[0].status, "completed");
+  assert.match(outcomes[0].value.content[0].text, /PI READ RESULT/);
+  assert.deepEqual(outcomes[0].value.structuredContent, { passedResultHook: true });
+  for (const [i, pattern] of [[1, /Fixture policy declined/], [2, /path.*missing/], [3, /not found|unknown tool/i]]) {
+    const { status, error } = outcomes[i];
+    assert.equal(status, "failed");
+    assert.ok(error instanceof PiToolActivityError);
+    assert.equal(error.toolName, i === 3 ? "write" : "read");
+    assert.match(error.message, pattern);
+    assert.match(error.result.content[0].text, pattern);
+  }
+  assert.equal(outcomes[4].status, "failed");
+  assert.match(outcomes[4].error.message, /not granted.*bash/i);
+  assert.deepEqual(checked, [["workflow_call", "fixture.txt"], ["workflow_call", "blocked.txt"]]);
+  assert.deepEqual(finished, [["workflow_call", "read", false], ["workflow_call", "read", true], ["workflow_call", "read", true], ["workflow_call", "write", true]]);
+});
+
+test("aborting the real Pi caller aborts the workflow tool and waits for its cleanup", { timeout: 10_000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const cleanup = Promise.withResolvers();
+  const outcomes = [];
+  const { session, errors } = await startSession(t, (pi) => {
+    pi.registerTool({
+      name: "fixture_slow", label: "Slow fixture", description: "Observe tool cancellation", parameters: Type.Object({}),
+      async execute(_id, _params, signal) {
+        signal.addEventListener("abort", () => aborted.resolve(signal.reason), { once: true });
+        started.resolve(signal);
+        await cleanup.promise;
+        signal.throwIfAborted();
+        return emptyResult;
+      },
+    });
+    registerWorkflowFixture(pi, async (_id, _params, signal, _update, ctx) => {
+      outcomes.push(await workflow.run({ tool: "fixture_slow", input: {} }, {
+        dispatch: createPiToolDispatcher(ctx, ["fixture_slow"]), signal,
+      }));
+      return emptyResult;
+    });
+  });
+  const prompting = session.prompt("Run the cancellable fixture");
+  try {
+    const prematureFinish = prompting.then(() => assert.fail("the caller settled before its nested tool started"));
+    const nestedSignal = await Promise.race([started.promise, prematureFinish]);
+    const stopping = session.abort();
+    const reason = await Promise.race([aborted.promise, stopping.then(() => assert.fail("the call settled without aborting its tool"))]);
+    assert.equal(nestedSignal.aborted, true);
+    assert.deepEqual(outcomes, []);
+    cleanup.resolve();
+    await stopping;
+    assert.deepEqual(outcomes, [{ status: "cancelled", reason }]);
+    assert.deepEqual(errors, []);
+  } finally {
+    cleanup.resolve();
+    await prompting;
+  }
+});

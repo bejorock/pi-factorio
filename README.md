@@ -1,0 +1,49 @@
+# Pi Factorio
+
+One Pi extension package, organized by feature. No monorepo or build step: Pi loads the TypeScript entry point directly.
+
+## Try it locally
+
+Use Node.js 22.19 or newer. Pi 1.6.1 is the tested host. Factorio is not published to npm yet.
+
+```sh
+npm ci
+npm run dev
+```
+
+In Pi, run `/factorio-status`. It should show **Pi Factorio is loaded.** To try the first feature, prompt Pi with **Use `ask` to ask whether I want to run or skip the tests. Don't run anything.** Pick an option or press Esc to cancel.
+
+## Layout
+
+```text
+src/
+  index.ts       Pi entry point; wires features together
+  core/          Shared harness code and the status smoke command
+  features/
+    ask/         Ask users questions and validate answers
+    notes/       Capture and retrieve notes
+    todos/       Track actionable tasks and their status
+    permission/  Decide which actions require approval
+    subagents/   Discover and run individual agents
+    workflow/    Run script bodies and report phase progress
+    teams/       Coordinate agents by role and assignment
+test/            Tests using Node's built-in test runner
+```
+
+Notes, todos, permissions, and teams are layout placeholders. Child-local calls do not go through the caller's tool hooks; Factorio does not add a separate permission system.
+
+[Ask](src/features/ask/README.md) shows single questions or short questionnaires, with optional Markdown previews and opt-in Moshi cards. [Standalone subagents](src/features/subagents/README.md) use `list_agents` and `subagent` to run one configured agent or a batch of up to eight tasks, with at most four children running at once. Granted Pi built-ins run in the child’s directory. Agents granted `ask` use the caller's questionnaire, one dialog at a time. The separate, opt-in `ask_supervisor` tool is child-only: individual children can pause for a parent agent decision without opening a human questionnaire or stopping their siblings. Long-running children have no fixed runtime limit after startup; `subagent_wait` can show status, rejoin, or cancel an open run. Optional wait limits return control without killing the child. [Workflows](src/features/workflow/README.md) run trusted JavaScript from `.pi/extensions/pi-factorio/workflows/<name>.js` with top-level `await` and optional progress phases. Use `/workflows` to pick a script or ask Pi to run it by name, then approve the run. The terminal shows phase progress. Scripts can declare Pi tool grants, including Bash and attached standalone delegation. `/workflow-runs` opens a workflow-only panel with recent runs, individual agent status, and live controls to pause or stop the attached run or stop or restart a running workflow agent. Opt-in recoverable scripts can resume an interrupted run from recorded activity results in the same saved Pi session. A separate opt-in lets you review and replay one agent or an agent-only phase without rerunning the script or its downstream work. See the [architecture and porting guide](docs/architecture.md) for how the pieces fit together and the [foundation completion gates](docs/foundation.md) for what's verified and what's still missing.
+
+For one-off work, ask Pi to run an [isolated inline workflow](src/features/workflow/README.md#run-an-inline-draft-then-optionally-save-it). Review the exact script in the terminal before approving it. Inline drafts can use Pi’s `read` tool or fan out to configured agents and join their results without saving a file first. Saving is separate and never overwrites a file.
+
+## Verify and release
+
+```sh
+npm run check
+npm test
+npm run check:package
+```
+
+The package check builds a temporary tarball, installs its runtime dependencies without extra copies of Pi, and loads it in a clean Pi session. The tarball includes the extension source, documentation, and changelog, not tests or development dependencies. See the [release checklist](docs/releasing.md) for approval and publishing steps.
+
+Once published under the proposed name, users can install the whole extension with `pi install npm:pi-factorio`. In a running Pi session, use `/reload` after installing.
