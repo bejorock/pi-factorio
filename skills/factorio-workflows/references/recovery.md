@@ -13,6 +13,12 @@ Recovery bounds: direct checkpoints cover up to 256 calls, 64 KiB of JSON per re
 
 On Linux with supported filesystem locking/hard links and util-linux `flock`, Pi's exit releases the kernel claim even after a hard kill. Don't remove `.factorio-workflow.flock`. Older PID-only locks and unsupported hosts don't automatically reclaim uncertain locks. If the error names a legacy `.factorio-workflow.lock` marker, close other Pi copies and verify the former owner is gone before removing only that legacy marker. A cleared lock cannot make unknown effects safe.
 
+## Workflow run state
+
+Only the original run's resume can reopen its private state. State transactions persist each result in the same commit as its mutation. A replayed `get` or `list` returns its historical result, not the latest database view. If Pi died after SQLite committed but before the workflow journal settled, the receipt resolves the operation. An intent without a receipt can proceed only at the unchanged operation frontier; missing, corrupt, or inconsistent state blocks recovery before approval. Recovery repeats the check with the session locked.
+
+State-granted agents are not considered tool-free even if their profile has no other tools. Unconfirmed attempts block resume. Manual stateful-agent restarts, selective replay, edited reruns and parallel relaunch are not supported for these runs. There is no undo on cancellation, and starting over creates an empty store rather than cloning the old one. See the [workflow state authoring contract](authoring.md#workflow-run-state) for the exact APIs and limits.
+
 ## Edit and rerun an inline workflow
 
 Use `workflow_run({ editFromId })` to open the original in Pi's terminal editor, or `{ editFromId, source }` for a proposed replacement. Requires an eligible finished recoverable inline agent-only (`tools: ["agent"]`) run with sequential fresh, tool-free jobs. Source may change; args cannot. No direct tools, parallel calls, restarted agents, uncertain effects or stopped source runs.

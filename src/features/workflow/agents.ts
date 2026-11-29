@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { asRecord } from "../../core/jsonl.ts";
 import { compileStructuredOutput, OUTPUT_SCHEMA_BYTES, STRUCTURED_VALUE_BYTES } from "../../core/structured-output.ts";
-import { TOOL_NAME } from "../../core/tool-bridge.ts";
+import { TOOL_NAME, type ParentTool } from "../../core/tool-bridge.ts";
 import { createForkHandoff } from "../subagents/context.ts";
 import { createNestedBudget, runChildTree } from "../subagents/nesting.ts";
 import { loadChildPreparation } from "../subagents/prepare.ts";
@@ -14,17 +14,19 @@ import type { ActivityRequest } from "./engine.ts";
 import { workflowJson } from "./journal-json.ts";
 import type { JournalRun } from "./journal.ts";
 import type { WorkflowPause } from "./pause.ts";
+import { createWorkflowStateTool, type WorkflowState } from "./state.ts";
 
 function readTask(input: unknown) {
-  const invalid = () => new Error('Agent activity needs { key, agent, task, cwd?, context?, overrides?, outputSchema? }; key must be unique and task must not be blank.');
+  const invalid = () => new Error('Agent activity needs { key, agent, task, cwd?, context?, overrides?, outputSchema?, state? }; key must be unique and task must not be blank.');
   if (!input || typeof input !== "object" || Array.isArray(input)) throw invalid();
   const fields = Object.getOwnPropertyDescriptors(input);
-  if (Reflect.ownKeys(fields).some((key) => typeof key !== "string" || !["key", "agent", "task", "cwd", "context", "overrides", "outputSchema"].includes(key) || !("value" in fields[key]))) throw invalid();
-  const { key, agent, task, cwd, context, overrides, outputSchema } = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
+  if (Reflect.ownKeys(fields).some((key) => typeof key !== "string" || !["key", "agent", "task", "cwd", "context", "overrides", "outputSchema", "state"].includes(key) || !("value" in fields[key]))) throw invalid();
+  const { key, agent, task, cwd, context, overrides, outputSchema, state } = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
   if (typeof key !== "string" || !workflowAgentKey.test(key)
       || typeof agent !== "string" || !TOOL_NAME.test(agent)
       || typeof task !== "string" || task.length > 32_000 || !task.trim()
       || (context !== undefined && context !== "fresh" && context !== "fork")
+      || (state !== undefined && typeof state !== "boolean")
       || (cwd !== undefined && (typeof cwd !== "string" || cwd.length > 4_096 || !cwd.trim() || /[\x00-\x1f\x7f]/.test(cwd)))) throw invalid();
   let schema: Record<string, unknown> | undefined;
   if (outputSchema !== undefined) {
@@ -35,7 +37,7 @@ function readTask(input: unknown) {
     if (Buffer.byteLength(json) > OUTPUT_SCHEMA_BYTES) throw new Error("outputSchema exceeds 16 KiB.");
     schema = JSON.parse(json) as Record<string, unknown>;
   }
-  return { key, agent, task, cwd, context: context as "fresh" | "fork" | undefined, overrides, schema };
+  return { key, agent, task, cwd, context: context as "fresh" | "fork" | undefined, overrides, schema, state: state === true };
 }
 
 type Task = ReturnType<typeof readTask>;
@@ -53,8 +55,8 @@ async function prepareRequest(ctx: ExtensionToolContext, prepare: ChildPreparati
   signal.throwIfAborted();
   if (!allowAmbientExtensions && delegation) throw new Error("Recoverable workflows and replay do not support nested delegation.");
   const fingerprint = createHash("sha256")
-    .update(JSON.stringify({ version: 1, agent: task.agent, options, tools, ...(delegation && { delegation }), ...(fork && { fork }), phase: request.phase, parentCwd: ctx.cwd, outputSchema: task.schema })).digest("hex");
-  return { options, tools, toolFree, fork, fingerprint, delegation };
+    .update(JSON.stringify({ version: 1, agent: task.agent, options, tools, ...(delegation && { delegation }), ...(fork && { fork }), phase: request.phase, parentCwd: ctx.cwd, outputSchema: task.schema, ...(task.state && { state: true }) })).digest("hex");
+  return { options, tools, toolFree: toolFree && !task.state, fork, fingerprint, delegation };
 }
 
 type PreparedReplay = ReadonlyMap<ActivityRequest, Awaited<ReturnType<typeof prepareRequest>>>;
@@ -211,7 +213,7 @@ export function createWorkflowAgents(
   onInspection?: (key: string, attempt: number | undefined, patch: AgentInspection) => void,
   edited?: { readonly toolFree: true; readonly plan?: EditedAgentPlan },
   parallel?: { readonly plan?: ParallelAgentPlan },
-  isolated = false,
+  isolated = false, state?: WorkflowState,
 ) {
   const inspect = (key: string, attempt: number | undefined, patch: AgentInspection) => {
     try { onInspection?.(key, attempt, patch); } catch { /* Inspection is advisory. */ }
@@ -251,6 +253,7 @@ export function createWorkflowAgents(
       activitySignal.throwIfAborted();
       if (!allowed) throw new Error('Declare "agent" in meta.tools before running workflow agents.');
       const task = readTask(request.input);
+      if (task.state && !state) throw new Error('Agent state access requires the workflow_state grant.');
       const validate = resultValidator(task);
       const replayInput = journal?.capturesAgentInputs ? workflowJson({ input: request.input, phase: request.phase, sequence: request.sequence }) : undefined;
       if (submitted.has(task.key)) throw new Error(`Workflow agent ${task.key} was already submitted.`);
@@ -319,7 +322,8 @@ export function createWorkflowAgents(
             const recentTools: string[] = [];
             inspect(task.key, number, { tools: [] });
             const dispatch = (name: string, args: unknown, nestedSignal: AbortSignal) => ctx.executeTool(name, args, { signal: nestedSignal });
-            const parentTools = tools.map((tool) => ({ ...tool, invoke: (args: unknown, nestedSignal: AbortSignal) => dispatch(tool.name, args, nestedSignal) }));
+            const parentTools: ParentTool[] = tools.map((tool) => ({ ...tool, invoke: (args: unknown, nestedSignal: AbortSignal) => dispatch(tool.name, args, nestedSignal) }));
+            if (task.state && state) parentTools.push(createWorkflowStateTool(state, task.key, number, combined));
             const parentContext = fork ? await forkHandoff() : undefined;
             if (combined.aborted) return { status: "cancelled" };
             const childOptions = { ...options, ...(parentContext && { parentContext }), ...(task.schema && { outputSchema: task.schema }),
@@ -377,9 +381,9 @@ export function createWorkflowAgents(
       } finally { attempts.delete(task.key); }
   }
   return {
-    canControl: parallel ? () => false : scheduler.canControl,
+    canControl: (key: string, attempt: number, action: AgentControl) => !parallel && (!state || action !== "restart") && scheduler.canControl(key, attempt, action),
     control(key: string, attempt: number, action: AgentControl) {
-      if (parallel || !scheduler.control(key, attempt, action)) return false;
+      if (parallel || (state && action === "restart") || !scheduler.control(key, attempt, action)) return false;
       report({ key, status: action === "stop" ? "stopping" : "restarting", ...attempts.get(key) });
       return true;
     },

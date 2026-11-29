@@ -24,7 +24,7 @@ This example has no tools or ambient extensions. If it needs to read files, chan
 
 ## Every recognized YAML property
 
-Only `name`, `description`, and a nonblank Markdown body are required. Omit unused optional keys rather than inventing values. Unknown keys aren't interpreted as features. In particular, there's no `modelCategory` or profile `permission` setting.
+Only `name`, `description`, and a nonblank Markdown body are required. Omit unused optional keys rather than inventing values. Unknown keys aren't interpreted as features. There is no profile `permission` setting.
 
 | Property | Accepted value and behavior |
 | --- | --- |
@@ -32,8 +32,9 @@ Only `name`, `description`, and a nonblank Markdown body are required. Omit unus
 | `description` | Required nonblank string, up to 500 characters. Explain what the agent is for; `list_agents` shows it. |
 | `package` | Optional nonblank label, up to 100 characters. Groups/labels the listing; doesn't install anything. |
 | `tools` | Up to 32 distinct exact tool names or MCP selectors; YAML list or comma-separated string. Omitted uses child Pi defaults (normally `read`, `bash`, `edit`, `write`). `[]` or a bare `tools:` means no user tools. An explicit nonempty list replaces the defaults. No wildcard tool names. |
-| `model` | Pi model ID or `provider/model-id`, optionally ending in a supported `:thinking` suffix, e.g. `provider/model-id:high`. Omitted uses the caller model. The selector allows 1–200 ASCII characters: initial letter/digit, then letters/digits and `._:/-`. The model and credentials must work in the fresh child Pi environment. |
-| `fallbackModels` | Up to eight ordered model selectors, using the same syntax. Default none. Only eligible recognized model failures before any tool call can switch; configured MCP, discovered or explicitly loaded extensions, or inherited skills disable fallback. The hard child deadline covers all attempts. An explicit per-call model disables this list unless that call also supplies `fallbackModels`. |
+| `model` | Pi model ID or `provider/model-id`, optionally ending in a supported `:thinking` suffix, e.g. `provider/model-id:high`. Used when no `modelCategory` is active. With neither field, Factorio uses Pi's configured default, then the caller's model if Pi has no explicit default. The selector allows 1–200 ASCII characters: initial letter/digit, then letters/digits and `._:/-`. The model and credentials must work in the fresh child Pi environment. |
+| `modelCategory` | `high`, `medium`, or `low`. Looks up the model in Factorio's user settings and wins over `model`, including its thinking suffix. An unset or unknown mapped model is a launch error, not permission to use `model` instead. |
+| `fallbackModels` | Up to eight ordered model selectors, using the same syntax. Default none. Only eligible recognized model failures before any tool call can switch; configured MCP, discovered or explicitly loaded extensions, or inherited skills disable fallback. The hard child deadline covers all attempts. A per-call `model` or `modelCategory` override disables this list unless the same call also supplies `fallbackModels`. |
 | `thinking` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `false`. Omit or set `false` to leave Pi's setting alone. A model selector's thinking suffix takes priority. This is reasoning effort, not a model category. |
 | `allowOverride` | YAML boolean, default `true`. `false` rejects any per-call `overrides`, even `{}`; omit the argument to use the profile. |
 | `systemPromptMode` | `append` (default) adds the body to Pi's prompt. `replace` substitutes the body for Pi's system prompt; Factorio's runtime instructions and any structured result contract still apply. |
@@ -63,11 +64,27 @@ Ordinary list fields in this table accept at most 16 items unless a narrower or 
 - **MCP:** Use `mcp:server/tool` for one tool or `mcp:server` for the selected server's tools. The server must be enabled in personal `mcp.json` or, for a trusted caller project, `.pi/mcp.json`. The child connects only to selected servers. A missing selection fails closed. MCP tools are child-local; no caller proxy or resource tools are provided.
 - **Tool-free workflows:** Use `tools: []`, `extensions: []`, and no `subagentOnlyExtensions`, inherited skills or project context. Use `fresh`. Leaving `tools` out is not tool-free. See the [workflow recovery rules](../../factorio-workflows/references/recovery.md) before relying on checkpoint reuse or retry.
 
+## Configure model categories
+
+Run `/factorio-config` in Pi's terminal UI. Pick `high`, `medium`, or `low`, then choose an available Pi model or clear the mapping. This edits `$PI_CODING_AGENT_DIR/factorio-settings.json` (`~/.pi/agent/factorio-settings.json` by default), not Pi's `settings.json`. Use an exact `provider/model-id` for each category. For example:
+
+```json
+{
+  "modelCategories": {
+    "high": "provider/strong-model",
+    "medium": "provider/general-model",
+    "low": "provider/fast-model"
+  }
+}
+```
+
+The names are labels, not thinking levels. Set `modelCategory: medium` in any number of profiles, then edit the one mapping to change future launches. This applies to standalone, nested and workflow-owned agents. A change in the resolved model also changes the identity used for recorded continuation and workflow recovery.
+
 ## Per-call overrides, not YAML properties
 
-Pass `overrides` on one task or on an individual entry of a batch/group. The exact allowed keys are `description`, `package`, `tools`, `model`, `fallbackModels`, `thinking`, `systemPromptMode`, `timeoutMs`, `maxSubagentDepth`, `defaultContext`, `inheritProjectContext`, `inheritSkills`, `skill` or `skills`, `skillPath`, `defaultReads`, `memory`, `extensions`, `subagentOnlyExtensions`, `turnBudget`, `toolBudget`, `completionGuard`, and `instructions`. `name` and `allowOverride` cannot be overridden. `description` and `package` remain listing metadata; `skillPath` and `defaultReads` still have no launch effect.
+Pass `overrides` on one task or on an individual entry of a batch/group. The exact allowed keys are `description`, `package`, `tools`, `model`, `modelCategory`, `fallbackModels`, `thinking`, `systemPromptMode`, `timeoutMs`, `maxSubagentDepth`, `defaultContext`, `inheritProjectContext`, `inheritSkills`, `skill` or `skills`, `skillPath`, `defaultReads`, `memory`, `extensions`, `subagentOnlyExtensions`, `turnBudget`, `toolBudget`, `completionGuard`, and `instructions`. `name` and `allowOverride` cannot be overridden. `description` and `package` remain listing metadata; `skillPath` and `defaultReads` still have no launch effect.
 
-Use the types and limits above, but pass JSON values: real booleans and numbers, `[]` to clear lists, and `memory: null` to clear configured memory. Lists and budget objects replace whole fields; omitted keys keep the profile values. `instructions` must be nonblank, up to 32 KiB UTF-8 with no NUL. It replaces the Markdown body, not the task or runtime instructions. `context` still takes precedence over `defaultContext`. An override model's thinking suffix wins over a separate `thinking` override. If no override suffix is set, `overrides.thinking` takes precedence over the profile. An override model uses no inherited fallback list; pass `fallbackModels` explicitly on the same call if needed.
+Use the types and limits above, but pass JSON values: real booleans and numbers, `[]` to clear lists, `memory: null` to clear configured memory, and `modelCategory: null` to clear the category for one call. A remaining category wins over `overrides.model`; to select an exact model instead, pass `overrides: { modelCategory: null, model: "provider/model-id" }`. Lists and budget objects replace whole fields; omitted keys keep the profile values. `instructions` must be nonblank, up to 32 KiB UTF-8 with no NUL. It replaces the Markdown body, not the task or runtime instructions. `context` still takes precedence over `defaultContext`. An override model's thinking suffix wins over a separate `thinking` override. If no override suffix is set, `overrides.thinking` takes precedence over the profile. An override of the model or category uses no inherited fallback list; pass `fallbackModels` explicitly on the same call if needed.
 
 ```js
 subagent({

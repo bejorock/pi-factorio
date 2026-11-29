@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { getKeybindings } from "@earendil-works/pi-tui";
+import piFactorio from "../src/index.ts";
+import { readModelCategories } from "../src/core/settings.ts";
+import { readChildOverrides } from "../src/core/child-overrides.ts";
+import { discoverAgents } from "../src/features/subagents/agents.ts";
+import { loadChildPreparation } from "../src/features/subagents/prepare.ts";
+import { createWorkflowAgents } from "../src/features/workflow/agents.ts";
+
+async function setup(t) {
+  const home = await mkdtemp(join(tmpdir(), "factorio-model-category-"));
+  const cwd = join(home, "project");
+  const agentDir = join(home, "config");
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(home, { recursive: true, force: true });
+  });
+  const settings = join(agentDir, "factorio-settings.json");
+  const define = (name, config = "") => writeFile(join(agentDir, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Fixture\ntools: []\n${config}---\nFinish.\n`);
+  return { cwd, agentDir, settings, define };
+}
+
+const pi = { getAllTools: () => [], getActiveTools: () => [] };
+const models = ["fast", "smart", "cheap"].map((id) => ({ provider: "fixture", id }));
+const registry = { getAvailable: () => models, find: (provider, id) => models.find((entry) => entry.provider === provider && entry.id === id) };
+
+test("modelCategory precedence is shared by standalone, workflow and nested preparation", async (t) => {
+  const { cwd, agentDir, settings, define } = await setup(t);
+  await writeFile(join(agentDir, "settings.json"), '{"defaultProvider":"fixture","defaultModel":"default"}');
+  await writeFile(join(cwd, ".pi", "settings.json"), '{"defaultModel":"project"}');
+  await writeFile(settings, '{"modelCategories":{"high":"fixture/smart","medium":"fixture/fast","low":"fixture/cheap"}}');
+  await define("default-model");
+  await define("explicit", "model: fixture/explicit\n");
+  await define("category-only", "modelCategory: medium\n");
+  await define("both", "model: fixture/explicit:xhigh\nmodelCategory: high\nthinking: low\n");
+  await define("locked", "modelCategory: high\nallowOverride: false\n");
+  await define("invalid", "modelCategory: premium\n");
+  const discovered = await discoverAgents(cwd, true, agentDir);
+  assert.match(discovered.errors.join("\n"), /Invalid modelCategory/);
+  assert.equal(discovered.agents.find(({ name }) => name === "both").modelCategory, "high");
+  const ctx = { cwd, tools: [], isProjectTrusted: () => true, model: { provider: "fixture", id: "active" }, modelRegistry: registry };
+  const signal = new AbortController().signal;
+  const prepare = await loadChildPreparation(pi, ctx, signal);
+  const choose = async (agent, overrides, caller) => (await prepare({ agent, task: "Task", overrides }, !!caller, 1, "fresh", false, caller)).options;
+  assert.equal((await choose("default-model")).model, "fixture/project");
+  assert.equal((await choose("explicit")).model, "fixture/explicit");
+  assert.equal((await choose("category-only")).model, "fixture/fast");
+  assert.equal((await choose("both")).model, "fixture/smart");
+  assert.equal((await choose("both")).thinking, "low");
+  assert.equal((await choose("both", { model: "fixture/other" })).model, "fixture/smart");
+  assert.equal((await choose("both", { modelCategory: null, model: "fixture/other:medium" })).model, "fixture/other");
+  assert.equal((await choose("both", { modelCategory: null, model: "fixture/other:medium" })).thinking, "medium");
+  assert.equal((await choose("both", { modelCategory: "low" }, { cwd, depth: 1, limit: 2 })).model, "fixture/cheap");
+  await assert.rejects(choose("locked", { modelCategory: null }), /allowOverride: false/);
+  assert.throws(() => readChildOverrides({ modelCategory: "arbitrary" }), /Invalid overrides/);
+  const isolated = await loadChildPreparation(pi, ctx, signal, true);
+  assert.equal((await isolated({ agent: "both", task: "Task", overrides: { modelCategory: "low" } }, true, 1)).options.model, "fixture/cheap");
+  await writeFile(settings, '{"modelCategories":{"high":"fixture/fast","medium":"fixture/missing"}}');
+  assert.equal((await choose("both")).model, "fixture/smart", "one preparation retains its mapping snapshot");
+  const next = await loadChildPreparation(pi, { ...ctx, isProjectTrusted: () => false }, signal);
+  assert.equal((await next({ agent: "both", task: "Task" }, true, 1)).options.model, "fixture/fast");
+  assert.equal((await next({ agent: "default-model", task: "Task" }, true, 1)).options.model, "fixture/default");
+  await assert.rejects(next({ agent: "category-only", task: "Task" }, true, 1), /not in Pi's model registry/);
+  await writeFile(settings, '{}');
+  const unmapped = await loadChildPreparation(pi, ctx, signal);
+  await assert.rejects(unmapped({ agent: "both", task: "Task" }, true, 1), /No model is configured.*high.*factorio-config/);
+});
+
+test("a changed category mapping invalidates a workflow checkpoint instead of reusing its output", async (t) => {
+  const { cwd, settings, define } = await setup(t);
+  await define("categorized", "modelCategory: high\n");
+  const ctx = { cwd, tools: [], isProjectTrusted: () => true, modelRegistry: registry };
+  const signal = new AbortController().signal;
+  const records = [];
+  const request = { name: "agent", sequence: 1, input: { key: "review", agent: "categorized", task: "Review" } };
+  await writeFile(settings, '{"modelCategories":{"high":"fixture/smart"}}');
+  const first = createWorkflowAgents(pi, ctx, async ({ model }) => {
+    assert.equal(model, "fixture/smart");
+    return { status: "completed", text: "done" };
+  }, { recoverable: true, recordedAgents: [], commitAgent(record) { records.push(record); } }, signal, true);
+  t.after(() => first.close());
+  await first.dispatch(request, signal);
+  assert.ok(records.some(({ kind }) => kind === "settled"));
+  await writeFile(settings, '{"modelCategories":{"high":"fixture/fast"}}');
+  const resumed = createWorkflowAgents(pi, ctx, () => assert.fail("unexpected child launch"), {
+    recoverable: true, recordedAgents: records,
+  }, signal, true);
+  t.after(() => resumed.close());
+  await assert.rejects(resumed.dispatch(request, signal), /changed since checkpoint/);
+});
+
+test("/factorio-config saves, clears and cancels without touching Pi settings", async (t) => {
+  const { cwd, agentDir, settings } = await setup(t);
+  const piSettings = join(agentDir, "settings.json");
+  await writeFile(piSettings, '{"defaultModel":"unchanged"}');
+  const commands = new Map();
+  piFactorio({ registerCommand: (name, options) => commands.set(name, options), registerTool() {}, on() {} });
+  const command = commands.get("factorio-config");
+  assert.ok(command);
+  const notices = [];
+  const enter = "\r", esc = "\x1b", down = "\x1b[B", up = "\x1b[A";
+  const open = async (interact, mode = "tui") => {
+    let driving;
+    await command.handler("", {
+      cwd, hasUI: true, mode, isIdle: () => true, modelRegistry: registry,
+      ui: { notify: (message) => notices.push(message), custom: (factory) => new Promise((resolve, reject) => {
+        let rendered;
+        const theme = { fg: (_color, text) => text, bold: (text) => text };
+        const panel = factory({ requestRender: () => { rendered?.(); rendered = undefined; } }, theme, getKeybindings(), resolve);
+        const screen = () => panel.render(100).join("\n");
+        const keys = (...keys) => keys.forEach((key) => panel.handleInput(key));
+        const save = async (search, label) => {
+          for (const char of search) keys(char);
+          const next = new Promise((resolve) => { rendered = resolve; });
+          panel.handleInput(enter);
+          await next;
+          if (screen().includes("Saving…")) await new Promise((resolve) => { rendered = resolve; });
+          assert.match(screen(), new RegExp(`${label} saved`));
+        };
+        driving = Promise.resolve().then(() => interact({ keys, screen, save }));
+        void driving.catch(reject);
+      }) },
+    });
+    await driving;
+  };
+  await open(async ({ keys, screen, save }) => {
+    assert.match(screen(), /Factorio settings[\s\S]*Model categories/);
+    keys(enter);
+    assert.match(screen(), /Edit high/);
+    keys(esc);
+    assert.match(screen(), /Model categories/);
+    await assert.rejects(readFile(settings), { code: "ENOENT" });
+    keys(enter);
+    await save("smart", "high");
+    keys(down, enter);
+    await save("fast", "medium");
+    assert.deepEqual(await readModelCategories(settings), { high: "fixture/smart", medium: "fixture/fast" });
+    keys(up, enter);
+    await save("clear", "high");
+    keys(esc);
+  });
+  assert.deepEqual(await readModelCategories(settings), { medium: "fixture/fast" });
+  await open(undefined, "rpc");
+  assert.match(notices.at(-1), /terminal UI/);
+  assert.equal(await readFile(piSettings, "utf8"), '{"defaultModel":"unchanged"}');
+  await writeFile(settings, '{"modelCategories":{"medium":"missing-provider"}}');
+  await open(undefined);
+  assert.match(notices.at(-1), /Invalid Factorio settings/);
+  assert.equal(await readFile(settings, "utf8"), '{"modelCategories":{"medium":"missing-provider"}}');
+});

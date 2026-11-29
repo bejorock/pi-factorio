@@ -1,6 +1,6 @@
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { modelSelector, parseAgentSettings, thinkingLevels, type AgentSettings } from "./agent-profile.ts";
+import { modelCategories, modelSelector, parseAgentSettings, thinkingLevels, type AgentSettings } from "./agent-profile.ts";
 
 const instructionBytes = 32 * 1024;
 const list = (maxItems = 16) => Type.Union([Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { maxItems }), Type.String({ maxLength: 65_536 })]);
@@ -9,7 +9,8 @@ export const childOverridesSchema = Type.Object({
   description: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
   package: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
   tools: Type.Optional(list(32)),
-  model: Type.Optional(Type.String({ pattern: modelSelector.source, description: "Model for this call only. Inherited fallbacks are disabled unless fallbackModels is supplied here too." })),
+  model: Type.Optional(Type.String({ pattern: modelSelector.source, description: "Model for this call only when no category is active. Inherited fallbacks are disabled unless fallbackModels is supplied here too." })),
+  modelCategory: Type.Optional(Type.Union([Type.Null(), ...modelCategories.map((category) => Type.Literal(category))], { description: "Choose a model category for this call, or null to clear the profile category and use the model/default." })),
   fallbackModels: Type.Optional(list(8)),
   thinking: Type.Optional(Type.Union([Type.Literal(false), ...thinkingLevels.map((level) => Type.Literal(level))])),
   systemPromptMode: Type.Optional(Type.Union([Type.Literal("append"), Type.Literal("replace")])),
@@ -72,8 +73,8 @@ export function readChildOverrides(value: unknown): ChildOverrides | undefined {
     throw new Error("overrides.instructions must be non-blank text of at most 32 KiB without NUL characters.");
   }
   try {
-    const parsed = parseAgentSettings(raw);
-    // Do not erase omitted settings. memory: null intentionally clears the file.
+    const parsed = parseAgentSettings({ ...raw, modelCategory: raw.modelCategory ?? undefined });
+    // Omitted keys are untouched. Null intentionally clears memory or category.
     return Object.fromEntries(Object.keys(raw).map((key) => {
       if (key === "instructions") return [key, raw.instructions];
       const field = key === "skill" ? "skills" : key as keyof AgentSettings;

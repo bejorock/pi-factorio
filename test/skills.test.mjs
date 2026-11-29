@@ -85,7 +85,7 @@ test("the profile reference lists each supported YAML key and its example is dis
   const frontmatter = reference("subagents", "frontmatter");
   assert.deepEqual(tableKeys(frontmatter), [
     "allowOverride", "completionGuard", "defaultContext", "defaultReads", "description", "extensions", "fallbackModels",
-    "inheritProjectContext", "inheritSkills", "maxSubagentDepth", "memory", "model", "name", "package", "skill", "skillPath",
+    "inheritProjectContext", "inheritSkills", "maxSubagentDepth", "memory", "model", "modelCategory", "name", "package", "skill", "skillPath",
     "skills", "subagentOnlyExtensions", "systemPromptMode", "thinking", "timeoutMs", "toolBudget", "tools", "turnBudget",
   ].sort());
   const [profile] = codeExamples(frontmatter, "markdown");
@@ -144,7 +144,21 @@ test("the workflow references cover metadata and their examples compile and join
     "agentReplay", "description", "isolated", "name", "parallelRelaunch", "phases", "recoverable", "tools",
   ]);
   const [starter] = codeExamples(skills.workflows.text, "js");
-  const [parallel, structured] = codeExamples(authoring, "js");
+  const [state, parallel, structured] = codeExamples(authoring, "js");
+  const stateWorkflow = compileIsolatedWorkflow(state);
+  assert.deepEqual(stateWorkflow.grants, ["workflow_state"]);
+  const operations = [];
+  assert.deepEqual(await stateWorkflow.compiled.run(undefined, {
+    dispatch: ({ name, input }) => {
+      assert.equal(name, "workflow_state");
+      operations.push(JSON.parse(JSON.stringify(input)));
+      return input.op === "get" ? { found: false } : { ok: true, revision: 1 };
+    },
+  }), { status: "completed", value: { ok: true, revision: 1 } });
+  assert.deepEqual(operations, [
+    { op: "get", key: "review/status" },
+    { op: "set", key: "review/status", value: { done: true }, expectedRevision: null },
+  ]);
   const [group] = codeExamples(reference("workflows", "recovery"), "js");
   assert.deepEqual(compileIsolatedWorkflow(starter).grants, ["read"]);
   const parallelWorkflow = compileIsolatedWorkflow(parallel);

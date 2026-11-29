@@ -2,13 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createRunner, type RunSubagent } from "../subagents/runner.ts";
+import { WORKFLOW_STATE_ACTIVITY, type WorkflowState } from "./state.ts";
 import { createWorkflowDispatcher } from "./activities.ts";
 import { createWorkflowAgents, prepareWorkflowAgentReplay, previewEditedAgents, previewParallelRelaunch } from "./agents.ts";
 import type { ActivityRequest } from "./engine.ts";
 import { displayLine, inspectWorkflow, listSavedWorkflows, type WorkflowSnapshot } from "./catalog.ts";
 import { reviewDraft } from "./draft-review.ts";
 import { compileIsolatedWorkflow, MAX_DRAFT_BYTES } from "./isolated.ts";
-import { inspectAgentReplay, inspectPhaseReplay, openAgentReplayJournal, openEditedJournal, openJournal, openParallelJournal, preflightEditedRerun, preflightParallelRelaunch, preflightWorkflowResume, readInlineResume, type JournalRun, type PhaseReplayPlan } from "./journal.ts";
+import { inspectAgentReplay, inspectPhaseReplay, openAgentReplayJournal, openEditedJournal, openJournal, openParallelJournal, preflightStateResume, preflightEditedRerun, preflightParallelRelaunch, preflightWorkflowResume, readInlineResume, type JournalRun, type PhaseReplayPlan } from "./journal.ts";
 import { registerWorkflowProgress } from "./progress.ts";
 import { createWorkflowPause } from "./pause.ts";
 import { registerWorkflowRuns } from "./runs-panel.ts";
@@ -168,6 +169,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
       const lifetime = running = new AbortController();
       if (inline) draftLifetime = lifetime;
       let journal: JournalRun | undefined;
+      let state: WorkflowState | undefined;
       let agents: ReturnType<typeof createWorkflowAgents> | undefined;
       let live: ReturnType<typeof runs.begin> | undefined;
       let final: ReturnType<typeof output> | undefined;
@@ -202,6 +204,8 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
         const name = savedName ?? displayLine(workflow.meta.name);
         const isolated = workflow.meta.isolated === true;
         const grouped = workflow.meta.parallelRelaunch === true;
+        const usesState = grants.includes(WORKFLOW_STATE_ACTIVITY);
+        if (usesState && !ctx.sessionManager?.getSessionFile()) return output("failed", "Workflow state requires a saved Pi session.");
         if (grouped && (!inline || editing)) return output("failed", "Parallel relaunch is only supported in recoverable inline workflows, not saved or edited reruns.");
         if (runSignal.aborted) return cancelled();
         if (selected && selected.snapshot.source !== source) return output("failed", "Saved workflow changed since selection. Review it and pick it again.");
@@ -217,7 +221,9 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
           : "This saved JavaScript runs with Pi's host privileges, not in a sandbox. Approve only if you have reviewed and trust the file.";
         const delegationNote = grants.includes("subagent") || grants.includes("agent") ? "\nSubagents can run child-local tools and extensions. Trusted host workflows can replace their grants per call; isolated workflows can only narrow configured grants. This session's tool hooks do not govern child-local tools. Forked tasks may send selected parent conversation text to the parent model for a handoff." : "";
         const replayNote = workflow.meta.agentReplay ? "\nThis workflow also saves agent tasks, inputs and schemas in this session for individual or phase replay. Do not put secrets in those inputs." : "";
+        const stateNote = usesState ? "\nRun state is private to this run and retained locally for recovery. Do not store secrets. Agents need a separate per-task state grant." : "";
         const interrupted = resumeId === undefined ? []
+          : usesState ? await preflightStateResume(ctx, name, source, input, resumeId, inlineSnapshot, runSignal)
           : preflightWorkflowResume(ctx, name, source, input, workflow.meta.recoverable === true, resumeId, workflow.meta.agentReplay === true, inlineSnapshot);
         if (hash && !inlineResume && (!await reviewDraft(ctx, source, hash, runSignal) || runSignal.aborted)) return cancelled();
         const editedPlan = editBase ? await previewEditedAgents(pi, ctx, workflow, input, editBase.checkpoints, runSignal) : undefined;
@@ -235,7 +241,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
           : workflow.meta.recoverable ? "\nThis workflow saves activity and workflow-agent outputs in the Pi session for recovery." : "";
         const approveLabel = parallelBase ? "Relaunch workflow" : editBase ? "Run edited workflow" : resumeId ? "Resume workflow" : approve;
         const choice = await ctx.ui.select(
-          `${parallelBase ? "Relaunch" : editBase ? "Rerun edited" : resumeId ? "Resume" : "Run"} ${inline ? "inline" : "saved"} workflow ${name}?\n${path}\n${privilegeNote}\nPi activity grants: ${grants.join(", ") || "none"}.${delegationNote}${recoveryNote}${replayNote}${editedNote}${parallelNote}\nArgs: ${preview}`,
+          `${parallelBase ? "Relaunch" : editBase ? "Rerun edited" : resumeId ? "Resume" : "Run"} ${inline ? "inline" : "saved"} workflow ${name}?\n${path}\n${privilegeNote}\nPi activity grants: ${grants.join(", ") || "none"}.${delegationNote}${recoveryNote}${replayNote}${editedNote}${parallelNote}${stateNote}\nArgs: ${preview}`,
           ["Cancel", approveLabel], { signal: runSignal, blockedKind: "permission" },
         );
         if (choice !== approveLabel || runSignal.aborted) return cancelled();
@@ -243,14 +249,16 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
         const session = ctx.sessionManager?.getSessionId();
         journal = parallelBase ? openParallelJournal(pi, ctx, parallelBase, name, inlineSnapshot!, MAX_DRAFT_BYTES)
           : editBase ? openEditedJournal(pi, ctx, editBase, name, inlineSnapshot!, MAX_DRAFT_BYTES)
-          : openJournal(pi, ctx, name, source, input, workflow.meta.recoverable === true, resumeId, workflow.meta.agentReplay === true, interrupted, inlineSnapshot);
+          : openJournal(pi, ctx, name, source, input, workflow.meta.recoverable === true, resumeId, workflow.meta.agentReplay === true, interrupted, inlineSnapshot, usesState);
+        if (usesState) state = await journal!.openState();
+        runSignal.throwIfAborted();
         const replayOf = parallelBase ? { runId: parallelBase.runId, edited: true as const, parallel: true as const }
           : editBase && { runId: editBase.runId, edited: true as const };
         live = runs.begin(name, journal?.id, journal?.priorAgentViews, replayOf);
         // Isolated drafts do not support pausing yet.
         const pause = isolated ? undefined : createWorkflowPause();
         agents = createWorkflowAgents(pi, ctx, runAgent, journal, runSignal, grants.includes("agent"), live.agent, pause, undefined, live.agentActivity, live.agentInspection,
-          editing ? { toolFree: true, plan: editedPlan } : undefined, grouped ? { plan: parallelPlan } : undefined, isolated);
+          editing ? { toolFree: true, plan: editedPlan } : undefined, grouped ? { plan: parallelPlan } : undefined, isolated, state);
         const activeView = live;
         const controlledAgents = agents;
         live.controls({
@@ -265,7 +273,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
           canControl: controlledAgents.canControl,
           control: controlledAgents.control,
         });
-        const dispatch = createWorkflowDispatcher(ctx, grants.filter((grant) => grant !== "agent"));
+        const dispatch = createWorkflowDispatcher(ctx, grants.filter((grant) => grant !== "agent" && grant !== WORKFLOW_STATE_ACTIVITY));
         const dispatchActivity = journal?.dispatch(dispatch, () => {
           const error = agents?.failure();
           if (error) throw error;
@@ -297,6 +305,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
         final = runSignal.aborted ? cancelled() : output("failed", `Workflow failed${failureLocation ? ` at ${failureLocation}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
         await agents?.close();
+        await state?.close();
         if (stopRecordFailed) final = output("failed", "Workflow stopped, but the stop request could not be recorded. Check the run journal and its effects before relaunching.");
         if (journal) {
           try {

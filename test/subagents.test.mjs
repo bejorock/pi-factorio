@@ -138,7 +138,13 @@ test("list and run resolve by hierarchy: trusted project first, then user", asyn
 });
 
 test("launch profiles distinguish explicit settings from defaults and keep labels out of the runner", async (t) => {
-  const { cwd, define } = await project(t);
+  const { cwd, agentDir, define } = await project(t);
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  });
   await define("project", "profile", `---\nname: profile\ndescription: Profile test\npackage: QA\nmodel: provider/example:high\nthinking: low\nsystemPromptMode: replace\ntimeoutMs: "4500"\ntools: []\n---\nPrivate instructions.\n`);
   await define("project", "append", `---\nname: append\ndescription: Append test\nthinking: "false"\nsystemPromptMode: append\ntools: []\n---\nPrivate instructions.\n`);
   await define("project", "invalid", `---\nname: invalid\ndescription: Invalid profile\ntimeoutMs: -1\n---\nPrivate instructions.\n`);

@@ -68,7 +68,7 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
     async execute(_id, _args, _signal, _update, ctx) {
       const { agents, errors } = await discoverAgents(ctx.cwd, ctx.isProjectTrusted());
       const available = agents.map(({ instructions: _instructions, configRoot: _root, ...profile }) => profile);
-      const lines = available.map(({ name, description, tools, package: group, allowOverride }) => `${name}: ${description}${group ? ` [${group}]` : ""} (tools: ${tools === undefined ? "Pi defaults" : tools.join(", ") || "none"}${allowOverride === false ? "; overrides disabled" : ""})`);
+      const lines = available.map(({ name, description, tools, package: group, allowOverride, modelCategory }) => `${name}: ${description}${group ? ` [${group}]` : ""} (tools: ${tools === undefined ? "Pi defaults" : tools.join(", ") || "none"}${modelCategory ? `; model category: ${modelCategory}` : ""}${allowOverride === false ? "; overrides disabled" : ""})`);
       return {
         content: [{ type: "text", text: [...(lines.length ? lines : ["No subagents configured."]), ...errors].join("\n") }],
         details: { agents: available, errors },

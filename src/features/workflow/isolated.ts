@@ -5,7 +5,7 @@ import { workflowJson, WORKFLOW_JOURNAL_RECORD_BYTES as maxBytes } from "./journ
 import { parseWorkflow, wrapWorkflow } from "./script.ts";
 
 export const MAX_DRAFT_BYTES = 16 * 1024;
-const limits = Object.freeze({ read: { calls: 32, pending: 8 }, agent: { calls: WORKFLOW_AGENT_LIMIT, pending: WORKFLOW_AGENT_LIMIT },
+const limits = Object.freeze({ read: { calls: 32, pending: 8 }, workflow_state: { calls: 256, pending: 1 }, agent: { calls: WORKFLOW_AGENT_LIMIT, pending: WORKFLOW_AGENT_LIMIT },
   agent_group: { calls: WORKFLOW_AGENT_LIMIT, pending: 1 } });
 type IsolatedActivity = keyof typeof limits;
 const wallMs = 15_000;
@@ -21,7 +21,7 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
   if (Buffer.byteLength(source) > MAX_DRAFT_BYTES) throw new Error("Isolated workflow source exceeds 16 KiB.");
   const { meta, body } = parseWorkflow(source, filename);
   if (!meta.isolated) throw new Error("Inline drafts must declare isolated: true in meta.");
-  const entry = `(async (args, activity, phase) => { "use strict";\n${body}\n})`;
+  const entry = `(async (args, activity, phase${meta.tools?.includes("workflow_state") ? ", state" : ""}) => { "use strict";\n${body}\n})`;
   try { parse(entry, { ecmaVersion: "latest", sourceType: "script", locations: true }); }
   catch (error) {
     if (error instanceof SyntaxError && "loc" in error) {
@@ -31,7 +31,7 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
     throw error;
   }
   const grants = Object.freeze([...(meta.tools ?? ["read"])]);
-  if (grants.some((tool) => tool !== "agent" && tool !== "read")) throw new Error("Isolated workflows only support read and agent activities.");
+  if (grants.some((tool) => tool !== "agent" && tool !== "read" && tool !== "workflow_state")) throw new Error("Isolated workflows only support read, agent, and workflow_state activities.");
   if (sequentialAgentsOnly && (!meta.recoverable || grants.length !== 1 || grants[0] !== "agent")) {
     throw new Error('Edited reruns require recoverable: true and only the "agent" grant.');
   }
@@ -49,7 +49,7 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
     let live = true;
     let calls = 0;
     let phases = 0;
-    const byActivity = { read: { calls: 0, pending: 0 }, agent: { calls: 0, pending: 0 }, agent_group: { calls: 0, pending: 0 } };
+    const byActivity = { read: { calls: 0, pending: 0 }, workflow_state: { calls: 0, pending: 0 }, agent: { calls: 0, pending: 0 }, agent_group: { calls: 0, pending: 0 } };
     const terminal = Promise.withResolvers<unknown>();
     const fail = (error: unknown) => { live = false; terminal.reject(error); };
     const abort = () => fail(signal.reason);
@@ -95,12 +95,12 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
             const usage = byActivity[msg.name];
             if (++usage.calls > limit.calls || usage.pending >= limit.pending) throw new Error("Isolated workflow activity limit reached.");
             const input = decode(msg.json);
-            if (msg.name !== "read" && usage.pending === 0) pauseClock();
+            if ((msg.name === "agent" || msg.name === "agent_group") && usage.pending === 0) pauseClock();
             usage.pending++;
             const reply = (result: { json: string } | { error: string }) => {
               usage.pending--;
               if (!live) return;
-              if (msg.name !== "read" && usage.pending === 0) startClock();
+              if ((msg.name === "agent" || msg.name === "agent_group") && usage.pending === 0) startClock();
               worker.postMessage({ id: msg.id, ...result });
             };
             void activity(msg.name, input).then((value) => {
@@ -112,7 +112,7 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
             return;
           }
           case "completed": {
-            if (byActivity.read.pending || byActivity.agent.pending || byActivity.agent_group.pending) throw new Error("Workflow returned with pending activities; await them before returning.");
+            if (Object.values(byActivity).some(({ pending }) => pending)) throw new Error("Workflow returned with pending activities; await them before returning.");
             const value = decode(msg.json);
             live = false;
             terminal.resolve(value);

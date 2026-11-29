@@ -6,12 +6,15 @@ export const modelSelector = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/;
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type AgentThinking = typeof thinkingLevels[number];
 export const selectorThinking = /:(off|minimal|low|medium|high|xhigh|max)$/;
+export const modelCategories = ["high", "medium", "low"] as const;
+export type ModelCategory = typeof modelCategories[number];
 
 /** Mutable settings shared by profile frontmatter and per-call overrides. */
 export type AgentSettings = {
   description: string;
   tools?: string[];
   model?: string;
+  modelCategory?: ModelCategory;
   fallbackModels?: string[];
   package?: string;
   thinking?: AgentThinking | false;
@@ -41,11 +44,13 @@ function stringList(raw: unknown, field: string): string[] | undefined {
 }
 
 export function parseAgentSettings(raw: Record<string, unknown>): Partial<AgentSettings> {
-  const { description, tools, model, fallbackModels, package: group, thinking, systemPromptMode, timeoutMs, maxSubagentDepth,
+  const { description, tools, model, modelCategory, fallbackModels, package: group, thinking, systemPromptMode, timeoutMs, maxSubagentDepth,
     defaultContext, inheritProjectContext, inheritSkills, skill, skills, skillPath, defaultReads, memory, turnBudget, toolBudget,
     completionGuard, extensions, subagentOnlyExtensions } = raw;
   if (description !== undefined && (typeof description !== "string" || !description.trim() || description.length > 500)) throw new Error("Invalid agent description.");
   if (model !== undefined && (typeof model !== "string" || !modelSelector.test(model))) throw new Error("Invalid model selector.");
+  const category = modelCategories.find((category) => category === modelCategory);
+  if (modelCategory !== undefined && !category) throw new Error("Invalid modelCategory; use high, medium, or low.");
   const fallbacks = stringList(fallbackModels, "fallbackModels");
   if (fallbacks && (fallbacks.length > 8 || !fallbacks.every((selector) => modelSelector.test(selector)))) throw new Error("Invalid fallback model selector list.");
   if (group !== undefined && (typeof group !== "string" || !group.trim() || group.length > 100 || /[\x00-\x1f\x7f]/.test(group))) throw new Error("Invalid agent package label.");
@@ -81,7 +86,7 @@ export function parseAgentSettings(raw: Record<string, unknown>): Partial<AgentS
   }
   if (values && new Set(values).size !== values.length) throw new Error("Duplicate tool name.");
   return {
-    description: description?.trim(), tools: values, model,
+    description: description?.trim(), tools: values, model, modelCategory: category,
     fallbackModels: fallbacks && [...new Set(fallbacks)], package: group?.trim(), thinking: level, systemPromptMode,
     timeoutMs: deadline, maxSubagentDepth: depth, defaultContext, inheritProjectContext: projectContext,
     turnBudget: parseTurnBudget(turnBudget), toolBudget: parseToolBudget(toolBudget),

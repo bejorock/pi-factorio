@@ -74,7 +74,7 @@ return result.content[0]?.text;
 
 Open **`/workflows`**, pick `readme`, and enter `{"path":"README.md"}` at the JSON argument prompt (or leave it blank). You can also ask Pi to run the workflow by name. Both paths use `workflow_run`; the picker needs a configured model and an enabled `workflow_run` tool because Pi commands cannot dispatch nested tools themselves. The launcher requires a trusted project and interactive approval. The dialog defaults to **Cancel** and shows the path, arguments, grants, and privilege warning. Factorio runs the approved source snapshot, not any later edit. Saved scripts are selected by name, not arbitrary paths or symlinks. Non-isolated scripts are limited to 256 KiB; displayed JSON arguments are capped at 1,024 characters. Long output is truncated.
 
-**Only run code you trust.** Saved scripts without `isolated: true` run with Pi's host privileges. The dialog lists the script's `meta.tools` grants, which apply to `activity` calls, not to what the JavaScript can do directly. Supported names are `read`, `ls`, `find`, `grep`, `bash`, and `subagent`. Omit `tools` for the original `read` grant or set `tools: []` for no Pi activities. Listing a tool does not enable a disabled tool or bypass Pi's validation and permission hooks.
+**Only run code you trust.** Saved scripts without `isolated: true` run with Pi's host privileges. The dialog lists the script's `meta.tools` grants, which apply to `activity` calls, not to what the JavaScript can do directly. Supported names are `read`, `ls`, `find`, `grep`, `bash`, `subagent`, and the Factorio `agent` and `workflow_state` activities. Omit `tools` for the original `read` grant or set `tools: []` for no Pi activities. Listing a tool does not enable a disabled tool or bypass Pi's validation and permission hooks.
 
 ## Script authoring
 
@@ -144,6 +144,36 @@ return review.value;
 ```
 
 `outputSchema` is a strict, self-contained JSON Schema draft-07 object (up to 16 KiB). Schema identifiers, references, and custom formats are not supported. Its root `type` can describe an object, array, or scalar. Only that child gets the `structured_output` tool. It must call `structured_output({ value: … })` on its own to finish. Values are checked without coercion and must fit in 48 KiB of JSON. The child can correct a rejected submission in the same session; prose or JSON in a message does not count. Factorio does not relaunch a child for an invalid result. Recovery checks the schema fingerprint and validates recorded values again before returning them.
+
+## Store progress in workflow run state
+
+Opt in with `recoverable: true` and include `"workflow_state"` in `meta.tools`. This works in both saved and isolated workflows, but requires a saved **Pi session**. A new run starts empty, even with the same source and arguments. Resume uses the same run ID and store. There is no shared state between runs.
+
+```js
+export const meta = {
+  name: "track-progress", description: "Record review progress",
+  isolated: true, recoverable: true, tools: ["workflow_state", "agent"],
+};
+const current = await state.get("report/status");
+const update = await state.set("report/status", { done: false }, {
+  expectedRevision: current.found ? current.revision : null,
+});
+if (!update.ok) throw new Error("Progress changed concurrently.");
+const result = await activity("agent", {
+  key: "review", agent: args.agent, state: true,
+  task: "Use workflow_state to read report/status and record incremental review progress under review/.",
+});
+if (result.status !== "completed") throw new Error("Review did not complete.");
+return (await state.list({ prefix: "review/" })).keys;
+```
+
+Use `state.get(key)`, `state.set(key, value, { expectedRevision }?)`, `state.delete(key, { expectedRevision }?)`, or `state.list({ prefix?, after?, limit? }?)`. `get` returns `{ found: false }` or `{ found: true, value, revision }`; `null` is a value. Mutations allow an exact revision or `null` to require absence. A stale write returns `{ ok: false, revision }` rather than overwriting. Successful `set` returns `{ ok: true, revision }`; `delete` returns `{ ok: true, deleted }`. `list` returns `{ keys: [{ key, revision }], next }`; pass `next` as `after` for the next page. Without `expectedRevision`, the last committed write wins.
+
+The underlying activity is `activity("workflow_state", { op, ... })`. Await each direct state operation. Concurrent workflow-owned agents may use the same state through their private `workflow_state` tool only when their request has `state: true`. No tool grant changes to profiles are needed. The tool is not available to standalone subagents, agents without that flag, or ordinary Pi tools such as Bash. Factorio does not hand those tools database paths or implicit access to state; scripts can explicitly pass the inputs they need.
+
+State stays in a private SQLite file beside the saved session, not in the project or the workflow's activity journal. The store permits 256 live keys, 16 KiB per JSON value, and 4,096 operation receipts per run. Keys use 1–128 letters, digits or `_.:/-`; lists default to 32 keys per page, at most 64. Do not store secrets or return secret values from the workflow or its agents. SQLite state is supported on Unix-like systems with compatible local storage permissions and syncing.
+
+**Recovery:** State checkpoints are checked before approval and again under the session lock. A replayed read returns its original value and revision, even if they have since changed. A committed write is reused, not repeated; missing or corrupt state is not recreated. An uncertain state-bearing agent is not automatically restarted. Manual agent restart, selective replay, edited reruns, and parallel relaunch are unavailable for stateful runs. A cancelled call does not undo a committed write.
 
 ## Inspect and recover a run
 

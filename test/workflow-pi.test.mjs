@@ -327,6 +327,203 @@ return first.content[0].text.trim() + " / " + second.content[0].text.trim();`;
   assert.deepEqual(unknown.errors, []);
 });
 
+test("workflow state resumes historical reads and checks unsettled intents before approval", { timeout: 20_000 }, async (t) => {
+  const source = `export const meta = { name: "state", description: "Run state", recoverable: true, tools: ["workflow_state", "read"] };
+const original = await state.set("step", "OLD VALUE", { expectedRevision: null });
+const historical = await state.get("step");
+const latest = await activity("workflow_state", { op: "set", key: "step", value: "NEW VALUE" });
+await activity("read", { path: "fixture.txt" });
+return [original.revision, historical.value, latest.revision];`;
+  const directory = await mkdtemp(join(tmpdir(), "factorio-state-pi-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const stateDir = join(directory, ".pi", "extensions", "pi-factorio", "workflows");
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, "state.js"), source);
+  let manager, originalId;
+  let approvals = 0;
+  const snapshot = [];
+  const configure = (pi) => {
+    activate(pi);
+    pi.on("tool_call", async ({ toolName }) => {
+      if (toolName !== "read" || snapshot.length) return;
+      const all = (await readFile(manager.getSessionFile(), "utf8")).trimEnd().split("\n");
+      const activity = (line, kind, sequence) => {
+        const entry = JSON.parse(line);
+        return entry.customType === "factorio.workflow.v1" && entry.data.kind === kind && entry.data.sequence === sequence;
+      };
+      originalId = JSON.parse(all.find((line) => JSON.parse(line).data?.kind === "start")).data.id;
+      const boundary = all.findIndex((line) => activity(line, "settled", 3));
+      assert.ok(boundary > 0);
+      snapshot.push(...all.slice(0, boundary));
+      assert.ok(snapshot.every((line) => !line.includes("OLD VALUE") && !line.includes("NEW VALUE")));
+    });
+  };
+  const call = { name: "workflow_run", arguments: { name: "state" } };
+  const uiContext = { setWidget() {}, async select(title, choices) {
+    approvals++;
+    assert.match(title, /private to this run and retained locally/);
+    return choices.at(-1);
+  } };
+  const tools = ["workflow_run", "read"];
+  const first = await startSession(t, configure, { directory, tools, call, uiContext,
+    createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd) });
+  const result = (s) => s.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await first.session.prompt("Run state.");
+  assert.equal(result(first.session).details.status, "completed", result(first.session).content[0].text);
+  assert.deepEqual(first.errors, []);
+  assert.equal(approvals, 1);
+  const file = manager.getSessionFile();
+  first.session.dispose();
+  await writeFile(file, `${snapshot.join("\n")}\n`);
+  call.arguments = { name: "state", resumeId: originalId };
+  const resumed = await startSession(t, configure, { directory, tools, call, uiContext,
+    createSessionManager: () => SessionManager.open(file) });
+  await resumed.session.prompt("Resume state.");
+  assert.equal(result(resumed.session).details.status, "completed", result(resumed.session).content[0].text);
+  assert.equal(result(resumed.session).details.runId, originalId);
+  assert.match(result(resumed.session).content[0].text, /1,[\s\S]*OLD VALUE[\s\S]*2/);
+  assert.deepEqual(resumed.errors, []);
+  assert.equal(approvals, 2);
+  const missing = join(directory, "missing-state");
+  await mkdir(missing);
+  const missingFile = join(missing, "session.jsonl");
+  await writeFile(missingFile, `${snapshot.join("\n")}\n`);
+  const broken = await startSession(t, configure, { directory, tools, call, uiContext,
+    createSessionManager: () => SessionManager.open(missingFile) });
+  await broken.session.prompt("Try resuming with missing state.");
+  assert.match(result(broken.session).content[0].text, /Missing or invalid state/);
+  assert.equal(approvals, 2);
+});
+
+test("isolated scripts and two real Pi children share only their explicitly granted run state", { timeout: 25_000 }, async (t) => {
+  const source = `export const meta = { name: "shared", description: "Share private progress", isolated: true, recoverable: true, tools: ["workflow_state", "agent"] };
+const clean = !(await state.get("ready")).found;
+await state.set("ready", "from script");
+const run = (key, grant) => activity("agent", { key, agent: "state-worker", task: key, state: grant });
+const agents = await Promise.all([run("alpha", true), run("beta", true), run("ungranted", false)]);
+return { clean, agents: agents.map(x => x.value), keys: (await state.list()).keys.map(x => x.key) };`;
+  let fixtureError;
+  const arrivals = new Map();
+  let both = Promise.withResolvers();
+  const server = createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/v1/chat/completions") { res.writeHead(404).end(); return; }
+    try {
+      let body = "";
+      for await (const part of req) body += part;
+      const { messages, tools = [] } = JSON.parse(body);
+      const text = ({ content }) => typeof content === "string" ? content : content.map(({ text }) => text).join("\n");
+      const key = text(messages.find(({ role }) => role === "user")).split("\n").at(-1);
+      const last = messages.at(-1);
+      assert.deepEqual(tools.map(({ function: tool }) => tool.name), key === "ungranted" ? [] : ["workflow_state"]);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const emit = (delta, finish_reason) => res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      const invoke = (id, input) => {
+        emit({ role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name: "workflow_state", arguments: JSON.stringify(input) } }] }, null);
+        emit({}, "tool_calls");
+      };
+      if (key === "ungranted") emit({ role: "assistant", content: "no grant" }, "stop");
+      else if (last.role !== "tool") {
+        arrivals.set(key, (arrivals.get(key) ?? 0) + 1);
+        if (arrivals.get("alpha") === arrivals.get("beta")) both.resolve();
+        await both.promise;
+        if (res.destroyed) return;
+        invoke("state_get", { op: "get", key: "ready" });
+      } else if (last.tool_call_id === "state_get") {
+        assert.deepEqual(JSON.parse(text(last)), { found: true, revision: 1, value: "from script" });
+        invoke("state_set", { op: "set", key, value: { child: key }, expectedRevision: null });
+      } else {
+        assert.equal(last.tool_call_id, "state_set");
+        assert.equal(JSON.parse(text(last)).ok, true);
+        emit({ role: "assistant", content: `wrote ${key}` }, "stop");
+      }
+      res.end("data: [DONE]\n\n");
+    } catch (error) { fixtureError = error; both.resolve(); res.destroy(); }
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const oldNoProxy = process.env.NO_PROXY;
+  t.after(() => {
+    both.resolve(); server.closeAllConnections(); server.close();
+    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+    if (oldNoProxy === undefined) delete process.env.NO_PROXY; else process.env.NO_PROXY = oldNoProxy;
+  });
+  let manager;
+  let approvals = 0;
+  const rawStateCalls = [];
+  const { session, errors } = await startSession(t, (pi) => {
+    activate(pi);
+    pi.on("tool_call", ({ toolName }) => { if (toolName === "workflow_state") rawStateCalls.push(toolName); });
+  }, {
+    call: { name: "workflow_run", arguments: { source } },
+    createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
+    async prepare(cwd) {
+      const config = process.env.PI_CODING_AGENT_DIR = join(cwd, "config");
+      process.env.NO_PROXY = "127.0.0.1";
+      await mkdir(config, { recursive: true });
+      await writeFile(join(config, "models.json"), JSON.stringify({ providers: { statefixture: {
+        baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }],
+      } } }));
+      await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+      await writeFile(join(cwd, ".pi", "agents", "worker.md"), "---\nname: state-worker\ndescription: Test state\nmodel: statefixture/fixture\ntools: []\n---\nWork on the task.\n");
+    },
+    uiContext: {
+      setWidget() {},
+      async custom(factory) {
+        let decision;
+        const view = factory({ terminal: { rows: 40 }, requestRender() {} }, { fg: (_, text) => text },
+          { matches: (key, name) => key === name }, (value) => { decision = value; });
+        view.render(240);
+        view.handleInput("tui.select.confirm");
+        view.dispose();
+        return decision;
+      },
+      async select(title, choices) {
+        assert.match(title, /private to this run and retained locally/);
+        approvals++;
+        return choices.at(-1);
+      },
+    },
+  });
+  const runIds = [];
+  for (let index = 0; index < 2; index++) {
+    both = Promise.withResolvers();
+    await session.prompt("Run the isolated state workflow.");
+    if (fixtureError) throw fixtureError;
+    const last = session.messages.filter(({ role }) => role === "toolResult").at(-1);
+    assert.equal(last.details.status, "completed", last.content[0].text);
+    assert.deepEqual(JSON.parse(last.content[0].text.split("\n").slice(2).join("\n")), {
+      clean: true, agents: ["wrote alpha", "wrote beta", "no grant"], keys: ["alpha", "beta", "ready"],
+    });
+    runIds.push(last.details.runId);
+  }
+  assert.notEqual(...runIds);
+  assert.deepEqual(arrivals, new Map([["alpha", 2], ["beta", 2]]));
+  assert.equal(approvals, 2);
+  assert.deepEqual(rawStateCalls, []);
+  assert.deepEqual(errors, []);
+  const starts = manager.getEntries().filter(({ data, customType }) => customType === "factorio.workflow.v1" && data.kind === "agent" && data.record.kind === "start");
+  assert.deepEqual(starts.map(({ data }) => [data.record.key, data.record.toolFree === true]),
+    Array.from({ length: 2 }, () => [["alpha", false], ["beta", false], ["ungranted", true]]).flat());
+  const file = manager.getSessionFile();
+  const history = (await readFile(file, "utf8")).trimEnd().split("\n");
+  const start = history.findIndex((line) => JSON.parse(line).id === starts[3].id);
+  assert.ok(start > 0);
+  session.dispose();
+  // Simulate the durable transcript prefix of a stopped process. Its DB may
+  // already contain those writes: the agent result is still unconfirmed.
+  await writeFile(file, `${history.slice(0, start + 1).join("\n")}\n`);
+  const interrupted = await startSession(t, activate, {
+    directory: manager.getCwd(), createSessionManager: () => SessionManager.open(file),
+    call: { name: "workflow_run", arguments: { resumeId: runIds[1] } },
+    uiContext: { async select() { assert.fail("state-bearing uncertain attempts must be refused before approval"); } },
+  });
+  await interrupted.session.prompt("Try to resume the run with an unknown state-bearing child.");
+  const refused = interrupted.session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  assert.match(refused.content[0].text, /Outcome is unknown for workflow agent alpha/);
+  assert.deepEqual(arrivals, new Map([["alpha", 2], ["beta", 2]]));
+  assert.deepEqual(interrupted.errors, []);
+});
+
 test("parallel inline relaunch reuses successful siblings and runs downstream only after explicit approval", { timeout: 20_000 }, async (t) => {
   const source = `export const meta = {name: "group-check", description: "Parallel check", isolated: true, recoverable: true, parallelRelaunch: true, tools: ["agent"]};
 const job = (key, task = key) => ({key, agent: "worker", task});

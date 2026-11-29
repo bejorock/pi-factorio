@@ -15,7 +15,7 @@ export class MissingChildToolError extends Error {
   constructor(name: string) { super(`The child did not activate the configured tool ${name}.`); }
 }
 
-export const reservedChildTools = ["subagent", "subagent_wait", "subagent_reply", "list_agents", "structured_output", "workflow_run", "workflow_save", "workflow_status", "workflow_validate", "workflow_replay_agent", "workflow_replay_phase"];
+export const reservedChildTools = ["subagent", "subagent_wait", "subagent_reply", "list_agents", "structured_output", "workflow_run", "workflow_save", "workflow_status", "workflow_validate", "workflow_replay_agent", "workflow_replay_phase", "workflow_state"];
 
 export type ToolSpec = { name: string; description: string; parameters: TSchema };
 export type ParentTool = ToolSpec & {

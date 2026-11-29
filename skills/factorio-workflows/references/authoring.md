@@ -7,7 +7,7 @@ Start with `export const meta = { … }` as the first statement, followed by ord
 | `name` | Required nonblank display name string; not the saved filename or run ID. |
 | `description` | Required nonblank string; explain the workflow's purpose. |
 | `phases` | Optional array of distinct nonblank strings, default `[]`. `phase(title)` requires an exact match. Phases track progress, not dependencies or transaction boundaries. They are `pending`, `active`, or `visited`; unvisited phases are `skipped` only after success. `visited` alone does not mean the phase succeeded. |
-| `tools` | Optional array of distinct exact grants. Omitted means `["read"]`; `[]` means none. Saved host scripts support `read`, `ls`, `find`, `grep`, `bash`, `subagent` and `agent`. Isolated scripts allow only `read` and `agent`. `agent_group` is enabled by `parallelRelaunch`, not by adding it to this list. |
+| `tools` | Optional array of distinct exact grants. Omitted means `["read"]`; `[]` means none. Saved host scripts support `read`, `ls`, `find`, `grep`, `bash`, `subagent`, `agent` and `workflow_state`. Isolated scripts allow only `read`, `agent` and `workflow_state`. `workflow_state` requires `recoverable: true` and a saved Pi session. `agent_group` is enabled by `parallelRelaunch`, not by adding it to this list. |
 | `isolated` | Boolean, default `false`. Required `true` for inline source. Saved scripts may also select it, e.g. a saved draft. |
 | `recoverable` | Boolean, default `false`. Opts into checkpoint retention and constrained recovery. See [recovery](recovery.md) before opting in. |
 | `agentReplay` | Boolean, default `false`. Saved host workflow only, with `recoverable: true` and `"agent"` granted. Stores original agent inputs for selective replay. |
@@ -25,9 +25,31 @@ A trusted saved script runs with host privileges: activity grants **do not sandb
 
 Isolated limits: 16 KiB source, 16 MiB guest heap, about 500 ms guest JS time, 15 s cumulative wall time outside agent execution, at most 32 reads with up to eight pending, 64 KiB per JSON exchange. Aggregate large results. Saved host source is limited to 256 KiB. A workflow is always attached; it does not keep running after Pi exits.
 
+## Workflow run state
+
+With `recoverable: true` and `"workflow_state"` in `meta.tools`, the script has a run-scoped `state` API. Only resume reopens the same store; launching any new run starts empty. On a saved Pi session:
+
+```js
+export const meta = { name: "track-progress", description: "Save progress", isolated: true, recoverable: true, tools: ["workflow_state"] };
+const prior = await state.get("review/status");
+const next = await state.set("review/status", { done: true }, { expectedRevision: prior.found ? prior.revision : null });
+if (!next.ok) throw new Error("Progress changed concurrently");
+return next;
+```
+
+- `await state.get(key)` returns `{ found: false }` or `{ found: true, value, revision }`. JSON `null` is a value, not absence.
+- `await state.set(key, value, { expectedRevision }?)` returns `{ ok: true, revision }` or `{ ok: false, revision }` on conflict.
+- `await state.delete(key, { expectedRevision }?)` returns `{ ok: true, deleted }` or the same conflict. Missing keys have `revision: null` in a conflict.
+- `await state.list({ prefix?, after?, limit? }?)` returns `{ keys: [{ key, revision }], next }`. Pass a non-null `next` as `after`. Default page size 32, maximum 64.
+- Pass `expectedRevision: null` to require absence, a positive revision to require an exact match, or omit it for an unconditional mutation. For shared counters or decisions, use compare-and-set and handle conflicts explicitly. Await each script state call before submitting the next direct activity.
+
+The equivalent direct activity is `activity("workflow_state", { op, ... })`, with `op: "get" | "set" | "delete" | "list"` and the same fields. A workflow-owned `activity("agent", { …, state: true })` can give one child access to the same store through its private `workflow_state` tool. Give the child a key prefix to work on as an instruction, not as a permission boundary; the grant accesses the entire run. Ask children to inspect the tool's JSON result, including `ok` and the revision. Do not declare this tool on the agent profile. Standalone agents, ungranted children, and ordinary Pi tools don't get implicit access. Use the script to pass explicit inputs to such tools if needed.
+
+Limits: 256 live keys, 16 KiB per JSON value, 4,096 operation receipts per run; keys are 1–128 ASCII letters, digits or `_.:/-`. Avoid secrets. See [how state follows resume](recovery.md#workflow-run-state).
+
 ## Workflow-owned agents
 
-After `list_agents({})`, use `activity("agent", { key, agent, task, cwd?, context?, overrides?, outputSchema? })` with an `agent` grant. A key is unique within the run and stable across checkpoints: 1–128 ASCII characters, first letter/digit, then letters, digits, underscore, hyphen, period or colon. Use a nonblank task at most 32,000 characters and configured agent `name`. `cwd` is an existing directory (up to 4,096 characters), defaults to the caller directory, and does not sandbox access. See [per-call profile overrides](../../factorio-subagents/references/frontmatter.md#per-call-overrides-not-yaml-properties). Isolated workflows can narrow, not expand, the selected profile's capabilities. Ordinary workflow calls default to `fork` if neither call nor profile specifies context; recoverable runs and replay use `fresh` (pass it explicitly if the profile defaults to `fork`). A fork shares a bounded summary, not the full session, and it can be unavailable. `ask_supervisor` is incompatible with attached workflow agents. Nonrecoverable work can use explicitly granted nesting (descendants count toward both workflow admission limits); recoverable work and replay cannot nest or inherit project context or skills. Recoverable paths suppress personal extension discovery, but explicit extensions still load. Configured memory contributes to the fingerprint, so changes can invalidate reuse. Read the [profile reference](../../factorio-subagents/references/frontmatter.md) before configuring a child.
+After `list_agents({})`, use `activity("agent", { key, agent, task, cwd?, context?, overrides?, outputSchema?, state? })` with an `agent` grant. A key is unique within the run and stable across checkpoints: 1–128 ASCII characters, first letter/digit, then letters, digits, underscore, hyphen, period or colon. Use a nonblank task at most 32,000 characters and configured agent `name`. `cwd` is an existing directory (up to 4,096 characters), defaults to the caller directory, and does not sandbox access. See [per-call profile overrides](../../factorio-subagents/references/frontmatter.md#per-call-overrides-not-yaml-properties). Isolated workflows can narrow, not expand, the selected profile's capabilities. Ordinary workflow calls default to `fork` if neither call nor profile specifies context; recoverable runs and replay use `fresh` (pass it explicitly if the profile defaults to `fork`). A fork shares a bounded summary, not the full session, and it can be unavailable. `ask_supervisor` is incompatible with attached workflow agents. Nonrecoverable work can use explicitly granted nesting (descendants count toward both workflow admission limits); recoverable work and replay cannot nest or inherit project context or skills. Recoverable paths suppress personal extension discovery, but explicit extensions still load. Configured memory contributes to the fingerprint, so changes can invalidate reuse. Read the [profile reference](../../factorio-subagents/references/frontmatter.md) before configuring a child.
 
 At most 16 active children and 1,000 keys. Fan out independent calls with `Promise.all`, then fan in by checking each result before using it:
 

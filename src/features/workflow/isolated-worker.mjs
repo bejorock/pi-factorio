@@ -4,7 +4,7 @@ import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
 const { args, entry: sourceEntry, filename, maxBytes, limits, phases: declared, grants, recoverable, sequentialAgentsOnly } = workerData;
 const phaseTitles = new Set(declared);
 const granted = new Set(grants);
-const usage = { read: { calls: 0, pending: 0 }, agent: { calls: 0, pending: 0 }, agent_group: { calls: 0, pending: 0 } };
+const usage = { read: { calls: 0, pending: 0 }, workflow_state: { calls: 0, pending: 0 }, agent: { calls: 0, pending: 0 }, agent_group: { calls: 0, pending: 0 } };
 const cpuMs = 500;
 const wasm = await newQuickJSWASMModuleFromVariant(import("@jitl/quickjs-wasmfile-release-sync"));
 // This worker is disposable. The parent terminates it after the result, on abort,
@@ -100,7 +100,13 @@ async function run() {
       catch (error) { throw new GuestError(typeof error === "string" ? error : error?.message ?? "Pi activity failed."); }
       return parse(result);
     };
-    return entry(args, activity, phase).then(value => stringify(value ?? null), error => {
+    const state = Object.freeze({
+      get: key => activity("workflow_state", { op: "get", key }),
+      set: (key, value, { expectedRevision } = {}) => activity("workflow_state", { op: "set", key, value, expectedRevision }),
+      delete: (key, { expectedRevision } = {}) => activity("workflow_state", { op: "delete", key, expectedRevision }),
+      list: (options = {}) => activity("workflow_state", { ...options, op: "list" }),
+    });
+    return entry(args, activity, phase, state).then(value => stringify(value ?? null), error => {
       throw typeof error === "string" ? error : typeof error?.message === "string" ? error.message.slice(0, 400) : "Isolated workflow failed.";
     });
   })(${sourceEntry})`;
@@ -127,7 +133,7 @@ async function run() {
       ran = jobs.value;
     } while (ran === 64);
     if (overlap) throw new Error(granted.has("agent_group") ? "Await each agent group before starting another." : "Edited reruns must await each agent before starting another.");
-    if (interrupted) throw fail();
+    if (interrupted || remaining <= 0) { interrupted = true; throw fail(); }
     const state = vm.getPromiseState(evaluation.value);
     if (state.type === "rejected") {
       throw new Error(vm.typeof(state.error) === "string" ? vm.getString(state.error).slice(0, 400) : fail().message);

@@ -13,6 +13,18 @@ npm run dev
 
 In Pi, run `/factorio-status`. It should show **Pi Factorio is loaded.** To try the first feature, prompt Pi with **Use `ask` to ask whether I want to run or skip the tests. Don't run anything.** Pick an option or press Esc to cancel.
 
+## Factorio settings
+
+Open `/factorio-config` in Pi for Factorio’s settings menu. It groups settings into sections, shows current values, and lets you search and edit in place. **Model categories** is the first section: choose a model for `high`, `medium`, or `low`, then set `modelCategory: medium` in a profile to use that mapping. Changes apply to future launches. Factorio stores its settings separately from Pi’s in `~/.pi/agent/factorio-settings.json` (or under `$PI_CODING_AGENT_DIR`). See [model selection and per-call overrides](src/features/subagents/README.md#choose-a-model-category).
+
+## Workflow run state
+
+[Workflow run state](src/features/workflow/README.md#store-progress-in-workflow-run-state) lets an opted-in script and explicitly granted workflow agents save incremental progress in the same private key-value store. A new run starts empty; resuming an interrupted run reopens its store and checks what happened using the workflow journal.
+
+## Extension events
+
+Other extensions in the same Pi session can subscribe with `pi.events.on` to [`factorio:ask:opened` and `factorio:ask:closed`](src/features/ask/README.md). Those events contain request metadata, not question text or answers. Use Pi's standard `tool_execution_start` and `tool_execution_end` hooks to observe Factorio tool calls; subagents and workflows do not publish their own lifecycle events, and a parent hook does not see tools executed locally in child Pi processes.
+
 ## Bundled skills
 
 Pi discovers these skills whenever it loads the **package**, for example with `npm run dev` (`pi -e .`). Loading only `src/index.ts` does not load the package's skills. Pi shows their names and descriptions to the model, which can read the full guide when it is relevant. You can also invoke one directly:

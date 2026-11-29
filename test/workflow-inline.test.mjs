@@ -61,7 +61,7 @@ test("isolated JavaScript has no host globals or dynamic module access and canno
     host: Array(5).fill("undefined"), imported: false, called: false, bootstrap: "undefined:undefined",
   } });
   for (const source of [draft("return 1", '["bash"]'), draft("return 1").replace("isolated: true", "isolated: false")]) {
-    assert.throws(() => compileIsolatedWorkflow(source), /read and agent|isolated: true/);
+    assert.throws(() => compileIsolatedWorkflow(source), /only support read, agent, and workflow_state|isolated: true/);
   }
 });
 

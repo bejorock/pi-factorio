@@ -3,11 +3,12 @@ import { constants } from "node:fs";
 import { open, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ExtensionAPI, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { MCP_SELECTOR } from "../../core/child-mcp.ts";
 import { readChildOverrides } from "../../core/child-overrides.ts";
 import { reservedChildTools, type ParentTool } from "../../core/tool-bridge.ts";
 import { selectorThinking, type AgentSettings, type AgentThinking } from "../../core/agent-profile.ts";
+import { readModelCategories, type ModelCategories } from "../../core/settings.ts";
 import { discoverAgents, type AgentDefinition } from "./agents.ts";
 import { prepareMcp } from "./mcp.ts";
 import type { RunOptions } from "./runner.ts";
@@ -139,6 +140,8 @@ export async function loadChildPreparation(
   const callable = new Set(ctx.tools.map((tool) => tool.name));
   const available = new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
   const catalog = new Map(definitions.agents.map((definition) => [definition.name, definition]));
+  let categories: Promise<ModelCategories> | undefined;
+  let piDefaults: SettingsManager | undefined;
   return async ({ agent, task, cwd, context, overrides }: ChildTask, attachedOnly: boolean, position: number, defaultContext: "fresh" | "fork" = "fork", allowAmbientExtensions = true, caller?: ChildCaller) => {
     signal.throwIfAborted();
     const profile = catalog.get(agent);
@@ -185,12 +188,30 @@ export async function loadChildPreparation(
       }
       tools.push({ name, description: tool.description, parameters: tool.parameters });
     }
-    const selector = selected.model;
-    const model = selector?.replace(selectorThinking, "") ?? caller?.model ?? (ctx.model && `${ctx.model.provider}/${ctx.model.id}`);
+    const category = selected.modelCategory;
+    let model: string | undefined;
+    if (category) {
+      const mappings = await (categories ??= readModelCategories());
+      signal.throwIfAborted();
+      model = mappings[category];
+      if (!model) throw new Error(`No model is configured for the ${category} category. Set it with /factorio-config.`);
+      const slash = model.indexOf("/");
+      if (!ctx.modelRegistry.find(model.slice(0, slash), model.slice(slash + 1))) {
+        throw new Error(`The ${category} category model ${model} is not in Pi's model registry. Update /factorio-config.`);
+      }
+    } else if (selected.model) {
+      model = selected.model.replace(selectorThinking, "");
+    } else {
+      piDefaults ??= SettingsManager.create(ctx.cwd, undefined, { projectTrusted });
+      const provider = piDefaults.getDefaultProvider();
+      const id = piDefaults.getDefaultModel();
+      model = provider && id ? `${provider}/${id}` : caller?.model ?? (ctx.model && `${ctx.model.provider}/${ctx.model.id}`);
+    }
     const overrideThinking = effectiveOverrides?.thinking;
-    const overrideSuffix = effectiveOverrides?.model?.match(selectorThinking)?.[1] as AgentThinking | undefined;
-    const profileSuffix = profile.model?.match(selectorThinking)?.[1] as AgentThinking | undefined;
+    const overrideSuffix = (category ? undefined : effectiveOverrides?.model?.match(selectorThinking)?.[1]) as AgentThinking | undefined;
+    const profileSuffix = (category ? undefined : profile.model?.match(selectorThinking)?.[1]) as AgentThinking | undefined;
     const thinking = overrideSuffix ?? (overrideThinking === undefined ? profileSuffix ?? (selected.thinking || undefined) : overrideThinking || undefined);
+    const explicitModelOverride = !!effectiveOverrides?.model || Object.hasOwn(effectiveOverrides ?? {}, "modelCategory");
     const inheritProjectContext = selected.inheritProjectContext ?? selected.name === "delegate";
     if (inheritProjectContext && !projectTrusted) throw new Error(`Subagent ${agent} requires project context, but this project is not trusted.`);
     if (caller && context === "fork") throw new Error('Nested subagents cannot fork the caller’s conversation; pass context in the task.');
@@ -206,7 +227,7 @@ export async function loadChildPreparation(
       ...(selected.inheritSkills && { inheritSkills: true }),
       ...(thinking && { thinking }),
       ...(inheritProjectContext && { inheritProjectContext: true }),
-      ...((!effectiveOverrides?.model || effectiveOverrides.fallbackModels !== undefined) && selected.fallbackModels?.length && { fallbackModels: selected.fallbackModels.map((selector) => {
+      ...((!explicitModelOverride || effectiveOverrides?.fallbackModels !== undefined) && selected.fallbackModels?.length && { fallbackModels: selected.fallbackModels.map((selector) => {
         const suffix = selector.match(selectorThinking);
         return suffix ? { model: selector.slice(0, -suffix[0].length), thinking: suffix[1] as AgentThinking }
           : { model: selector, ...(selected.thinking && { thinking: selected.thinking }) };

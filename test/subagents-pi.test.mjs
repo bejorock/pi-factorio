@@ -32,6 +32,7 @@ const scenarios = [
   { name: "real Pi detaches without cancelling the child and rejoins its queued tool", timedWait: true },
   { name: "real Pi treats a truncated child response as a failure without retrying it", truncated: true },
   { name: "real Pi denies locked overrides and uses per-call model, instructions, tools, and budget", callOverrides: true },
+  { name: "real Pi routes model categories ahead of explicit models and uses Pi defaults otherwise", modelCategory: true },
   { name: "real Pi uses the next configured model when the primary is unavailable", fallbackModel: true },
   { name: "real Pi does not try a fallback model after a child tool ran", fallbackModel: true, afterTool: true },
   { name: "real nested Pi routes supervisor to its immediate caller and Ask to the root", nesting: true },
@@ -50,7 +51,7 @@ const scenarios = [
 ];
 
 for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async (t) => {
-  const { parallel, supervised, cancel, forkCwd, forkFailure, timedWait, truncated, toolDefaults, deadlineMs, childExtensions, ambientExtensions, nesting, childMcp, fallbackModel, afterTool, budgets, watchdog, callOverrides } = scenario;
+  const { parallel, supervised, cancel, forkCwd, forkFailure, timedWait, truncated, toolDefaults, deadlineMs, childExtensions, ambientExtensions, nesting, childMcp, fallbackModel, afterTool, budgets, watchdog, callOverrides, modelCategory } = scenario;
   const closedDeadlineRequest = Promise.withResolvers();
   const toolCases = { fixture: ["grep", "ls"], empty: [], bare: [], listed: ["read"] };
   const releaseChild = Promise.withResolvers();
@@ -184,6 +185,15 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           assert.equal(textOf(last), "PROFILE CHILD");
           answer(res, "PARENT FINISHED");
         }
+      } else if (modelCategory) {
+        if (child) {
+          answer(res, `CHILD MODEL ${model}`);
+        } else if (last.role !== "tool") {
+          call(res, "subagent", { tasks: [
+            { agent: "both", task: firstTask }, { agent: "defaulted", task: firstTask },
+            { agent: "both", task: firstTask, overrides: { modelCategory: null } },
+          ] });
+        } else answer(res, "PARENT FINISHED");
       } else if (fallbackModel) {
         if (child && afterTool) {
           assert.equal(model, "primary");
@@ -472,7 +482,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   t.after(() => { server.closeAllConnections(); server.close(); firstDialog.resolve(); releaseChild.resolve(); });
   await once(server, "listening");
   await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { factoriofixture: {
-    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }, ...(afterTool ? [{ id: "primary" }] : []), ...(callOverrides ? [{ id: "override" }, { id: "missing" }] : [])],
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }, ...(afterTool ? [{ id: "primary" }] : []), ...(callOverrides ? [{ id: "override" }, { id: "missing" }] : []), ...(modelCategory ? [{ id: "tier" }, { id: "configured-default" }, { id: "pinned" }] : [])],
   } } }));
   const mcpMarker = join(fixture, "mcp-started");
   if (nesting) {
@@ -531,6 +541,12 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   } else if (callOverrides) {
     for (const agent of ["fixture", "locked"]) {
       await writeFile(join(agentDir, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Override fixture\ntools: []\nextensions: []\nsystemPromptMode: replace\ndefaultContext: fresh\nmodel: factoriofixture/fixture\nfallbackModels: [factoriofixture/fixture]\n${agent === "locked" ? "allowOverride: false\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS ORIGINAL\n`);
+    }
+  } else if (modelCategory) {
+    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "factoriofixture", defaultModel: "configured-default" }));
+    await writeFile(join(agentDir, "factorio-settings.json"), JSON.stringify({ modelCategories: { high: "factoriofixture/tier" } }));
+    for (const [name, settings] of [["both", "model: factoriofixture/pinned\nmodelCategory: high\n"], ["defaulted", ""]]) {
+      await writeFile(join(agentDir, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Category fixture\nextensions: []\ntools: []\ndefaultContext: fresh\n${settings}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (fallbackModel) {
     await writeFile(join(agentDir, "agents", "fixture.md"), `---\nname: fixture\ndescription: Fallback fixture\nextensions: []\ntools: ${afterTool ? "[read]" : "[]"}\nmodel: factoriofixture/${afterTool ? "primary" : "missing"}\nfallbackModels: [factoriofixture/fixture]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
@@ -613,7 +629,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   send({ type: "prompt", id: "test-run", message: "PARENT PRIVATE TASK" });
   await settled.promise;
   if (scriptError) throw scriptError;
-  assert.equal(seen, supervised || forkCwd || timedWait || truncated || toolDefaults || childExtensions || ambientExtensions || nesting || childMcp || fallbackModel || callOverrides || deadlineMs || budgets || watchdog ? 0 : 2, JSON.stringify({ stderr, capture, outcomes: records.filter((r) => r.type === "tool_execution_end") }));
+  assert.equal(seen, supervised || forkCwd || timedWait || truncated || toolDefaults || childExtensions || ambientExtensions || nesting || childMcp || fallbackModel || callOverrides || modelCategory || deadlineMs || budgets || watchdog ? 0 : 2, JSON.stringify({ stderr, capture, outcomes: records.filter((r) => r.type === "tool_execution_end") }));
   const outcomes = records.filter((record) => record.type === "tool_execution_end");
   if (nesting) {
     assert.equal(outcomes.find(({ toolName }) => toolName === "subagent").result.content[0].text, "CALLER COMPLETED");
@@ -625,6 +641,10 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     ]);
     assert.match(outcomes[1].result.content[0].text, /locked.*allowOverride: false.*Remove `overrides`/);
     assert.equal(capture.filter(({ child }) => child).length, 3);
+  } else if (modelCategory) {
+    const outer = outcomes.find(({ toolName }) => toolName === "subagent");
+    assert.equal(outer.isError, false);
+    assert.deepEqual(outer.result.details.results.map(({ text }) => text), ["CHILD MODEL tier", "CHILD MODEL configured-default", "CHILD MODEL pinned"]);
   } else if (fallbackModel) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
     if (afterTool) {

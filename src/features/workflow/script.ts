@@ -36,7 +36,19 @@ type ScriptBody = (
   activity: WorkflowContext["activity"],
   phase: (title: string) => void,
   signal: AbortSignal,
+  state?: ReturnType<typeof scriptState>,
 ) => Promise<unknown>;
+
+function scriptState(activity: WorkflowContext["activity"]) {
+  return Object.freeze({
+    get: (key: string) => activity("workflow_state", { op: "get", key }),
+    set: (key: string, value: unknown, { expectedRevision }: { expectedRevision?: number | null } = {}) =>
+      activity("workflow_state", { op: "set", key, value, ...(expectedRevision !== undefined && { expectedRevision }) }),
+    delete: (key: string, { expectedRevision }: { expectedRevision?: number | null } = {}) =>
+      activity("workflow_state", { op: "delete", key, ...(expectedRevision !== undefined && { expectedRevision }) }),
+    list: (options: { prefix?: string; after?: string; limit?: number } = {}) => activity("workflow_state", { ...options, op: "list" }),
+  });
+}
 
 export function parseWorkflow(source: string, filename = "workflow.js") {
   let program: Program;
@@ -117,6 +129,9 @@ export function parseWorkflow(source: string, filename = "workflow.js") {
   if (parallelRelaunch?.value === true && (isolated?.value !== true || recoverable?.value !== true || toolNames.size !== 1 || !toolNames.has("agent"))) {
     return invalid('parallelRelaunch requires an isolated, recoverable workflow with only the "agent" grant.', parallelRelaunch);
   }
+  if (toolNames.has("workflow_state") && (recoverable?.value !== true || agentReplay?.value === true || parallelRelaunch?.value === true)) {
+    return invalid('workflow_state requires recoverable: true and cannot be combined with selective replay or relaunch.', tools);
+  }
   const meta: WorkflowMetadata = Object.freeze({
     name: literalText(fields.get("name"), "Workflow name"),
     description: literalText(fields.get("description"), "Workflow description"),
@@ -137,7 +152,7 @@ export function compileWorkflow(source: string, filename = "workflow.js"): Compi
   const { meta, body } = parseWorkflow(source, filename);
   if (meta.isolated) throw new Error("Isolated workflows require the isolated runtime.");
   const script = compileFunction(
-    `return async (args, activity, phase, signal) => {\n"use strict";\n${body}\n};`,
+    `return async (args, activity, phase, signal${meta.tools?.includes("workflow_state") ? ", state" : ""}) => {\n"use strict";\n${body}\n};`,
     [], { filename, lineOffset: -2 },
   )() as ScriptBody;
   return wrapWorkflow(meta, script);
@@ -179,7 +194,7 @@ export function wrapWorkflow(meta: WorkflowMetadata, script: ScriptBody): Compil
         try {
           publish("running");
           signal.throwIfAborted();
-          return await script(input, activity, phase, signal);
+          return await script(input, activity, phase, signal, meta.tools?.includes("workflow_state") ? scriptState(activity) : undefined);
         } finally {
           open = false;
         }

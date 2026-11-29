@@ -1,4 +1,4 @@
-export const supportedPiTools = ["read", "bash", "ls", "find", "grep", "subagent"] as const;
+export const supportedPiTools = ["read", "bash", "ls", "find", "grep", "subagent", "workflow_state"] as const;
 const supported = new Set<string>([...supportedPiTools, "agent"]);
 const defaultGrants = ["read"] as const;
 
