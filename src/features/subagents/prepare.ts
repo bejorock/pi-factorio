@@ -7,7 +7,8 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import { MCP_SELECTOR } from "../../core/child-mcp.ts";
 import { readChildOverrides } from "../../core/child-overrides.ts";
 import { reservedChildTools, type ParentTool } from "../../core/tool-bridge.ts";
-import { discoverAgents, selectorThinking, type AgentThinking } from "./agents.ts";
+import { selectorThinking, type AgentSettings, type AgentThinking } from "../../core/agent-profile.ts";
+import { discoverAgents, type AgentDefinition } from "./agents.ts";
 import { prepareMcp } from "./mcp.ts";
 import type { RunOptions } from "./runner.ts";
 import { SUPERVISOR_ASK, supervisorControlTools } from "./supervisor.ts";
@@ -103,9 +104,34 @@ async function loadAgentMemory(memory: { scope: "project" | "user"; path: string
   } finally { await handle.close(); }
 }
 
+// Isolated source may compute overrides from runtime inputs. Those inputs must
+// not give the host new permissions beyond the selected on-disk profile.
+function enforceIsolatedOverrides(profile: AgentSettings, patch: Partial<AgentSettings>): void {
+  for (const field of ["tools", "extensions", "subagentOnlyExtensions"] as const) {
+    if (patch[field]?.some((entry) => !profile[field]?.includes(entry))) {
+      throw new Error(`Isolated workflow overrides.${field} may only remove configured entries.`);
+    }
+  }
+  if ((patch.inheritSkills && !profile.inheritSkills) || (patch.inheritProjectContext && !profile.inheritProjectContext)) {
+    throw new Error("Isolated workflow overrides cannot enable inherited skills or project context.");
+  }
+  if (patch.memory && (patch.memory.scope !== profile.memory?.scope || patch.memory.path !== profile.memory?.path)) {
+    throw new Error("Isolated workflow overrides.memory cannot select a new file.");
+  }
+}
+
+export function resolveProfileOverrides(profile: AgentDefinition, overrides: unknown, isolated: boolean) {
+  if (overrides !== undefined && profile.allowOverride === false) {
+    throw new Error(`Agent ${profile.name} has allowOverride: false. Remove \`overrides\` to run it with its configured settings.`);
+  }
+  const patch = readChildOverrides(overrides);
+  if (isolated && patch) enforceIsolatedOverrides(profile, patch);
+  return patch;
+}
+
 /** Shared preparation: native tools stay local; caller endpoints need a live callable grant. */
 export async function loadChildPreparation(
-  pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">, ctx: ExtensionToolContext, signal: AbortSignal,
+  pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">, ctx: ExtensionToolContext, signal: AbortSignal, isolated = false,
 ) {
   const projectTrusted = ctx.isProjectTrusted();
   const definitions = await discoverAgents(ctx.cwd, projectTrusted);
@@ -115,12 +141,10 @@ export async function loadChildPreparation(
   const catalog = new Map(definitions.agents.map((definition) => [definition.name, definition]));
   return async ({ agent, task, cwd, context, overrides }: ChildTask, attachedOnly: boolean, position: number, defaultContext: "fresh" | "fork" = "fork", allowAmbientExtensions = true, caller?: ChildCaller) => {
     signal.throwIfAborted();
-    const selected = catalog.get(agent);
-    if (!selected) throw new Error(`No configured subagent named ${agent}. Run list_agents to see available definitions and errors.`);
-    if (overrides !== undefined && selected.allowOverride === false) {
-      throw new Error(`Agent ${agent} has allowOverride: false. Remove \`overrides\` to run it with its configured settings.`);
-    }
-    const effectiveOverrides = readChildOverrides(overrides);
+    const profile = catalog.get(agent);
+    if (!profile) throw new Error(`No configured subagent named ${agent}. Run list_agents to see available definitions and errors.`);
+    const effectiveOverrides = resolveProfileOverrides(profile, overrides, isolated);
+    const selected = { ...profile, ...effectiveOverrides };
     const supervised = selected.tools?.includes(SUPERVISOR_ASK) === true;
     if (supervised && !caller) {
       if (attachedOnly) throw new Error(`Subagent ${agent} is granted ask_supervisor and cannot run in attached-only mode.`);
@@ -161,10 +185,12 @@ export async function loadChildPreparation(
       }
       tools.push({ name, description: tool.description, parameters: tool.parameters });
     }
-    const selector = effectiveOverrides?.model ?? selected.model;
+    const selector = selected.model;
     const model = selector?.replace(selectorThinking, "") ?? caller?.model ?? (ctx.model && `${ctx.model.provider}/${ctx.model.id}`);
-    const suffix = selector?.match(selectorThinking)?.[1] ?? selected.model?.match(selectorThinking)?.[1];
-    const thinking = (suffix as AgentThinking | undefined) ?? (selected.thinking || undefined);
+    const overrideThinking = effectiveOverrides?.thinking;
+    const overrideSuffix = effectiveOverrides?.model?.match(selectorThinking)?.[1] as AgentThinking | undefined;
+    const profileSuffix = profile.model?.match(selectorThinking)?.[1] as AgentThinking | undefined;
+    const thinking = overrideSuffix ?? (overrideThinking === undefined ? profileSuffix ?? (selected.thinking || undefined) : overrideThinking || undefined);
     const inheritProjectContext = selected.inheritProjectContext ?? selected.name === "delegate";
     if (inheritProjectContext && !projectTrusted) throw new Error(`Subagent ${agent} requires project context, but this project is not trusted.`);
     if (caller && context === "fork") throw new Error('Nested subagents cannot fork the caller’s conversation; pass context in the task.');
@@ -175,12 +201,12 @@ export async function loadChildPreparation(
     const memory = selected.memory && await loadAgentMemory(selected.memory, childCwd, projectTrusted ? await realpath(ctx.cwd) : undefined);
     signal.throwIfAborted();
     const options: Omit<RunOptions, "parentTools" | "signal"> = {
-      cwd: childCwd, task, instructions: `${effectiveOverrides?.instructions ?? selected.instructions}${memory ? `\n\n## Agent Memory\n\n${memory}` : ""}${selected.completionGuard ? "\n\n## Completion guard\nOnly declare completion when you have fully addressed the task. Do not stop prematurely." : ""}`, model,
+      cwd: childCwd, task, instructions: `${selected.instructions}${memory ? `\n\n## Agent Memory\n\n${memory}` : ""}${selected.completionGuard ? "\n\n## Completion guard\nOnly declare completion when you have fully addressed the task. Do not stop prematurely." : ""}`, model,
       ...(selected.turnBudget && { turnBudget: selected.turnBudget }), ...(selected.toolBudget && { toolBudget: selected.toolBudget }),
       ...(selected.inheritSkills && { inheritSkills: true }),
       ...(thinking && { thinking }),
       ...(inheritProjectContext && { inheritProjectContext: true }),
-      ...(!effectiveOverrides?.model && selected.fallbackModels?.length && { fallbackModels: selected.fallbackModels.map((selector) => {
+      ...((!effectiveOverrides?.model || effectiveOverrides.fallbackModels !== undefined) && selected.fallbackModels?.length && { fallbackModels: selected.fallbackModels.map((selector) => {
         const suffix = selector.match(selectorThinking);
         return suffix ? { model: selector.slice(0, -suffix[0].length), thinking: suffix[1] as AgentThinking }
           : { model: selector, ...(selected.thinking && { thinking: selected.thinking }) };

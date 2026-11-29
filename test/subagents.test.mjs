@@ -186,6 +186,38 @@ test("per-call overrides replace the model and Markdown body without changing pr
   assert.equal(instructionsOnly.fallbackModels[0].model, "provider/fallback");
 });
 
+test("frontmatter overrides replace effective settings for one batch entry only", async (t) => {
+  const { cwd, define } = await project(t);
+  await define("project", "reviewer", definition("reviewer", "Fixture", "[read]").replace("tools: [read]", [
+    "tools: [read]", "model: provider/original:high", "fallbackModels: [provider/fallback]", "extensions: []", "defaultContext: fresh",
+    "systemPromptMode: replace", "completionGuard: true", "turnBudget: { maxTurns: 10, graceTurns: 4 }",
+  ].join("\n")));
+  const launches = [];
+  const h = harness(cwd, async (options) => { launches.push(options); return { status: "completed", text: "done" }; });
+  const overrides = {
+    model: "provider/replacement", thinking: "low", fallbackModels: ["provider/explicit:off"], tools: "grep,ls",
+    systemPromptMode: "append", completionGuard: false, timeoutMs: 1000, turnBudget: { maxTurns: 8 },
+    toolBudget: { hard: 3, block: "*" }, extensions: [], subagentOnlyExtensions: [],
+  };
+  assert.notEqual((await h.submit({ tasks: [{ agent: "reviewer", task: "Override", overrides },
+    { agent: "reviewer", task: "Original" }] })).isError, true);
+  const [patched, original] = launches;
+  assert.equal(patched.model, "provider/replacement");
+  assert.equal(patched.thinking, "low");
+  assert.deepEqual(patched.fallbackModels, [{ model: "provider/explicit", thinking: "off" }]);
+  assert.deepEqual(patched.localTools, ["grep", "ls"]);
+  assert.equal(patched.timeoutMs, 1000);
+  assert.deepEqual(patched.turnBudget, { maxTurns: 8, graceTurns: 1 });
+  assert.deepEqual(patched.toolBudget, { hard: 3, block: "*" });
+  assert.equal(patched.systemPromptMode, undefined);
+  assert.equal(patched.instructions, "Return a concrete answer.");
+  assert.deepEqual(original.localTools, ["read"]);
+  assert.equal(original.thinking, "high");
+  assert.equal(original.systemPromptMode, "replace");
+  assert.deepEqual(original.turnBudget, { maxTurns: 10, graceTurns: 4 });
+  assert.match(original.instructions, /Completion guard/);
+});
+
 test("a locked agent rejects overrides before any child in the batch starts", async (t) => {
   const { cwd, agentDir, define } = await project(t);
   await define("project", "locked", definition("locked", "Locked fixture").replace("tools:", "allowOverride: false\ntools:"));
@@ -200,7 +232,7 @@ test("a locked agent rejects overrides before any child in the batch starts", as
   const rejected = await h.submit({ tasks: [{ agent: "open", task: "Good task" }, locked] });
   assert.equal(rejected.isError, true);
   assert.match(rejected.content[0].text, /locked.*allowOverride: false.*Remove `overrides`/);
-  for (const overrides of [null, { instructions: 123 }, { instructions: " " }, { model: "bad value" }, { tools: ["write"] }]) {
+  for (const overrides of [null, { instructions: 123 }, { instructions: " " }, { model: "bad value" }, { tools: ["write*"] }, { name: "locked" }, { allowOverride: true }, { configRoot: "/tmp" }, { turnBudget: { maxTurns: "3" } }, { skill: [], skills: [] }]) {
     const decline = await h.submit({ agent: "open", task: "A task", overrides });
     assert.equal(decline.isError, true);
     assert.match(decline.content[0].text, /overrides/);

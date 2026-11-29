@@ -4,6 +4,7 @@ import { resolveWorkflowGrants } from "./grants.ts";
 import { MAX_SOURCE_BYTES, readSavedWorkflow, WORKFLOW_DIRECTORY, WORKFLOW_NAME } from "./saved.ts";
 import { compileIsolatedWorkflow } from "./isolated.ts";
 import { compileWorkflow, parseWorkflow } from "./script.ts";
+import { inspectWorkflowOverrides } from "./override-validation.ts";
 
 type Diagnostic = { code: "input" | "read" | "compile" | "grants" | "cancelled"; message: string; line?: number; column?: number };
 
@@ -29,7 +30,7 @@ export function registerWorkflowValidation(pi: ExtensionAPI): void {
     name: "workflow_validate",
     label: "Validate workflow",
     exposure: "model-only",
-    description: `Statically check a Factorio workflow draft (source) or a saved ${WORKFLOW_DIRECTORY}/<name>.js file (name). Pass exactly one. Checks syntax, metadata and supported tool grants without executing or saving anything; does not prove runtime behavior or safety.`,
+    description: `Statically check a Factorio workflow draft (source) or a saved ${WORKFLOW_DIRECTORY}/<name>.js file (name). Pass exactly one. Checks syntax, metadata, tool grants, and statically visible agent overrides without executing or saving anything. Review warnings even when valid is true; computed requests are checked at runtime.`,
     parameters: Type.Object({
       source: Type.Optional(Type.String({ maxLength: MAX_SOURCE_BYTES })),
       name: Type.Optional(Type.String({ pattern: WORKFLOW_NAME })),
@@ -53,17 +54,28 @@ export function registerWorkflowValidation(pi: ExtensionAPI): void {
         catch (error) { return failure("read", messageOf(error)); }
       }
       if (signal?.aborted) return failure("cancelled", "Validation was cancelled.", path);
-      let meta;
+      let meta, statements;
       try {
-        ({ meta } = parseWorkflow(source, path));
+        ({ meta, statements } = parseWorkflow(source, path));
         if (!meta.isolated) ({ meta } = compileWorkflow(source, path));
       } catch (error) { return failure("compile", messageOf(error), path); }
       let grants;
       try { grants = meta.isolated ? compileIsolatedWorkflow(source, path).grants : resolveWorkflowGrants(meta.tools); }
       catch (error) { return failure(error instanceof SyntaxError ? "compile" : "grants", messageOf(error), path); }
+      let diagnostics;
+      try {
+        diagnostics = await inspectWorkflowOverrides(statements, ctx.cwd, () => ctx.isProjectTrusted(), meta.isolated === true, signal);
+      } catch (error) {
+        if (signal?.aborted) return failure("cancelled", "Validation was cancelled.", path);
+        throw error;
+      }
+      const valid = !diagnostics.some(({ severity }) => severity === "error");
+      const heading = valid ? `Valid workflow static checks (${path}). Declared grants: ${grants.join(", ") || "none"}.`
+        : `Workflow validation failed (${path}).`;
+      const notes = diagnostics.map(({ severity, line, column, message }) => `${severity}${line ? ` ${line}:${column}` : ""}: ${message}`);
       return {
-        content: [{ type: "text", text: `Valid workflow syntax and metadata (${path}). Declared grants: ${grants.join(", ") || "none"}. The script was not executed.` }],
-        details: { valid: true, mode: "static", path, meta, grants, diagnostics: [] },
+        content: [{ type: "text", text: [heading, "The script was not executed.", ...notes].join("\n") }],
+        details: { valid, mode: "static", path, meta, grants, diagnostics },
       };
     },
   });

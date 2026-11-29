@@ -46,19 +46,26 @@ You can set `model` to a specific Pi model ID or `provider/model-id`; otherwise 
 
 In parallel mode, set either field on the individual entries in `tasks`. Only opted-in entries receive the summary, and they share one summary request. All directories and tool grants are preflighted before launching any child.
 
-## Override a model or instructions for one call
+## Override profile settings for one call
 
 ```js
 subagent({
   agent: "requirements-reviewer",
   task: "Review the login flow.",
-  overrides: { model: "provider/model-id", instructions: "Report only missing requirements." },
+  overrides: {
+    model: "provider/model-id",
+    instructions: "Report only missing requirements.",
+    tools: ["read", "grep"],
+    turnBudget: { maxTurns: 8 },
+  },
 });
 ```
 
-You can supply either or both fields. `instructions` replaces the Markdown body for that call; it is not appended to the original body. With `systemPromptMode: append`, Pi's normal prompt stays. With `replace`, it does not. Factorio's runtime instructions and the task still apply. An explicit model uses no profile fallback models: it fails rather than silently substituting another model.
+`overrides` can replace any supported frontmatter setting except `name` and `allowOverride`, without editing the profile. Omitted fields keep their profile values. Supplied lists and budget objects replace whole fields, not individual entries. Tool grants, extensions, and memory still have to pass the normal launch checks. See the [frontmatter and override reference](../../../skills/factorio-subagents/references/frontmatter.md#per-call-overrides-not-yaml-properties) for the full contract.
 
-Use `overrides` on each task in a parallel batch, or on the single task in a nested call. One rejected override in a standalone batch prevents the whole batch from starting. Overrides do not edit the profile or change its tool grants. Repeat the same effective settings if you later continue a recorded child.
+`instructions` replaces the Markdown body, not the task or Factorio's runtime instructions. Override `systemPromptMode` as well if you want to change whether Pi's base prompt stays. An overriding `model` uses no inherited fallback models; supply `fallbackModels` on the same call if you want fallback.
+
+Use `overrides` on each task in a parallel batch or on a nested call. If a standalone batch contains a rejected override, no child starts. Repeat the same effective settings if you later continue a recorded child.
 
 ## How tools work
 

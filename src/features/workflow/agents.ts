@@ -111,7 +111,7 @@ async function prepareGroup(ctx: ExtensionToolContext, prepare: ChildPreparation
 export async function previewParallelRelaunch(pi: ExtensionAPI, ctx: ExtensionToolContext,
   workflow: import("./script.ts").CompiledWorkflow, input: unknown, plan: ParallelAgentPlan, signal: AbortSignal,
 ): Promise<void> {
-  const prepare = await loadChildPreparation(pi, ctx, signal);
+  const prepare = await loadChildPreparation(pi, ctx, signal, true);
   const boundary = new AbortController();
   let reached = false;
   let invalid: unknown;
@@ -147,7 +147,7 @@ export interface EditedAgentPlan {
 export async function previewEditedAgents(pi: ExtensionAPI, ctx: ExtensionToolContext,
   workflow: import("./script.ts").CompiledWorkflow, input: unknown, previous: readonly EditedCheckpoint[], signal: AbortSignal,
 ): Promise<EditedAgentPlan> {
-  const preparation = await loadChildPreparation(pi, ctx, signal);
+  const preparation = await loadChildPreparation(pi, ctx, signal, true);
   const boundary = new AbortController();
   const prefix: EditedCheckpoint[] = [];
   const keys = new Set<string>();
@@ -211,6 +211,7 @@ export function createWorkflowAgents(
   onInspection?: (key: string, attempt: number | undefined, patch: AgentInspection) => void,
   edited?: { readonly toolFree: true; readonly plan?: EditedAgentPlan },
   parallel?: { readonly plan?: ParallelAgentPlan },
+  isolated = false,
 ) {
   const inspect = (key: string, attempt: number | undefined, patch: AgentInspection) => {
     try { onInspection?.(key, attempt, patch); } catch { /* Inspection is advisory. */ }
@@ -272,7 +273,7 @@ export function createWorkflowAgents(
         const snapshot = approved ?? replay?.get(request);
         if (replay && !snapshot) throw new Error("Replay request was not approved.");
         const { options, tools, toolFree, fork, fingerprint, delegation } = snapshot ?? await prepareRequest(ctx,
-          await (preparation ??= loadChildPreparation(pi, ctx, signal)), task, request, activitySignal, journal?.recoverable || replay || edited ? "fresh" : "fork", !journal?.recoverable && !replay && !edited);
+          await (preparation ??= loadChildPreparation(pi, ctx, signal, isolated)), task, request, activitySignal, journal?.recoverable || replay || edited ? "fresh" : "fork", !journal?.recoverable && !replay && !edited);
         if ((fork || options.inheritProjectContext || options.inheritSkills) && (journal?.recoverable || replay || edited)) {
           throw new Error('Recoverable workflow agents require context: "fresh" without inherited project files or skills.');
         }
@@ -393,7 +394,7 @@ export function createWorkflowAgents(
         const plan = parallel.plan;
         const previous = plan && request.sequence <= plan.failedGroup
           ? plan.checkpoints.filter(({ group }) => group === request.sequence) : undefined;
-        const prepared = await prepareGroup(ctx, await (preparation ??= loadChildPreparation(pi, ctx, signal)), request, previous, activitySignal);
+        const prepared = await prepareGroup(ctx, await (preparation ??= loadChildPreparation(pi, ctx, signal, true)), request, previous, activitySignal);
         if (prepared.some(({ task }) => submitted.has(task.key)) || submitted.size + prepared.length > WORKFLOW_AGENT_LIMIT) {
           throw new Error("Agent group contains an already submitted key or exceeds the workflow agent limit.");
         }

@@ -31,7 +31,7 @@ const scenarios = [
   { name: "real Pi starts fresh when a fork summary fails", forkCwd: true, forkFailure: true },
   { name: "real Pi detaches without cancelling the child and rejoins its queued tool", timedWait: true },
   { name: "real Pi treats a truncated child response as a failure without retrying it", truncated: true },
-  { name: "real Pi denies locked overrides and uses the exact per-call model and instructions", callOverrides: true },
+  { name: "real Pi denies locked overrides and uses per-call model, instructions, tools, and budget", callOverrides: true },
   { name: "real Pi uses the next configured model when the primary is unavailable", fallbackModel: true },
   { name: "real Pi does not try a fallback model after a child tool ran", fallbackModel: true, afterTool: true },
   { name: "real nested Pi routes supervisor to its immediate caller and Ask to the root", nesting: true },
@@ -156,13 +156,15 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       } else if (callOverrides) {
         if (child) {
           assert.equal(textOf(last), firstTask);
-          assert.deepEqual(names, []);
           assert.match(system, /## Turn budget/);
           if (model === "override") {
+            assert.deepEqual(names, ["read"]);
             assert.match(system, /^FACTORIO_CHILD_INSTRUCTIONS REPLACEMENT\n\n## Turn budget/);
+            assert.match(system, /Wrap up by 4 completed assistant turns/);
             answer(res, "OVERRIDDEN CHILD");
           } else {
             assert.equal(model, "fixture");
+            assert.deepEqual(names, []);
             assert.match(system, /^FACTORIO_CHILD_INSTRUCTIONS ORIGINAL\n\n## Turn budget/);
             answer(res, "PROFILE CHILD");
           }
@@ -175,7 +177,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           call(res, "subagent", { agent: "fixture", task: firstTask, overrides: { model: "factoriofixture/missing" } }, "missing-model");
         } else if (/rejected the subagent prompt|did not finish a model response/.test(textOf(last))) {
           assert.equal(capture.filter(({ child }) => child).length, 1);
-          call(res, "subagent", { agent: "fixture", task: firstTask, overrides: { model: "factoriofixture/override", instructions: "FACTORIO_CHILD_INSTRUCTIONS REPLACEMENT" } }, "valid-override");
+          call(res, "subagent", { agent: "fixture", task: firstTask, overrides: { model: "factoriofixture/override", instructions: "FACTORIO_CHILD_INSTRUCTIONS REPLACEMENT", tools: ["read"], turnBudget: { maxTurns: 4, graceTurns: 0 } } }, "valid-override");
         } else if (textOf(last) === "OVERRIDDEN CHILD") {
           call(res, "subagent", { agent: "locked", task: firstTask }, "locked-default");
         } else {

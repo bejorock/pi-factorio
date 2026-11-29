@@ -215,7 +215,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
         const privilegeNote = isolated
           ? `Isolated JS; direct reads use this session’s Pi tool policy.\nSource SHA-256: ${hash}`
           : "This saved JavaScript runs with Pi's host privileges, not in a sandbox. Approve only if you have reviewed and trust the file.";
-        const delegationNote = grants.includes("subagent") || grants.includes("agent") ? "\nSubagents can run their configured tools in child Pi sessions. This session's tool hooks do not govern child-local tools. Forked tasks may send selected parent conversation text to the parent model for a handoff." : "";
+        const delegationNote = grants.includes("subagent") || grants.includes("agent") ? "\nSubagents can run child-local tools and extensions. Trusted host workflows can replace their grants per call; isolated workflows can only narrow configured grants. This session's tool hooks do not govern child-local tools. Forked tasks may send selected parent conversation text to the parent model for a handoff." : "";
         const replayNote = workflow.meta.agentReplay ? "\nThis workflow also saves agent tasks, inputs and schemas in this session for individual or phase replay. Do not put secrets in those inputs." : "";
         const interrupted = resumeId === undefined ? []
           : preflightWorkflowResume(ctx, name, source, input, workflow.meta.recoverable === true, resumeId, workflow.meta.agentReplay === true, inlineSnapshot);
@@ -250,7 +250,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
         // Isolated drafts do not support pausing yet.
         const pause = isolated ? undefined : createWorkflowPause();
         agents = createWorkflowAgents(pi, ctx, runAgent, journal, runSignal, grants.includes("agent"), live.agent, pause, undefined, live.agentActivity, live.agentInspection,
-          editing ? { toolFree: true, plan: editedPlan } : undefined, grouped ? { plan: parallelPlan } : undefined);
+          editing ? { toolFree: true, plan: editedPlan } : undefined, grouped ? { plan: parallelPlan } : undefined, isolated);
         const activeView = live;
         const controlledAgents = agents;
         live.controls({

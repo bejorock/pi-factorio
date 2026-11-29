@@ -129,7 +129,7 @@ export function parseWorkflow(source: string, filename = "workflow.js") {
   });
   // Blank metadata without shifting the body.
   const padding = source.slice(0, header.end).replace(/[^\r\n\u2028\u2029]/g, " ");
-  return { meta, body: padding + source.slice(header.end) };
+  return { meta, body: padding + source.slice(header.end), statements: body };
 }
 
 /** Compile trusted JavaScript source without running its body. Not a sandbox. */

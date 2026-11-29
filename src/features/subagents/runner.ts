@@ -12,7 +12,7 @@ import { DEFAULT_GENERATION_TIMEOUT_MS, positiveTimeout } from "../../core/child
 import { asRecord, readJsonl, sendJsonl, type RecordObject } from "../../core/jsonl.ts";
 import { MissingChildToolError, reservedChildTools, serveParentTools, type ParentTool } from "../../core/tool-bridge.ts";
 import { STRUCTURED_OUTPUT_TOOL } from "../../core/structured-output.ts";
-import type { AgentThinking } from "./agents.ts";
+import type { AgentThinking } from "../../core/agent-profile.ts";
 import type { Recording } from "./history.ts";
 
 /** Metadata-only progress from the child's Pi RPC events. No content is forwarded. */

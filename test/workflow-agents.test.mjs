@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { createWorkflowAgents } from "../src/features/workflow/agents.ts";
 import { compileWorkflow } from "../src/features/workflow/script.ts";
 
-async function setup(t, run, { allowed = true, journal } = {}) {
+async function setup(t, run, { allowed = true, journal, isolated = false } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "factorio-workflow-agents-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const dir = join(cwd, ".pi", "agents");
@@ -19,7 +19,8 @@ async function setup(t, run, { allowed = true, journal } = {}) {
   const pi = { getAllTools: () => [], getActiveTools: () => [] };
   const ctx = { cwd, tools: [], isProjectTrusted: () => true };
   const controller = new AbortController();
-  const agents = createWorkflowAgents(pi, ctx, run, journal, controller.signal, allowed);
+  const agents = createWorkflowAgents(pi, ctx, run, journal, controller.signal, allowed,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, isolated);
   t.after(() => agents.close());
   return { agents, controller, cwd, dir };
 }
@@ -57,7 +58,7 @@ test("workflow overrides affect checkpoint identity and a locked profile cannot 
   await assert.rejects(dispatch("locked", { agent: "suite-locked", overrides: { instructions: "Do something else" } }), /allowOverride: false.*Remove `overrides`/);
   assert.deepEqual(records, []);
   assert.deepEqual(launches, []);
-  const overrides = { model: "provider/override:high", instructions: "Only review correctness." };
+  const overrides = { model: "provider/override:high", instructions: "Only review correctness.", tools: ["read"], turnBudget: { maxTurns: 2 } };
   await dispatch("default", { agent: "suite-profile" });
   await dispatch("overridden", { agent: "suite-profile", overrides });
   assert.equal(launches[1].model, "provider/override");
@@ -65,6 +66,10 @@ test("workflow overrides affect checkpoint identity and a locked profile cannot 
   assert.equal(launches[1].instructions, "Only review correctness.");
   assert.equal(launches[1].systemPromptMode, "replace");
   const starts = records.filter(({ kind }) => kind === "start");
+  assert.deepEqual(launches[1].localTools, ["read"]);
+  assert.deepEqual(launches[1].turnBudget, { maxTurns: 2, graceTurns: 1 });
+  assert.equal(starts[0].toolFree, true);
+  assert.equal(starts[1].toolFree, undefined);
   assert.notEqual(starts[0].fingerprint, starts[1].fingerprint);
   assert.deepEqual(JSON.parse(starts[1].replayInput).input.overrides, overrides);
   const pi = { getAllTools: () => [], getActiveTools: () => [] };
@@ -74,7 +79,25 @@ test("workflow overrides affect checkpoint identity and a locked profile cannot 
     recoverable: true, recordedAgents: records.filter(({ key }) => key === "overridden"),
   }, signal, true);
   t.after(() => resume.close());
-  await assert.rejects(resume.dispatch(request("overridden", { agent: "suite-profile", overrides: { ...overrides, instructions: "Different instructions" } }), signal), /changed since checkpoint/);
+  await assert.rejects(resume.dispatch(request("overridden", { agent: "suite-profile", overrides: { ...overrides, turnBudget: { maxTurns: 3 } } }), signal), /changed since checkpoint/);
+});
+
+test("isolated overrides cannot add local tools, extension code, or new prompt file access", async (t) => {
+  const launches = [];
+  const { agents, controller, dir } = await setup(t, async (options) => {
+    launches.push(options);
+    return { status: "completed", text: "done" };
+  }, { isolated: true });
+  await writeFile(join(dir, "narrow.md"), "---\nname: suite-narrow\ndescription: Fixture\ntools: [read]\nextensions: []\n---\nFixture.\n");
+  const dispatch = (key, overrides, agent = "suite-reviewer") => agents.dispatch(request(key, { agent, overrides }), controller.signal);
+  await assert.rejects(dispatch("tool", { tools: ["write"] }), /overrides.tools may only remove/);
+  await assert.rejects(dispatch("extension", { extensions: ["new.mjs"] }), /overrides.extensions may only remove/);
+  await assert.rejects(dispatch("memory", { memory: { scope: "user", path: ".sensitive" } }), /overrides.memory cannot select a new file/);
+  await assert.rejects(dispatch("inherit", { inheritProjectContext: true }), /cannot enable inherited/);
+  assert.deepEqual(launches, []);
+  await dispatch("remove-read", { tools: [], turnBudget: { maxTurns: 7 } }, "suite-narrow");
+  assert.equal(launches[0].localTools, undefined);
+  assert.equal(launches[0].turnBudget.maxTurns, 7);
 });
 
 test("workflow agents with extension startup code are never recorded as tool-free", async (t) => {

@@ -75,6 +75,70 @@ test("workflow_validate reads only trusted, bounded saved workflow snapshots", a
   assert.equal((await validate({ name: "../draft" })).details.valid, false);
 });
 
+const agentHeader = `export const meta = { name: "draft", description: "Review changes", tools: ["agent"] };`;
+
+async function profile(dir, name, settings) {
+  const agents = join(dir, ".pi", "agents");
+  await mkdir(agents, { recursive: true });
+  await writeFile(join(agents, `${name}.md`), `---\nname: ${name}\ndescription: Reviewer\n${settings}\n---\nReview changes.\n`);
+}
+
+test("workflow_validate lists literal overrides without running code or exposing values", async (t) => {
+  const { validate, dir } = await setup(t);
+  await profile(dir, "validate-reviewer", "tools: [read]");
+  const result = await validate({ source: `${agentHeader}
+throw Error("never evaluate");
+return activity("agent", { key: "review", agent: "validate-reviewer", task: "Review", overrides: { instructions: "PRIVATE VALUE", turnBudget: { maxTurns: 3 } } });` });
+  assert.equal(result.details.valid, true);
+  assert.deepEqual(result.details.diagnostics.map(({ code, severity, line }) => ({ code, severity, line })), [{ code: "override", severity: "warning", line: 3 }]);
+  assert.match(result.content[0].text, /validate-reviewer.*instructions.*turnBudget/);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE VALUE/);
+});
+
+test("workflow_validate rejects literal malformed and forbidden overrides before launch", async (t) => {
+  const { validate, dir } = await setup(t);
+  await profile(dir, "validate-locked", "allowOverride: false");
+  await profile(dir, "validate-open", "tools: [read]");
+  const grouped = agentHeader.replace('tools: ["agent"]', 'tools: ["agent"], isolated: true, recoverable: true, parallelRelaunch: true');
+  const subagent = agentHeader.replace('"agent"', '"subagent"');
+  const child = (agent, overrides) => `{ key: "review", agent: "${agent}", task: "Review", overrides: ${overrides} }`;
+  for (const [source, expected] of [
+    [`${agentHeader}\nreturn activity("agent", ${child("validate-locked", "{ turnBudget: args.budget }")});`, /allowOverride: false/],
+    [`${agentHeader}\nreturn activity("agent", ${child("validate-open", '{ turnBudget: { maxTurns: "3" } }')});`, /Invalid overrides/],
+    [`${agentHeader}\nreturn activity("agent", ${child("validate-open", '{ name: args.name }')});`, /unsupported profile field/],
+    [`${agentHeader.replace('tools: ["agent"]', 'tools: ["agent"], isolated: true')}\nreturn activity("agent", ${child("validate-open", '{ tools: ["write"], instructions: args.instructions }')});`, /only remove configured entries/],
+    [`${grouped}\nreturn activity("agent_group", [${child("validate-open", '{ tools: ["write"] }')}]);`, /only remove configured entries/],
+    [`${subagent}\nreturn activity("subagent", { tasks: [${child("validate-locked", "{}")} ] });`, /allowOverride: false/],
+  ]) {
+    const result = await validate({ source });
+    assert.equal(result.details.valid, false, result.content[0].text);
+    assert.equal(result.details.diagnostics[0].severity, "error");
+    assert.equal(result.details.diagnostics[0].line, 2);
+    assert.match(result.content[0].text, expected);
+  }
+});
+
+test("workflow_validate defers computed values, spreads and shadowed activity calls", async (t) => {
+  const { validate, dir } = await setup(t);
+  await profile(dir, "validate-dynamic", "tools: [read]");
+  const result = await validate({ source: `${agentHeader}
+await activity("agent", { agent: args.agent, task: "Review", overrides: { tools: args.tools } });
+return activity("agent", { ...args.request });` });
+  assert.equal(result.details.valid, true);
+  assert.equal(result.details.diagnostics.length, 2);
+  assert.match(result.details.diagnostics[0].message, /tools.*runtime/);
+  assert.match(result.details.diagnostics[1].message, /runtime/);
+  const shadowed = await validate({ source: `${agentHeader}
+function local(activity) { return activity("agent", { agent: "validate-dynamic", overrides: { name: "fake" } }); }
+return local(() => null);` });
+  assert.equal(shadowed.details.valid, true);
+  assert.ok(shadowed.details.diagnostics.every(({ severity }) => severity === "warning"));
+  const laterSpread = await validate({ source: `${agentHeader}
+return activity("agent", { agent: "validate-dynamic", overrides: { tools: ["write"], ...args.overrides } });` });
+  assert.equal(laterSpread.details.valid, true);
+  assert.match(laterSpread.details.diagnostics[0].message, /runtime/);
+});
+
 test("workflow_validate bounds bytes and rejects ambiguous input or cancellation", async (t) => {
   const { validate } = await setup(t);
   assert.match((await validate({ source: `${header}\n//${"é".repeat(131_072)}` })).content[0].text, /256 KiB/);

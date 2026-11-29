@@ -10,8 +10,16 @@ const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, "Run this check with npm run check:package");
 const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 const manifest = json(join(root, "package.json"));
-const skills = ["factorio-ask", "factorio-subagents", "factorio-workflows"];
-const skillPaths = skills.map((name) => `skills/${name}/SKILL.md`);
+const skillReferences = {
+  "factorio-ask": ["contract"],
+  "factorio-subagents": ["frontmatter", "calls"],
+  "factorio-workflows": ["authoring", "calls", "recovery"],
+};
+const skills = Object.keys(skillReferences);
+const skillPaths = skills.flatMap((name) => [
+  `skills/${name}/SKILL.md`,
+  ...skillReferences[name].map((reference) => `skills/${name}/references/${reference}.md`),
+]);
 const lock = json(join(root, "package-lock.json"));
 for (const entry of [lock, lock.packages[""]]) {
   assert.equal(entry.name, manifest.name);
@@ -61,6 +69,9 @@ try {
     assert.ok(!existsSync(join(installRoot, "node_modules", peer)), `Unexpected installed host peer: ${peer}`);
   }
   const installed = join(installRoot, "node_modules", manifest.name);
+  for (const path of skillPaths) {
+    assert.deepEqual(readFileSync(join(installed, path)), readFileSync(join(root, path)), `Installed ${path} differs from the source`);
+  }
   node([piCli, "install", installed], project);
   const output = node([piCli, "--offline", "--no-session", "--no-mcp", "--no-context-files", "--mode", "rpc"], project,
     `${JSON.stringify({ type: "get_commands", id: "commands" })}\n${JSON.stringify({ type: "prompt", id: "status", message: "/factorio-status" })}\n`);
@@ -71,18 +82,18 @@ try {
     assert.ok(response.data.commands.some((command) => command.name === name && command.source === "extension"),
       `Installed package did not provide /${name}`);
   }
-  for (const [index, name] of skills.entries()) {
+  for (const name of skills) {
     const matches = response.data.commands.filter((command) => command.name === `skill:${name}`);
     assert.equal(matches.length, 1, `Expected one installed /skill:${name}`);
     assert.equal(matches[0].source, "skill");
     assert.equal(matches[0].sourceInfo?.origin, "package");
-    assert.equal(matches[0].sourceInfo?.path, join(installed, skillPaths[index]));
+    assert.equal(matches[0].sourceInfo?.path, join(installed, `skills/${name}/SKILL.md`));
     assert.ok(matches[0].description?.trim(), `Missing routing description for /skill:${name}`);
   }
   assert.ok(messages.some((message) => message.type === "extension_ui_request" && message.method === "notify"
     && message.message === "Pi Factorio is loaded."), "Installed /factorio-status did not run");
   console.log(`${pack.filename}: ${paths.size} files, ${pack.size} bytes, ${pack.integrity}`);
-  console.log("Tarball installed with no host peers; clean Pi ran /factorio-status and discovered all three bundled skills.");
+  console.log("Tarball installed with no host peers; clean Pi ran /factorio-status and discovered all three bundled skills with their reference files intact.");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
