@@ -13,6 +13,16 @@ npm run dev
 
 In Pi, run `/factorio-status`. It should show **Pi Factorio is loaded.** To try the first feature, prompt Pi with **Use `ask` to ask whether I want to run or skip the tests. Don't run anything.** Pick an option or press Esc to cancel.
 
+## Bundled skills
+
+Pi discovers these skills whenever it loads the **package**, for example with `npm run dev` (`pi -e .`). Loading only `src/index.ts` does not load the package's skills. Pi shows their names and descriptions to the model, which can read the full guide when it is relevant. You can also invoke one directly:
+
+- [`/skill:factorio-ask`](skills/factorio-ask/SKILL.md) — ask for a concrete choice or put several decisions in one questionnaire.
+- [`/skill:factorio-subagents`](skills/factorio-subagents/SKILL.md) — delegate bounded tasks and handle replies, waits, and results.
+- [`/skill:factorio-workflows`](skills/factorio-workflows/SKILL.md) — draft, validate, run, and recover script-based workflows.
+
+These are usage guides, not agent profiles or new permissions. They ship in the same package as the extension; there is nothing else to install.
+
 ## Layout
 
 ```text
@@ -27,6 +37,7 @@ src/
     subagents/   Discover and run individual agents
     workflow/    Run script bodies and report phase progress
     teams/       Coordinate agents by role and assignment
+skills/          Agent-facing usage guides bundled with the package
 test/            Tests using Node's built-in test runner
 ```
 
@@ -44,6 +55,6 @@ npm test
 npm run check:package
 ```
 
-The package check builds a temporary tarball, installs its runtime dependencies without extra copies of Pi, and loads it in a clean Pi session. The tarball includes the extension source, documentation, and changelog, not tests or development dependencies. See the [release checklist](docs/releasing.md) for approval and publishing steps.
+The package check builds a temporary tarball, installs its runtime dependencies without extra copies of Pi, and loads it in a clean Pi session. The tarball includes the extension source, skills, documentation, and changelog, not tests or development dependencies. See the [release checklist](docs/releasing.md) for approval and publishing steps.
 
 Once published under the proposed name, users can install the whole extension with `pi install npm:pi-factorio`. In a running Pi session, use `/reload` after installing.

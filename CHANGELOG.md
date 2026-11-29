@@ -9,4 +9,6 @@
 - **Reliability:** Progress-aware model idle detection with a hard per-response cap, native shell watchdogs, one automatic replacement for an eligible tool-free model stall, and bounded child shutdown with explicit unknown outcomes.
 - **Parallel relaunch:** Opt-in inline agent groups can reuse confirmed successes and rerun only failed members after approval, then recompute downstream groups in a linked run.
 
+- **Bundled skills:** On-demand usage guides for Ask, Subagents, and Workflows, discoverable as `/skill:factorio-ask`, `/skill:factorio-subagents`, and `/skill:factorio-workflows`.
+
 Factorio does not bundle agent definitions or run workflows in the background. See the [workflow guide](src/features/workflow/README.md) for trust, approval, and recovery requirements.

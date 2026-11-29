@@ -10,6 +10,8 @@ const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, "Run this check with npm run check:package");
 const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 const manifest = json(join(root, "package.json"));
+const skills = ["factorio-ask", "factorio-subagents", "factorio-workflows"];
+const skillPaths = skills.map((name) => `skills/${name}/SKILL.md`);
 const lock = json(join(root, "package-lock.json"));
 for (const entry of [lock, lock.packages[""]]) {
   assert.equal(entry.name, manifest.name);
@@ -42,12 +44,12 @@ try {
   const paths = new Set(pack.files.map(({ path }) => path));
   for (const path of paths) {
     assert.ok(
-      /^(?:src\/|docs\/|package\.json$|README\.md$|CHANGELOG\.md$|LICEN[CS]E(?:\.[a-z]+)?$)/i.test(path)
+      (/^(?:src\/|docs\/|package\.json$|README\.md$|CHANGELOG\.md$|LICEN[CS]E(?:\.[a-z]+)?$)/i.test(path) || skillPaths.includes(path))
         && !path.split("/").some((part) => part.startsWith(".") || part === "node_modules"),
       `Unexpected tarball file: ${path}`,
     );
   }
-  for (const path of ["package.json", "README.md", "CHANGELOG.md", "src/features/workflow/isolated-worker.mjs",
+  for (const path of ["package.json", "README.md", "CHANGELOG.md", "src/features/workflow/isolated-worker.mjs", ...skillPaths,
     ...manifest.pi.extensions.map((path) => path.replace(/^\.\//, ""))]) {
     assert.ok(paths.has(path), `Missing tarball file: ${path}`);
   }
@@ -69,10 +71,18 @@ try {
     assert.ok(response.data.commands.some((command) => command.name === name && command.source === "extension"),
       `Installed package did not provide /${name}`);
   }
+  for (const [index, name] of skills.entries()) {
+    const matches = response.data.commands.filter((command) => command.name === `skill:${name}`);
+    assert.equal(matches.length, 1, `Expected one installed /skill:${name}`);
+    assert.equal(matches[0].source, "skill");
+    assert.equal(matches[0].sourceInfo?.origin, "package");
+    assert.equal(matches[0].sourceInfo?.path, join(installed, skillPaths[index]));
+    assert.ok(matches[0].description?.trim(), `Missing routing description for /skill:${name}`);
+  }
   assert.ok(messages.some((message) => message.type === "extension_ui_request" && message.method === "notify"
     && message.message === "Pi Factorio is loaded."), "Installed /factorio-status did not run");
   console.log(`${pack.filename}: ${paths.size} files, ${pack.size} bytes, ${pack.integrity}`);
-  console.log("Tarball installed with no host peers; clean Pi discovered and ran /factorio-status.");
+  console.log("Tarball installed with no host peers; clean Pi ran /factorio-status and discovered all three bundled skills.");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

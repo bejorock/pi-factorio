@@ -9,6 +9,7 @@
   ],
   "files": [
     "src/",
+    "skills/",
     "docs/",
     "CHANGELOG.md"
   ],
@@ -42,6 +43,9 @@
   "pi": {
     "extensions": [
       "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
     ]
   }
 }

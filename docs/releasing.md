@@ -16,7 +16,7 @@ Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.exten
    npm run check:package
    ```
 
-   `check:package` uses the Pi CLI pinned in development dependencies. It packs the actual artifact, checks its file list, installs the tarball and runtime dependencies into a temporary directory (with npm’s peer installation disabled, as in Pi-managed npm installs), and checks command discovery and `/factorio-status` using a fresh, offline Pi configuration. It does not alter your normal Pi settings. npm may need the network for dependencies. Set `npm_config_offline=true` to rely on an already populated cache.
+   `check:package` uses the Pi CLI pinned in development dependencies. It packs the actual artifact, checks its file list, installs the tarball and runtime dependencies into a temporary directory (with npm’s peer installation disabled, as in Pi-managed npm installs), and checks extension and skill discovery and runs `/factorio-status` using a fresh, offline Pi configuration. It does not alter your normal Pi settings. npm may need the network for dependencies. Set `npm_config_offline=true` to rely on an already populated cache.
 4. Create and inspect the candidate you intend to release. Keep it outside the source directory:
 
    ```sh
@@ -25,7 +25,7 @@ Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.exten
    tar -tzf "$release_dir/pi-factorio-0.1.0.tgz"
    ```
 
-   Adjust the filename to match npm’s output if you change the name or version. Confirm the tarball contains only the package manifest, README, changelog, source and docs, plus the agreed license if applicable. Do not ship tests, prototypes, plans, session data, or credentials.
+   Adjust the filename to match npm’s output if you change the name or version. Confirm the tarball contains only the package manifest, README, changelog, source, skills and docs, plus the agreed license if applicable. Do not ship tests, prototypes, plans, session data, or credentials.
 
 ## Publish only after approval
 
