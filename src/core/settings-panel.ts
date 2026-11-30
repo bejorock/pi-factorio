@@ -9,8 +9,8 @@ export interface SettingsSection {
 export interface SettingsRow {
   label: string;
   value(): string;
-  help: string;
-  choices(): readonly { label: string; value: string }[];
+  help: string | (() => string);
+  choices(): readonly { label: string; value: string; description?: string }[];
   save(value: string): Promise<void>;
 }
 
@@ -30,6 +30,7 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
     const back = () => { editor = undefined; render(); };
     function edit(row: SettingsRow) {
       const items = [...row.choices()];
+      if (!items.length) return;
       const input = new Input();
       input.focused = focused;
       const save = ({ value }: { value: string }) => {
@@ -83,7 +84,7 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
             }
             lines.push("");
           }
-          lines.push(theme.fg("muted", row.help), theme.fg("dim", "↑↓ move · Enter edit · Esc close"));
+          lines.push(theme.fg("muted", typeof row.help === "function" ? row.help() : row.help), theme.fg("dim", "↑↓ move · Enter edit · Esc close"));
         }
         lines.push(theme.fg(error ? "error" : "dim", notice));
         return lines.map((line) => truncateToWidth(line, width));

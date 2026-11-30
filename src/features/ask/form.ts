@@ -11,6 +11,7 @@ export async function showForm(
   questions: Question[],
   signal: AbortSignal,
   card?: Card,
+  onFinish?: (answers: Answer[] | undefined) => void,
 ): Promise<Answer[] | undefined> {
   if (signal.aborted) return;
   let cancel: (() => void) | undefined;
@@ -26,6 +27,7 @@ export async function showForm(
       const finish = (answers?: Answer[]) => {
         if (finished) return;
         finished = true;
+        onFinish?.(answers);
         done(answers);
       };
       const go = (index: number) => {

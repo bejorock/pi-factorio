@@ -7,7 +7,16 @@ import { modelCategories, type ModelCategory } from "./agent-profile.ts";
 import { showSettingsPanel, type SettingsSection } from "./settings-panel.ts";
 
 export type ModelCategories = Partial<Record<ModelCategory, string>>;
-interface FactorioSettings { modelCategories?: ModelCategories }
+export type AskAdapter = Readonly<{ id: string; label: string }>;
+export const maxEnabledAskAdapters = 8;
+export function isAskAdapter(value: unknown): value is AskAdapter {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { id, label } = value as Record<string, unknown>;
+  return typeof id === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(id)
+    && typeof label === "string" && label.length > 0 && label.length <= 80 && label.trim() === label
+    && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(label);
+}
+interface FactorioSettings { modelCategories?: ModelCategories; askAdapters?: AskAdapter[] }
 const maxBytes = 8 * 1024;
 const exactModel = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\/[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/;
 const clearCategory = "Clear mapping";
@@ -39,18 +48,28 @@ async function readSettings(path: string): Promise<FactorioSettings> {
     }
     if (size > maxBytes) throw new Error("Expected a JSON file of at most 8 KiB.");
     const raw: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)));
-    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => key !== "modelCategories")) {
-      throw new Error('Expected a JSON object with an optional "modelCategories" mapping.');
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => key !== "modelCategories" && key !== "askAdapters")) {
+      throw new Error('Expected a JSON object with optional "modelCategories" and "askAdapters" settings.');
     }
-    const mapping = (raw as { modelCategories?: unknown }).modelCategories;
-    if (mapping === undefined) return {};
-    if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) throw new Error("Expected modelCategories to be an object.");
-    for (const [category, model] of Object.entries(mapping)) {
-      if (!modelCategories.some((key) => key === category) || !validModel(model)) {
-        throw new Error("Use only high, medium and low keys, each with an exact provider/model-id.");
+    const { modelCategories: mapping, askAdapters } = raw as Record<string, unknown>;
+    const settings: FactorioSettings = {};
+    if (mapping !== undefined) {
+      if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) throw new Error("Expected modelCategories to be an object.");
+      for (const [category, model] of Object.entries(mapping)) {
+        if (!modelCategories.some((key) => key === category) || !validModel(model)) {
+          throw new Error("Use only high, medium and low keys, each with an exact provider/model-id.");
+        }
       }
+      settings.modelCategories = mapping as ModelCategories;
     }
-    return { modelCategories: mapping as ModelCategories };
+    if (askAdapters !== undefined) {
+      if (!Array.isArray(askAdapters) || askAdapters.length > maxEnabledAskAdapters || !askAdapters.every(isAskAdapter)
+        || new Set(askAdapters.map(({ id }) => id)).size !== askAdapters.length) {
+        throw new Error("Expected up to eight distinct Ask adapters, each with an ID and display name.");
+      }
+      settings.askAdapters = askAdapters.map(({ id, label }) => ({ id, label }));
+    }
+    return settings;
   } catch (error) {
     throw new Error(`Invalid Factorio settings at ${path}: ${error instanceof SyntaxError ? "invalid JSON." : error instanceof Error ? error.message : "cannot read settings."}`);
   } finally { await handle.close(); }
@@ -60,14 +79,32 @@ export async function readModelCategories(path = factorioSettingsPath()): Promis
   return (await readSettings(path)).modelCategories ?? {};
 }
 
+export async function readAskAdapters(path = factorioSettingsPath()): Promise<AskAdapter[]> {
+  return (await readSettings(path)).askAdapters ?? [];
+}
+
+export async function saveAskAdapters(path: string, next: AskAdapter[], previous: AskAdapter[]) {
+  const settings = await readSettings(path);
+  if (JSON.stringify(settings.askAdapters ?? []) !== JSON.stringify(previous)) {
+    throw new Error("Ask integrations changed while settings were open. Reopen /factorio-config.");
+  }
+  if (next.length) settings.askAdapters = next;
+  else delete settings.askAdapters;
+  await writeSettings(path, settings);
+}
+
 async function setCategory(path: string, category: ModelCategory, model: string | undefined, previous: string | undefined) {
-  const root = dirname(path);
-  await mkdir(root, { recursive: true, mode: 0o700 });
   const settings = await readSettings(path);
   const categories = settings.modelCategories ??= {};
   if (categories[category] !== previous) throw new Error("This mapping changed while settings were open. Reopen /factorio-config.");
   if (model === undefined) delete categories[category];
   else categories[category] = model;
+  await writeSettings(path, settings);
+}
+
+async function writeSettings(path: string, settings: FactorioSettings) {
+  const root = dirname(path);
+  await mkdir(root, { recursive: true, mode: 0o700 });
   const temporary = join(root, `.factorio-settings-${randomUUID()}.tmp`);
   const handle = await open(temporary, "wx", 0o600);
   try {
@@ -79,7 +116,7 @@ async function setCategory(path: string, category: ModelCategory, model: string 
   } finally { await rm(temporary, { force: true }); }
 }
 
-export function registerFactorioConfig(pi: ExtensionAPI): void {
+export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: string, canSave: () => boolean) => Promise<SettingsSection>): void {
   let picking = false;
   let stopped = false;
   let close: (() => void) | undefined;
@@ -113,7 +150,8 @@ export function registerFactorioConfig(pi: ExtensionAPI): void {
             else current[category] = model;
           },
         })) }];
-        await showSettingsPanel(ctx, path, sections, (dismiss) => { close = dismiss; });
+        if (extraSection) sections.unshift(await extraSection(path, () => !stopped && ctx.isIdle()));
+        if (!stopped) await showSettingsPanel(ctx, path, sections, (dismiss) => { close = dismiss; });
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : "Could not save Factorio settings.", "error");
       } finally { close = undefined; picking = false; }

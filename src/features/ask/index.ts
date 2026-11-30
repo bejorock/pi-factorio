@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { showForm } from "./form.ts";
+import { registerAskIntegration } from "./integration.ts";
 import { createMoshiCard } from "./moshi.ts";
 import { questionnaire, validationError, type Answer, type Question } from "./questions.ts";
 
 type ClosedStatus = "answered" | "cancelled" | "failed";
-type DialogResult<T> = { status: "answered"; value: T } | { status: "cancelled" | "unavailable" };
+type DialogResult<T> = { status: "answered"; value: T } | { status: "cancelled" | "unavailable" | "storage_error" };
+class AnswerStorageError extends Error {}
 
 async function selectUntilAborted(
   ui: Pick<ExtensionUIContext, "select">,
@@ -24,7 +26,7 @@ async function selectUntilAborted(
   }
 }
 
-export function registerAsk(pi: ExtensionAPI) {
+export function registerAsk(pi: ExtensionAPI, integration = registerAskIntegration(pi)) {
   const session = new AbortController();
   const waiting = new Set<() => void>();
   let active: Promise<void> | undefined;
@@ -74,7 +76,7 @@ export function registerAsk(pi: ExtensionAPI) {
         try {
           emit("factorio:ask:opened", event);
           const value = signal.aborted ? undefined : await display(signal, event.requestId);
-          if (signal.aborted || value === undefined) {
+          if (value === undefined) {
             status = "cancelled";
             result.resolve({ status });
           } else {
@@ -82,7 +84,8 @@ export function registerAsk(pi: ExtensionAPI) {
             result.resolve({ status, value });
           }
         } catch (error) {
-          result.reject(error);
+          if (error instanceof AnswerStorageError) result.resolve({ status: "storage_error" });
+          else result.reject(error);
         } finally {
           emit("factorio:ask:closed", { ...event, status });
           active = undefined;
@@ -99,28 +102,55 @@ export function registerAsk(pi: ExtensionAPI) {
 
   async function ask({ questions }: { questions: Question[] }, ctx: ExtensionContext, callerSignal?: AbortSignal) {
     const failure = (error: string) => {
-      const text = error === "no_ui" ? "No interactive UI is available." : `Validation failed: ${error}`;
+      const text = error === "no_ui" ? "No interactive UI is available."
+        : error === "answer_storage" ? "The Ask answer could not be durably confirmed. No answer was returned."
+          : `Validation failed: ${error}`;
       return { isError: true, content: [{ type: "text" as const, text }], details: { answers: [], cancelled: false, error } };
     };
     const invalid = validationError(questions);
     if (invalid) return failure(invalid);
     const result = await withDialog(ctx, callerSignal, async (signal, requestId) => {
-      if (ctx.mode === "tui") {
-        let card: ReturnType<typeof createMoshiCard>;
-        try { card = createMoshiCard(ctx, `ask-${requestId}`, questions); } catch { /* terminal still works */ }
-        return showForm(ctx.ui, questions, signal, card);
-      }
-      const answers: Answer[] = [];
-      for (const [questionIndex, q] of questions.entries()) {
-        const options = q.options.map(({ label }) => label);
-        const answer = await selectUntilAborted(ctx.ui, `${q.question} (${questionIndex + 1}/${questions.length})`, options, signal);
-        if (signal.aborted || answer === undefined) return;
-        if (!options.includes(answer)) throw new Error("The reply was not an offered option.");
-        answers.push({ questionIndex, kind: "option", answer });
-      }
-      return answers;
+      const dismiss = new AbortController();
+      let request: ReturnType<NonNullable<typeof integration>["begin"]>;
+      try { request = integration?.begin(requestId, questions, ctx, signal, () => dismiss.abort()); }
+      catch { throw new AnswerStorageError(); }
+      const uiSignal = request ? AbortSignal.any([signal, dismiss.signal]) : signal;
+      let failure = true;
+      try {
+        let answers: Answer[] | undefined;
+        if (ctx.mode === "tui") {
+          let card: ReturnType<typeof createMoshiCard>;
+          try { card = createMoshiCard(ctx, `ask-${requestId}`, questions); } catch { /* terminal still works */ }
+          const form = showForm(ctx.ui, questions, uiSignal, card, request?.local);
+          request?.publish();
+          answers = await form;
+        } else {
+          const selection = (async () => {
+            const partial: Answer[] = [];
+            for (const [questionIndex, q] of questions.entries()) {
+              const options = q.options.map(({ label }) => label);
+              const title = `${q.question} (${questionIndex + 1}/${questions.length})`;
+              const pending = selectUntilAborted(ctx.ui, title, options, uiSignal);
+              request?.picker(questionIndex);
+              const answer = await pending;
+              if (uiSignal.aborted || answer === undefined) return;
+              if (!options.includes(answer)) throw new Error("The reply was not an offered option.");
+              partial.push({ questionIndex, kind: "option", answer });
+            }
+            return partial;
+          })();
+          request?.publish();
+          answers = await selection;
+          request?.local(answers);
+        }
+        failure = false;
+        if (!request) return signal.aborted ? undefined : answers;
+        if (request.decision.state === "unavailable") throw new AnswerStorageError();
+        return request.decision.value;
+      } finally { request?.close(failure); }
     });
     if (result.status === "unavailable") return failure("no_ui");
+    if (result.status === "storage_error") return failure("answer_storage");
     const answers = result.status === "answered" ? result.value : [];
     const cancelled = result.status === "cancelled";
     const text = cancelled ? "User cancelled the question." : [

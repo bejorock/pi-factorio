@@ -103,7 +103,13 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
   const piSettings = join(agentDir, "settings.json");
   await writeFile(piSettings, '{"defaultModel":"unchanged"}');
   const commands = new Map();
-  piFactorio({ registerCommand: (name, options) => commands.set(name, options), registerTool() {}, on() {} });
+  let adapterLoaded = false;
+  piFactorio({
+    registerCommand: (name, options) => commands.set(name, options), registerTool() {}, on() {},
+    events: { emit(name, data) {
+      if (name === "factorio:ask:adapters:discover" && adapterLoaded) data.reply({ id: "fixture", label: "Desk Answers" });
+    }, on() { return () => {}; } },
+  });
   const command = commands.get("factorio-config");
   assert.ok(command);
   const notices = [];
@@ -133,8 +139,11 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
     await driving;
   };
   await open(async ({ keys, screen, save }) => {
-    assert.match(screen(), /Factorio settings[\s\S]*Model categories/);
+    assert.match(screen(), /Factorio settings[\s\S]*Ask integrations[\s\S]*Model categories/);
+    assert.match(screen(), /No compatible adapter loaded/);
     keys(enter);
+    assert.doesNotMatch(screen(), /Edit Answer adapters/);
+    keys(down, enter);
     assert.match(screen(), /Edit high/);
     keys(esc);
     assert.match(screen(), /Model categories/);
@@ -149,6 +158,29 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
     keys(esc);
   });
   assert.deepEqual(await readModelCategories(settings), { medium: "fixture/fast" });
+  adapterLoaded = true;
+  await open(async ({ keys, screen, save }) => {
+    keys(enter);
+    assert.match(screen(), /Enable Desk Answers/);
+    assert.match(screen(), /Share question text/);
+    keys(esc);
+    assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { modelCategories: { medium: "fixture/fast" } });
+    keys(enter);
+    await save("desk", "Answer adapters");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), {
+    modelCategories: { medium: "fixture/fast" }, askAdapters: [{ id: "fixture", label: "Desk Answers" }],
+  });
+  adapterLoaded = false;
+  await open(async ({ keys, screen, save }) => {
+    assert.match(screen(), /Desk Answers \(not loaded\)/);
+    keys(enter);
+    assert.match(screen(), /Disable Desk Answers/);
+    await save("disable", "Answer adapters");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { modelCategories: { medium: "fixture/fast" } });
   await open(undefined, "rpc");
   assert.match(notices.at(-1), /terminal UI/);
   assert.equal(await readFile(piSettings, "utf8"), '{"defaultModel":"unchanged"}');

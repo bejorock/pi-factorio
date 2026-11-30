@@ -15,7 +15,7 @@ In Pi, run `/factorio-status`. It should show **Pi Factorio is loaded.** To try 
 
 ## Factorio settings
 
-Open `/factorio-config` in Pi for Factorio’s settings menu. It groups settings into sections, shows current values, and lets you search and edit in place. **Model categories** is the first section: choose a model for `high`, `medium`, or `low`, then set `modelCategory: medium` in a profile to use that mapping. Changes apply to future launches. Factorio stores its settings separately from Pi’s in `~/.pi/agent/factorio-settings.json` (or under `$PI_CODING_AGENT_DIR`). See [model selection and per-call overrides](src/features/subagents/README.md#choose-a-model-category).
+Open `/factorio-config` in Pi for Factorio’s settings menu. It groups settings into sections, shows current values, and lets you search and edit in place. In **Ask integrations**, you can enable or disable an installed answer adapter by name, with no changes to Pi startup. In **Model categories**, choose a model for `high`, `medium`, or `low`, then set `modelCategory: medium` in a profile to use that mapping. Changes apply to future launches. Factorio stores its settings separately from Pi’s in `~/.pi/agent/factorio-settings.json` (or under `$PI_CODING_AGENT_DIR`). See [model selection and per-call overrides](src/features/subagents/README.md#choose-a-model-category).
 
 ## Workflow run state
 
