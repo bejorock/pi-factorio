@@ -52,6 +52,36 @@ test("1000 logical agents share one FIFO with at most sixteen concurrent attempt
   assert.equal(records.at(-1).kind, "settled");
 });
 
+test("named jobs wait outside the active slots and restart only after the prior attempt drains", { timeout: 2_000 }, async (t) => {
+  const records = [];
+  const scheduler = fixture(records);
+  t.after(() => scheduler.close());
+  const started = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const drained = Promise.withResolvers();
+  let ready = false;
+  const attempts = [];
+  const launch = scheduler.submit(spec("named"), async (signal, attempt) => {
+    attempts.push(attempt);
+    if (attempt > 1) return success("restarted");
+    signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    started.resolve();
+    await drained.promise;
+    return { status: "cancelled" };
+  }, undefined, { instance: "bob", ready: () => ready });
+  const unnamed = await scheduler.submit(spec("unnamed"), () => success("runs first"));
+  assert.deepEqual(unnamed, success("runs first"));
+  assert.equal(records.some(({ key }) => key === "named"), false);
+  ready = true;
+  await started.promise;
+  assert.equal(scheduler.control("named", 1, "restart"), true);
+  await aborted.promise;
+  assert.deepEqual(attempts, [1]);
+  drained.resolve();
+  assert.deepEqual(await launch, success("restarted"));
+  assert.deepEqual(attempts, [1, 2]);
+});
+
 test("reopen matches committed results by key, not scheduling or finish order", async () => {
   const records = [];
   const s = fixture(records);
@@ -87,7 +117,7 @@ test("unsettled attempts remain unknown and block fresh admissions on reopen", a
   assert.throws(() => fixture([{ kind: "settled", key: "missing", attempt: 1, payload: JSON.stringify(success(1)) }]), /Invalid agent checkpoint/);
 });
 
-test("only an approved tool-free interruption restarts at the next durable attempt", async () => {
+test("an approved interruption restarts at the next durable attempt", async () => {
   const pure = { ...spec("interrupted"), toolFree: true };
   const records = [{ kind: "start", ...pure, attempt: 1 }];
   assert.deepEqual(await fixture(records).submit(pure, () => assert.fail("not approved")), { status: "unknown" });
@@ -110,8 +140,28 @@ test("only an approved tool-free interruption restarts at the next durable attem
   assert.deepEqual(await resume().submit(pure, () => assert.fail("already settled")), success("retry"));
   const noLaunch = () => assert.fail("unsafe interruption must not restart");
   await assert.rejects(resume(records.slice(0, 1)).submit(spec("interrupted"), noLaunch), /tool grants/);
-  assert.deepEqual(await resume([{ kind: "start", ...spec("interrupted"), attempt: 1 }]).submit(pure, noLaunch), { status: "unknown" });
+  await assert.rejects(resume([{ kind: "start", ...spec("interrupted"), attempt: 1 }]).submit(pure, noLaunch), /tool grants/);
   assert.throws(() => resume([{ kind: "start", ...spec("interrupted"), attempt: 1 }, { kind: "start", ...pure, attempt: 2, recovered: true }]), /Invalid agent checkpoint/);
+});
+
+test("an approved tool-enabled retry keeps its normal admission gate and refuses known cleanup uncertainty", async () => {
+  const job = spec("interrupted");
+  const start = { kind: "start", ...job, attempt: 1 };
+  const records = [start];
+  const noLaunch = () => assert.fail("unconfirmed cleanup must not restart");
+  const unknown = createWorkflowAgentScheduler({ recorded: [start, { kind: "uncertain", key: job.key, attempt: 1 }], recoverInterrupted: true, commit: noLaunch });
+  assert.deepEqual(await unknown.submit(job, noLaunch), { status: "unknown" });
+  const s = createWorkflowAgentScheduler({ recorded: [...records], recoverInterrupted: true, commit: (record) => { records.push(record); } });
+  let ready = false;
+  const result = s.submit(job, (_, attempt) => {
+    assert.equal(attempt, 2);
+    assert.deepEqual(records.at(-1), { kind: "start", ...job, attempt: 2, recovered: true });
+    return success("retried");
+  }, undefined, { instance: "bob", ready: () => ready });
+  await tick();
+  assert.equal(records.length, 1);
+  ready = true;
+  assert.deepEqual(await result, success("retried"));
 });
 
 test("a journal start failure never launches the uncommitted agent", async () => {

@@ -15,8 +15,9 @@ async function setup(t) {
   const home = await mkdtemp(join(tmpdir(), "factorio-model-category-"));
   const cwd = join(home, "project");
   const agentDir = join(home, "config");
-  await mkdir(join(agentDir, "agents"), { recursive: true });
-  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  const profiles = join(cwd, ".pi", "extensions", "pi-factorio", "agents");
+  await mkdir(profiles, { recursive: true });
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   t.after(async () => {
@@ -25,7 +26,7 @@ async function setup(t) {
     await rm(home, { recursive: true, force: true });
   });
   const settings = join(agentDir, "factorio-settings.json");
-  const define = (name, config = "") => writeFile(join(agentDir, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Fixture\ntools: []\n${config}---\nFinish.\n`);
+  const define = (name, config = "") => writeFile(join(profiles, `${name}.md`), `---\nname: ${name}\ndescription: Fixture\ntools: []\n${config}---\nFinish.\n`);
   return { cwd, agentDir, settings, define };
 }
 
@@ -66,9 +67,11 @@ test("modelCategory precedence is shared by standalone, workflow and nested prep
   assert.equal((await isolated({ agent: "both", task: "Task", overrides: { modelCategory: "low" } }, true, 1)).options.model, "fixture/cheap");
   await writeFile(settings, '{"modelCategories":{"high":"fixture/fast","medium":"fixture/missing"}}');
   assert.equal((await choose("both")).model, "fixture/smart", "one preparation retains its mapping snapshot");
-  const next = await loadChildPreparation(pi, { ...ctx, isProjectTrusted: () => false }, signal);
+  const next = await loadChildPreparation(pi, ctx, signal);
   assert.equal((await next({ agent: "both", task: "Task" }, true, 1)).options.model, "fixture/fast");
-  assert.equal((await next({ agent: "default-model", task: "Task" }, true, 1)).options.model, "fixture/default");
+  assert.equal((await next({ agent: "default-model", task: "Task" }, true, 1)).options.model, "fixture/project");
+  const untrusted = await loadChildPreparation(pi, { ...ctx, isProjectTrusted: () => false }, signal);
+  await assert.rejects(untrusted({ agent: "both", task: "Task" }, true, 1), /No configured subagent named both/);
   await assert.rejects(next({ agent: "category-only", task: "Task" }, true, 1), /not in Pi's model registry/);
   await writeFile(settings, '{}');
   const unmapped = await loadChildPreparation(pi, ctx, signal);

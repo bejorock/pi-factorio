@@ -1,6 +1,6 @@
 # Releasing Pi Factorio
 
-Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.extensions` manifest; there is no bundling step. The supported development baseline is Node.js 22.19 or later and the tested Pi host is 1.6.1. Native terminal UI is required for workflow approval and the run panel. Automatic journal lock recovery after a hard kill is verified on Linux with util-linux `flock` and a local filesystem that supports locking and hard links; see the [workflow guide](../src/features/workflow/README.md#inspect-and-recover-a-run) for the fallback.
+Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.extensions` manifest; there is no bundling step. The supported development baseline is Node.js 22.19 or later and the tested Pi host is 1.6.1. Native terminal UI is required for the workflow picker, editor, and run panel, not for launching workflows by tool call. Automatic journal lock recovery after a hard kill is verified on Linux with util-linux `flock` and a local filesystem that supports locking and hard links; see the [workflow guide](../src/features/workflow/README.md#inspect-and-recover-a-run) for the fallback.
 
 ## Prepare without publishing
 

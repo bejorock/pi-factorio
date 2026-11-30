@@ -1,6 +1,6 @@
 # Factorio agent profile reference
 
-Read this before creating or changing a profile. Use `.pi/agents/<filename>.md` for a trusted project or `$PI_CODING_AGENT_DIR/agents/<filename>.md` for a personal profile (`~/.pi/agent/agents/` by default). Only direct regular `.md` files up to 64 KiB are discovered. The frontmatter `name`, not the filename, is the call identifier. Project wins over personal, but a broken project profile with the same valid name blocks fallback to the personal one. Untrusted projects do not load project profiles. Use `list_agents({})` to confirm discovery and check `details.errors`; this does not test startup of models, tools, or extensions.
+Read this before creating or changing a profile. Use `.pi/extensions/pi-factorio/agents/<filename>.md` in the trusted launching workspace. Only direct regular `.md` files up to 64 KiB are discovered. The frontmatter `name`, not the filename, is the call identifier. There is no fallback to personal profiles or to the old `.pi/agents/` directory. Untrusted workspaces do not load profiles. Use `list_agents({})` to confirm discovery and check `details.errors`; this does not test startup of models, tools, or extensions.
 
 ## Start here
 
@@ -60,7 +60,7 @@ Ordinary list fields in this table accept at most 16 items unless a narrower or 
 
 - **Native Pi tools:** `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, `ls` are child-local when granted. Caller hooks do not govern these calls. `cwd` sets the starting directory rather than limiting what can be accessed.
 - **Caller communication:** `ask` goes to the human's main UI and needs a callable caller tool. `ask_supervisor` goes to the immediate calling agent, never to the human. `subagent` enables bounded nesting with child-local `subagent_reply` and `subagent_wait`; don't list those controls as arbitrary forwarded tools.
-- **Custom extensions:** Explicit paths identify existing local `.js` or `.ts` files up to 1 MiB. Relative paths are anchored in the profile's `.pi/` or personal config root and cannot escape it; avoid untrusted extension code. List the exact granted custom tool name in `tools`. The child checks it before the task starts. Explicitly loading an extension prevents classifying the child as tool-free for recovery.
+- **Custom extensions:** Explicit paths identify existing local `.js` or `.ts` files up to 1 MiB. Relative paths are anchored in the workspace’s `.pi/extensions/pi-factorio/` and cannot escape it; avoid untrusted extension code. List the exact granted custom tool name in `tools`. The child checks it before the task starts. Explicitly loading an extension prevents classifying the child as tool-free for recovery.
 - **MCP:** Use `mcp:server/tool` for one tool or `mcp:server` for the selected server's tools. The server must be enabled in personal `mcp.json` or, for a trusted caller project, `.pi/mcp.json`. The child connects only to selected servers. A missing selection fails closed. MCP tools are child-local; no caller proxy or resource tools are provided.
 - **Tool-free workflows:** Use `tools: []`, `extensions: []`, and no `subagentOnlyExtensions`, inherited skills or project context. Use `fresh`. Leaving `tools` out is not tool-free. See the [workflow recovery rules](../../factorio-workflows/references/recovery.md) before relying on checkpoint reuse or retry.
 

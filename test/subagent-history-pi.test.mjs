@@ -21,9 +21,11 @@ test("real Pi reopens standalone transcripts, blocks interrupted tool work, and 
   const cwd = await mkdtemp(join(tmpdir(), "factorio-history-pi-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const config = join(cwd, "config");
-  await mkdir(join(config, "agents"), { recursive: true });
+  await mkdir(config, { recursive: true });
+  const profiles = join(cwd, ".pi", "extensions", "pi-factorio", "agents");
+  await mkdir(profiles, { recursive: true });
   for (const [name, tools] of [["pure", "[]"], ["effect", "[bash]"]]) {
-    await writeFile(join(config, "agents", `${name}.md`), `---\nname: ${name}\ndescription: History fixture\ntools: ${tools}\nextensions: []\ndefaultContext: fresh\n---\nHISTORY_CHILD\n`);
+    await writeFile(join(profiles, `${name}.md`), `---\nname: ${name}\ndescription: History fixture\ntools: ${tools}\nextensions: []\ndefaultContext: fresh\n---\nHISTORY_CHILD\n`);
   }
   const interrupted = Promise.withResolvers();
   const pureInterrupted = Promise.withResolvers();
@@ -65,9 +67,9 @@ test("real Pi reopens standalone transcripts, blocks interrupted tool work, and 
         return;
       }
       if (last.role === "tool") response(res, { role: "assistant", content: "PARENT DONE" }, "stop");
-      else if (text(last) === "Record") call(res, "subagent", { agent: "pure", task: "ORIGINAL TASK", record: true });
-      else if (text(last) === "Interrupt") call(res, "subagent", { agent: "effect", task: "EFFECTFUL WORK", record: true });
-      else if (text(last) === "Interrupt Pure") call(res, "subagent", { agent: "pure", task: "PURE INTERRUPTED TASK", record: true });
+      else if (text(last) === "Record") call(res, "subagent", { agent: "pure", task: "ORIGINAL TASK" });
+      else if (text(last) === "Interrupt") call(res, "subagent", { agent: "effect", task: "EFFECTFUL WORK" });
+      else if (text(last) === "Interrupt Pure") call(res, "subagent", { agent: "pure", task: "PURE INTERRUPTED TASK" });
       else if (text(last) === "Continue Pure") call(res, "subagent", { agent: "pure", task: "NEW TASK AFTER INTERRUPTION", continueFrom: pureInterruptionId });
       else if (text(last) === "History") call(res, "subagent_history", {});
       else if (text(last) === "Unsafe") call(res, "subagent", { agent: "effect", task: "DO NOT RUN", continueFrom: unsafe });
@@ -87,7 +89,7 @@ test("real Pi reopens standalone transcripts, blocks interrupted tool work, and 
   const parents = [];
   t.after(() => { for (const parent of parents) parent.kill("SIGKILL"); });
   function launch() {
-    const parent = spawn(process.execPath, [resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"), "--mode", "rpc", "--offline", "--no-approve",
+    const parent = spawn(process.execPath, [resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"), "--mode", "rpc", "--offline", "--approve",
       "--no-tools", "--tools", "subagent,subagent_history", "--no-extensions", "--no-mcp", "--no-skills", "--no-themes", "--no-context-files",
       "--session", file, "--model", "fixture/fixture", "-e", resolve("src/index.ts")], {
       cwd, env: { ...process.env, PI_CODING_AGENT_DIR: config, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },

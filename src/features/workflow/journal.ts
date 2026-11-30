@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, openSync } from "node:fs";
+import { join } from "node:path";
+import type { Recording } from "../../core/workspace-storage.ts";
+import { appendWorkspaceRecord, readWorkspaceRecords, recentWorkspaceRecords, workflowRecording, workflowRunDirectory } from "./workspace-journal.ts";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ActivityDispatcher, ActivityRequest } from "./engine.ts";
 import { displayLine } from "./catalog.ts";
 import { inspectionResult, inspectionText, type AgentInspection } from "./agent-inspection.ts";
 import { WORKFLOW_JOURNAL_RECORD_BYTES, workflowJson as json } from "./journal-json.ts";
 import { claimJournal } from "./journal-lock.ts";
+import { PiToolActivityError } from "./pi-tools.ts";
 import { WORKFLOW_AGENT_ATTEMPTS, WORKFLOW_AGENT_LIMIT, WORKFLOW_AGENT_RECORD_LIMIT, canRecoverInterruptedAgent, readAgentCheckpoint, type AgentRecord } from "./agent-scheduler.ts";
 import { classifyAgentFailure, readAgentView, workflowAgentKey, type WorkflowAgentView } from "./agent-view.ts";
 import { parseWorkflow } from "./script.ts";
@@ -16,8 +20,8 @@ const maxActivities = 256;
 const maxPayloadBytes = 512 * 1024;
 const maxAgentPayloadBytes = 8 * 1024 * 1024;
 const runIdPattern = /^[a-f0-9-]{36}$/;
-type Session = Pick<ExtensionContext, "sessionManager">;
-type Base = { session: string; id: string; at: number };
+type Session = Pick<ExtensionContext, "sessionManager"> & Partial<Pick<ExtensionContext, "cwd">>;
+type Base = { session: string; id: string; at: number; workspace?: true };
 type ReplayTarget = { readonly agentKey: string; readonly phase?: never } | { readonly phase: string; readonly agentKey?: never };
 type ReplayLink = ReplayTarget & { readonly runId: string };
 export type WorkflowRunLink = ReplayLink | { readonly runId: string; readonly edited: true; readonly parallel?: true; readonly agentKey?: never; readonly phase?: never };
@@ -31,6 +35,8 @@ type Data =
   | { kind: "stop" }
   | { kind: "agent"; record: AgentRecord }
   | { kind: "activity"; sequence: number; name: string; phase?: string; phaseHash?: string; inputHash: string; stateFrontier?: number }
+  | { kind: "retry-subagent"; sequence: number; attempt: number }
+  | { kind: "uncertain-subagent"; sequence: number }
   | { kind: "settled"; sequence: number; outcome: "completed" | "failed" | "cancelled"; payload?: string }
   | { kind: "end"; status: "completed" | "failed" | "cancelled"; text: string; agents?: readonly WorkflowAgentView[] };
 type RecordEntry = Base & Data;
@@ -42,6 +48,8 @@ interface RecordedRun {
   start: Start;
   activities: Map<number, StartedActivity>;
   settled: Map<number, Settlement>;
+  subagentAttempts: Map<number, number>;
+  uncertainSubagents: Set<number>;
   agents: (Base & Extract<Data, { kind: "agent" }>)[];
   end?: End;
   stopRequested?: boolean;
@@ -67,30 +75,43 @@ const isEditedLink = (link: unknown): link is Extract<WorkflowRunLink, { edited:
   return edited === true && (parallel === undefined || parallel === true) && typeof runId === "string" && runIdPattern.test(runId) && agentKey === undefined && phase === undefined;
 };
 
-function readRuns(ctx: Session): Map<string, RecordedRun> {
+function projectRuns(records: Iterable<unknown>, session?: string, runId?: string): Map<string, RecordedRun> {
   const runs = new Map<string, RecordedRun>();
-  const manager = ctx.sessionManager;
-  if (!manager) return runs;
-  const branch = manager.getBranch();
-  const ids = new Set(branch.map((entry) => entry.id));
-  for (const entry of branch) {
-    if (entry.type !== "custom" || entry.customType !== entryType || !entry.data || typeof entry.data !== "object") continue;
-    const data = entry.data as RecordEntry;
-    if (data.session !== manager.getSessionId() || typeof data.id !== "string" || !runIdPattern.test(data.id)) continue;
+  for (const record of records) {
+    if (!record || typeof record !== "object") continue;
+    const data = record as RecordEntry;
+    if ((session !== undefined && data.session !== session) || (runId !== undefined && data.id !== runId)
+      || typeof data.id !== "string" || !runIdPattern.test(data.id)) continue;
     if (data.kind === "start" && !runs.has(data.id)) {
-      runs.set(data.id, { start: data, activities: new Map(), settled: new Map(), agents: [], invalid: data.replayOf !== undefined && !isEditedLink(data.replayOf) && !isReplayLink(data.replayOf) });
+      runs.set(data.id, { start: data, activities: new Map(), settled: new Map(), subagentAttempts: new Map(), uncertainSubagents: new Set(), agents: [], invalid: data.replayOf !== undefined && !isEditedLink(data.replayOf) && !isReplayLink(data.replayOf) });
       continue;
     }
     const run = runs.get(data.id);
     if (!run) continue;
     if (run.end) { run.invalid = true; continue; }
     if (data.kind === "activity" && data.sequence === run.activities.size + 1 && data.sequence <= maxActivities) run.activities.set(data.sequence, data);
-    else if (data.kind === "settled" && run.activities.has(data.sequence) && !run.settled.has(data.sequence)) run.settled.set(data.sequence, data);
+    else if (data.kind === "retry-subagent" && data.sequence === run.activities.size && run.activities.get(data.sequence)?.name === "subagent"
+      && !run.stopRequested && !run.settled.has(data.sequence) && !run.uncertainSubagents.has(data.sequence)
+      && data.attempt === (run.subagentAttempts.get(data.sequence) ?? 1) + 1 && data.attempt <= WORKFLOW_AGENT_ATTEMPTS) {
+      run.subagentAttempts.set(data.sequence, data.attempt);
+    } else if (data.kind === "uncertain-subagent" && run.activities.get(data.sequence)?.name === "subagent"
+      && !run.settled.has(data.sequence) && !run.uncertainSubagents.has(data.sequence)) run.uncertainSubagents.add(data.sequence);
+    else if (data.kind === "settled" && run.activities.has(data.sequence) && !run.settled.has(data.sequence)
+      && !run.uncertainSubagents.has(data.sequence)) run.settled.set(data.sequence, data);
     else if (data.kind === "agent" && run.agents.length < WORKFLOW_AGENT_RECORD_LIMIT) run.agents.push(data);
     else if (data.kind === "stop" && !run.stopRequested) run.stopRequested = true;
     else if (data.kind === "end") run.end = data;
     else if (data.kind !== "resume" || run.stopRequested) run.invalid = true;
   }
+  return runs;
+}
+
+function readRuns(ctx: Session): Map<string, RecordedRun> {
+  const manager = ctx.sessionManager;
+  if (!manager?.getBranch) return new Map();
+  const branch = manager.getBranch();
+  const ids = new Set(branch.map((entry) => entry.id));
+  const runs = projectRuns(branch.flatMap((entry) => entry.type === "custom" && entry.customType === entryType ? [entry.data] : []), manager.getSessionId());
   // A tree rewind must not hide work already attempted on another branch.
   for (const entry of manager.getEntries()) {
     if (ids.has(entry.id) || entry.type !== "custom" || entry.customType !== entryType || !entry.data || typeof entry.data !== "object") continue;
@@ -105,9 +126,24 @@ function readRuns(ctx: Session): Map<string, RecordedRun> {
   return runs;
 }
 
+function requireWorkspaceCheckpoint(ctx: Session, start: Start) {
+  if (!start.workspace) return;
+  if (!ctx.cwd) throw new Error("Workspace required for this workflow checkpoint.");
+  const actual = readWorkspaceRecords(workflowRunDirectory(ctx.cwd, start.id, false), true);
+  const expected = ctx.sessionManager.getBranch().flatMap((entry) => {
+    if (entry.type !== "custom" || entry.customType !== entryType) return [];
+    const data = entry.data as RecordEntry | undefined;
+    return data?.session === start.session && data.id === start.id ? [data] : [];
+  });
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error("The workspace workflow journal and Pi branch disagree. Check the recorded effects; no activity will be rerun.");
+  }
+}
+
 export interface WorkflowRunSummary {
   readonly id: string;
   readonly name: string;
+  readonly directory?: string;
   readonly status: End["status"] | "interrupted" | "invalid journal";
   readonly diagnostic?: string;
   readonly replayOf?: WorkflowRunLink;
@@ -193,7 +229,18 @@ function projectAgents(entries: RecordedRun["agents"], summaries: unknown): Work
 /** Read-only projection of recent runs. Inputs, output payloads and hashes stay in the journal. */
 export function listWorkflowRuns(ctx: Session): WorkflowRunSummary[] {
   const label = (text: unknown, limit = 100) => typeof text === "string" ? displayLine(text, limit) : "";
-  return [...readRuns(ctx).values()].slice(-15).reverse().map(({ start, activities, settled, end, invalid, agents, stopRequested }) => {
+  const branch = readRuns(ctx);
+  const records = new Map(branch);
+  if (ctx.cwd) for (const { id, records: rows } of recentWorkspaceRecords(ctx.cwd, 15)) {
+    const run = projectRuns(rows, undefined, id).get(id);
+    if (!run) continue;
+    // Inspection is workspace-wide; edit, resume and replay remain branch-bound.
+    const original = branch.get(id);
+    records.set(id, { ...run, invalid: run.invalid || original?.invalid,
+      start: original ? run.start : { ...run.start, agentReplay: undefined } });
+  }
+  return [...records.values()].reverse().sort((a, b) => b.start.at - a.start.at).slice(0, 15).map((run) => {
+    const { start, activities, settled, end, invalid, agents, stopRequested } = run;
     const agentViews = projectAgents(agents, end?.agents);
     let interruption: string | undefined;
     if (stopRequested) interruption = "Stop was requested before the run finished.";
@@ -201,17 +248,18 @@ export function listWorkflowRuns(ctx: Session): WorkflowRunSummary[] {
       try {
         const unknown = [...readAgentCheckpoint(agents.map(({ record }) => record)).values()].filter(({ payload, action }) => payload === undefined || action === "restart");
         const incomplete = [...activities.values()].filter(({ sequence }) => !settled.has(sequence));
-        const stateCanBeChecked = start.state === true && incomplete.length === 1 && incomplete[0].name === WORKFLOW_STATE_ACTIVITY
-          && unknown.every(canRecoverInterruptedAgent);
+        const agentsCanRetry = unknown.every((checkpoint) => canRecoverInterruptedAgent(checkpoint, start.state));
+        const stateCanBeChecked = start.state === true && incomplete.length === 1 && incomplete[0].name === WORKFLOW_STATE_ACTIVITY && agentsCanRetry;
         interruption = stateCanBeChecked ? "Resume must verify the private state checkpoint before doing any work."
-          : settled.size === activities.size && unknown.length > 0 && unknown.every(canRecoverInterruptedAgent)
-            ? "Interrupted tool-free agents can restart after resume approval."
+          : start.replayable && agentsCanRetry && incomplete.every((activity) => canRetrySubagent(activity, run))
+            ? "A resume request can retry interrupted agent work. It may repeat earlier changes."
             : "Outcome unknown. Check the recorded activity or agent’s effects; this run cannot resume.";
       } catch { interruption = "Invalid agent checkpoint. This run cannot resume."; }
     }
     return {
       id: start.id,
       name: label(start.name) || "Unnamed workflow",
+      ...(start.workspace && { directory: `.pi/extensions/pi-factorio/runs/workflows/${start.id}/` }),
       status: invalid ? "invalid journal" : end?.status ?? "interrupted",
       diagnostic: label(end?.text, 240) || (!end && !invalid ? interruption : undefined),
       ...(isEditedLink(start.replayOf) && { replayOf: { runId: start.replayOf.runId, edited: true as const, ...(start.replayOf.parallel && { parallel: true as const }) } }),
@@ -234,6 +282,7 @@ export interface JournalRun {
   readonly capturesAgentInputs: boolean;
   readonly recordedAgents: readonly AgentRecord[];
   readonly priorAgentViews: readonly WorkflowAgentView[];
+  recording(): Recording | undefined;
   openState(): Promise<WorkflowState>;
   commitAgent(record: AgentRecord): undefined;
   beforeNewAgent(): void;
@@ -251,6 +300,7 @@ export function readInlineResume(ctx: Session, runId: string, cwd: string, maxSo
   if (!runIdPattern.test(runId)) throw new Error("Invalid run ID.");
   const run = readRuns(ctx).get(runId);
   if (!run || run.invalid || !run.start.replayable || !run.start.inline) throw new Error("No recoverable inline workflow in this Pi session branch.");
+  requireWorkspaceCheckpoint({ ...ctx, cwd }, run.start);
   const { source, argsJson, cwd: originalCwd } = run.start.inline;
   if (originalCwd !== cwd) throw new Error("Resume the inline workflow from its original working directory.");
   if (typeof source !== "string" || bytes(source) > maxSourceBytes || hash(source) !== run.start.sourceHash
@@ -394,7 +444,8 @@ export async function preflightStateResume(ctx: Session, name: string, source: s
   const release = claimJournal(file);
   try {
     const { previous, interrupted } = inspectResume(ctx, file, name, hash(source), hash(args === undefined ? "" : json(args)), true, id, false, inline, true);
-    const store = await openWorkflowState(file, manager.getSessionId(), id, false);
+    const store = await openWorkflowState(file, manager.getSessionId(), id, false,
+      previous.start.workspace && ctx.cwd ? workflowRunDirectory(ctx.cwd, id, false) : undefined);
     try { await verifyStateCheckpoints(previous, store, signal); }
     finally { await store.close(); }
     return Object.freeze(interrupted);
@@ -415,17 +466,17 @@ async function verifyStateCheckpoints(previous: RecordedRun, state: WorkflowStat
 /** Keep journal entries in the current Pi branch, never in the model's context. */
 export function openJournal(
   pi: Pick<ExtensionAPI, "appendEntry">, ctx: Session, name: string, source: string, args: unknown, replayable: boolean, resumeId?: string, agentReplay = false,
-  approvedInterrupted: readonly string[] = [], inline?: InlineSnapshot, state = false,
+  expectedInterrupted: readonly string[] = [], inline?: InlineSnapshot, state = false,
 ): JournalRun | undefined {
   const manager = ctx.sessionManager;
-  if (!manager || typeof pi.appendEntry !== "function") {
+  if (!manager?.getSessionId || typeof pi.appendEntry !== "function") {
     if (replayable || resumeId) throw new Error("Workflow recovery requires a Pi session journal.");
     return;
   }
-  const sessionFile = manager.getSessionFile();
+  const sessionFile = manager.getSessionFile?.();
   if ((replayable || resumeId) && !sessionFile) throw new Error("Recoverable workflows require a saved Pi session.");
   const release = (replayable || resumeId) && sessionFile ? claimJournal(sessionFile) : () => {};
-  try { return createJournal(pi, ctx, manager, name, hash(source), hash(args === undefined ? "" : json(args)), replayable, resumeId, release, agentReplay, undefined, approvedInterrupted, inline, state); }
+  try { return createJournal(pi, ctx, manager, name, hash(source), hash(args === undefined ? "" : json(args)), replayable, resumeId, release, agentReplay, undefined, expectedInterrupted, inline, state); }
   catch (error) { release(); throw error; }
 }
 
@@ -445,6 +496,7 @@ function inspectReplaySource(ctx: Session, runId: string) {
   const runs = readRuns(ctx);
   const previous = runs.get(runId);
   if (!previous || previous.invalid) throw new Error("No valid workflow run matches this Pi session branch.");
+  requireWorkspaceCheckpoint(ctx, previous.start);
   const { start } = previous;
   if (start.agentReplay !== true || !start.replayable || start.replayOf) throw new Error("This run did not opt into agent replay.");
   if (previous.stopRequested) throw new Error("An explicitly stopped run cannot be replayed.");
@@ -543,11 +595,17 @@ export function openAgentReplayJournal(pi: Pick<ExtensionAPI, "appendEntry">, ct
   } catch (error) { release(); throw error; }
 }
 
+function canRetrySubagent(activity: StartedActivity, run: RecordedRun): boolean {
+  return !run.start.state && activity.name === "subagent" && activity.sequence === run.activities.size && !run.uncertainSubagents.has(activity.sequence)
+    && (run.subagentAttempts.get(activity.sequence) ?? 1) < WORKFLOW_AGENT_ATTEMPTS;
+}
+
 function inspectResume(ctx: Session, file: string, name: string, sourceHash: string, argsHash: string, replayable: boolean, resumeId: string, agentReplay: boolean, inline?: InlineSnapshot, state = false) {
   requireCurrentDisk(ctx.sessionManager, file);
   const runs = readRuns(ctx);
   const previous = runs.get(resumeId);
   if (!previous) throw new Error("No matching workflow run in this Pi session branch.");
+  requireWorkspaceCheckpoint(ctx, previous.start);
   if (previous.stopRequested) throw new Error("An explicitly stopped workflow cannot resume.");
   if (Boolean(previous.start.state) !== state) throw new Error("Workflow state settings changed; cannot safely resume.");
   if (Boolean(previous.start.agentReplay) !== agentReplay) throw new Error("Workflow agent replay settings changed; cannot safely resume.");
@@ -564,6 +622,7 @@ function inspectResume(ctx: Session, file: string, name: string, sourceHash: str
   if (previous.start.name !== name || previous.start.sourceHash !== sourceHash || previous.start.argsHash !== argsHash) {
     throw new Error("Workflow source or arguments changed; cannot safely resume.");
   }
+  const interrupted: string[] = [];
   let payloadBytes = 0;
   for (const [sequence, activity] of previous.activities) {
     const result = previous.settled.get(sequence);
@@ -572,7 +631,13 @@ function inspectResume(ctx: Session, file: string, name: string, sourceHash: str
       if (result && (result.outcome !== "completed" || result.payload !== undefined)) throw new Error(`No replayable state checkpoint for ${description}.`);
       continue; // The private state store must confirm the receipt before replay.
     }
-    if (!result) throw new Error(`Outcome unknown for ${description}. Check its effects; it will not be rerun.`);
+    if (!result) {
+      if (!canRetrySubagent(activity, previous)) {
+        throw new Error(`Outcome unknown for ${description}. Check its effects; it will not be rerun.`);
+      }
+      interrupted.push(description);
+      continue;
+    }
     if (result.outcome !== "completed" || typeof result.payload !== "string") throw new Error(`No replayable success for ${description}. It will not be rerun.`);
     payloadBytes += bytes(result.payload);
     if (payloadBytes > maxPayloadBytes || bytes(result.payload) > WORKFLOW_JOURNAL_RECORD_BYTES) throw new Error("Workflow activity checkpoint exceeds its journal limit.");
@@ -586,9 +651,8 @@ function inspectResume(ctx: Session, file: string, name: string, sourceHash: str
     if (record?.kind === "start" && typeof record.replayInput === "string") agentPayloadBytes += bytes(record.replayInput);
   }
   if (agentPayloadBytes > maxAgentPayloadBytes) throw new Error("Workflow agent checkpoint exceeds its journal limit.");
-  const interrupted: string[] = [];
   for (const [key, checkpoint] of readAgentCheckpoint(recordedAgents)) {
-    if (canRecoverInterruptedAgent(checkpoint)) interrupted.push(key);
+    if (canRecoverInterruptedAgent(checkpoint, state)) interrupted.push(key);
     else if (checkpoint.payload === undefined || checkpoint.action === "restart") {
       throw new Error(`Outcome is unknown for workflow agent ${key}. Check its effects; it will not be rerun.`);
     }
@@ -599,26 +663,48 @@ function inspectResume(ctx: Session, file: string, name: string, sourceHash: str
 function createJournal(
   pi: Pick<ExtensionAPI, "appendEntry">, ctx: Session, manager: Session["sessionManager"], name: string, sourceHash: string,
   argsHash: string, replayable: boolean, resumeId: string | undefined, release: () => void, agentReplay: boolean, replayOf?: WorkflowRunLink,
-  approvedInterrupted: readonly string[] = [], inline?: InlineSnapshot, stateEnabled = false,
+  expectedInterrupted: readonly string[] = [], inline?: InlineSnapshot, stateEnabled = false,
+): JournalRun {
+  const id = resumeId ?? randomUUID();
+  const workspaceBacked = !resumeId || readRuns(ctx).get(resumeId)?.start.workspace;
+  const directory = ctx.cwd && workspaceBacked ? workflowRunDirectory(ctx.cwd, id, !resumeId) : undefined;
+  // Different copies of the Pi file can refer to the same workspace run.
+  const unlockWorkspace = directory && replayable ? claimJournal(join(directory, "journal.jsonl")) : undefined;
+  const releaseAll = () => { try { unlockWorkspace?.(); } finally { release(); } };
+  try {
+    return buildJournal(pi, ctx, manager, id, directory, name, sourceHash, argsHash, replayable, resumeId, releaseAll, agentReplay, replayOf, expectedInterrupted, inline, stateEnabled);
+  } catch (error) {
+    unlockWorkspace?.();
+    throw error;
+  }
+}
+
+function buildJournal(
+  pi: Pick<ExtensionAPI, "appendEntry">, ctx: Session, manager: Session["sessionManager"], id: string, directory: string | undefined,
+  name: string, sourceHash: string, argsHash: string, replayable: boolean, resumeId: string | undefined, release: () => void,
+  agentReplay: boolean, replayOf: WorkflowRunLink | undefined, expectedInterrupted: readonly string[], inline: InlineSnapshot | undefined, stateEnabled: boolean,
 ): JournalRun {
   const sessionId = manager.getSessionId();
-  const sessionFile = manager.getSessionFile();
+  const sessionFile = manager.getSessionFile?.();
   const recovery = resumeId && sessionFile ? inspectResume(ctx, sessionFile, name, sourceHash, argsHash, replayable, resumeId, agentReplay, inline, stateEnabled) : undefined;
-  if (recovery && JSON.stringify(recovery.interrupted) !== JSON.stringify(approvedInterrupted)) {
-    throw new Error("The interrupted agents changed after resume review.");
+  if (recovery && JSON.stringify(recovery.interrupted) !== JSON.stringify(expectedInterrupted)) {
+    throw new Error("The interrupted agents changed during resume preflight.");
   }
   const previous = recovery?.previous;
   const recordedAgents = recovery?.recordedAgents ?? [];
   let agentPayloadBytes = recovery?.agentPayloadBytes ?? 0;
-  const id = resumeId ?? randomUUID();
+  let childDirectory = directory;
   const append = (data: Data) => {
-    pi.appendEntry(entryType, { session: sessionId, id, at: Date.now(), ...data });
+    const record = { session: sessionId, id, at: Date.now(), ...data };
+    if (directory) appendWorkspaceRecord(directory, record);
+    // Pi's branch records remain the authority for replay, not workspace-wide status.
+    if (!directory || replayable) pi.appendEntry(entryType, record);
     if (replayable && sessionFile) {
       const fd = openSync(sessionFile, "r+");
       try { fsyncSync(fd); } finally { closeSync(fd); }
     }
   };
-  append(previous ? { kind: "resume" } : { kind: "start", name, sourceHash, argsHash, replayable, ...(agentReplay && { agentReplay: true }), ...(replayOf && { replayOf }), ...(inline && { inline }), ...(stateEnabled && { state: true }) });
+  append(previous ? { kind: "resume" } : { kind: "start", name, sourceHash, argsHash, replayable, ...(agentReplay && { agentReplay: true }), ...(replayOf && { replayOf }), ...(inline && { inline }), ...(stateEnabled && { state: true }), ...(directory && { workspace: true }) } as Data);
   let state: WorkflowState | undefined;
   let openingState: Promise<WorkflowState> | undefined;
   let lastFailure: { error: unknown; location: string } | undefined;
@@ -630,10 +716,15 @@ function createJournal(
   const describe = (request: ActivityRequest) => `${displayLine(request.name)} #${request.sequence}${request.phase ? ` in phase ${displayLine(request.phase)}` : ""}`;
   return {
     id, resumed: Boolean(previous), recoverable: replayable, capturesAgentInputs: agentReplay, release, recordedAgents, priorAgentViews: previous ? projectAgents(previous.agents, undefined) : [],
+    recording: () => {
+      // Legacy interrupted journals still put new children in the workspace.
+      childDirectory ??= ctx.cwd && workflowRunDirectory(ctx.cwd, id, true);
+      return childDirectory ? workflowRecording(childDirectory) : undefined;
+    },
     openState() {
       if (!stateEnabled || !sessionFile || !replayable) return Promise.reject(new Error("Workflow state requires opt-in recovery in a saved Pi session."));
       return openingState ??= (async () => {
-        const store = await openWorkflowState(sessionFile, sessionId, id, !previous);
+        const store = await openWorkflowState(sessionFile, sessionId, id, !previous, directory);
         try {
           if (previous) await verifyStateCheckpoints(previous, store);
           return state = store;
@@ -642,7 +733,12 @@ function createJournal(
     },
     commitAgent(record) {
       if (fatal) throw fatal;
-      if (!replayable) return;
+      if (!replayable) {
+        // Keep outcome status but do not copy successful outputs into the audit journal.
+        if (directory && record.kind !== "reuse") append({ kind: "agent", record: record.kind === "settled"
+          ? { ...record, payload: JSON.stringify({ status: JSON.parse(record.payload).status }) } : record });
+        return;
+      }
       const size = record.kind === "settled" || record.kind === "reuse" ? bytes(record.payload) : record.kind === "start" && record.replayInput ? bytes(record.replayInput) : 0;
       if (agentPayloadBytes + size > maxAgentPayloadBytes) fail("Workflow agent journal reached its 8 MiB data limit.");
       append({ kind: "agent", record });
@@ -670,9 +766,12 @@ function createJournal(
       const phaseAtStart = request.phase === undefined ? undefined : displayLine(request.phase) || undefined;
       const phaseHash = replayable && request.phase !== undefined ? hash(request.phase) : undefined;
       const recorded = previous ? previous.activities.get(request.sequence) : undefined;
-      if (recorded && previous) {
-        if (recorded.name !== name || recorded.inputHash !== inputHash || recorded.phaseHash !== phaseHash) fail(`Recovery diverged at ${describe(request)}. No new activity was dispatched.`);
-        const result = previous.settled.get(request.sequence);
+      const result = recorded && previous?.settled.get(request.sequence);
+      if (recorded && (recorded.name !== name || recorded.inputHash !== inputHash || recorded.phaseHash !== phaseHash)) {
+        fail(`Recovery diverged at ${describe(request)}. No new activity was dispatched.`);
+      }
+      const retrying = recorded !== undefined && name === "subagent" && result === undefined;
+      if (recorded && !retrying) {
         active++;
         try {
           // Keep the same overlap guard during replay as during a live dispatch.
@@ -696,7 +795,7 @@ function createJournal(
           return value;
         } finally { active--; }
       }
-      if (previous && replayed !== previous.activities.size) fail(`Recovery did not match the whole recorded activity prefix before ${describe(request)}.`);
+      if (previous && replayed !== previous.activities.size - (retrying ? 1 : 0)) fail(`Recovery did not match the whole recorded activity prefix before ${describe(request)}.`);
       beforeNewActivity?.();
       const sequence = request.sequence;
       active++;
@@ -704,7 +803,13 @@ function createJournal(
         const stateFrontier = isState ? await state!.position(signal) : undefined;
         if (fatal) throw fatal;
         signal.throwIfAborted();
-        append({ kind: "activity", sequence, name, ...(phaseAtStart && { phase: phaseAtStart }), ...(phaseHash && { phaseHash }), inputHash, ...(stateFrontier !== undefined && { stateFrontier }) });
+        if (retrying && previous) {
+          if (!canRetrySubagent(recorded, previous)) {
+            return fail(`No approved retry for ${describe(request)}.`);
+          }
+          append({ kind: "retry-subagent", sequence, attempt: (previous.subagentAttempts.get(sequence) ?? 1) + 1 });
+          replayed++;
+        } else append({ kind: "activity", sequence, name, ...(phaseAtStart && { phase: phaseAtStart }), ...(phaseHash && { phaseHash }), inputHash, ...(stateFrontier !== undefined && { stateFrontier }) });
       } catch (error) {
         active--;
         if (signal.aborted) throw error;
@@ -725,6 +830,14 @@ function createJournal(
         catch (error) {
           lastFailure = { error, location: describe(request) };
           if (isState && !signal.aborted) return fail(error instanceof Error ? error : `Could not confirm ${describe(request)}.`);
+          if (name === "subagent" && error instanceof PiToolActivityError) {
+            const details = error.result.details as { status?: unknown; results?: { status?: unknown }[] } | undefined;
+            if (details?.status === "unknown" || (Array.isArray(details?.results) && details.results.some((entry) => entry?.status === "unknown"))) {
+              try { append({ kind: "uncertain-subagent", sequence }); }
+              catch { return fail(`Could not journal the unknown outcome of ${describe(request)}. Check its effects before restarting.`); }
+              return fail(`Outcome unknown for ${describe(request)}. Check its effects before retrying.`);
+            }
+          }
           settle(signal.aborted ? "cancelled" : "failed", null);
           throw error;
         }

@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+
+function stripHistory({ historyId, ...result }) {
+  assert.match(historyId, /^[a-f0-9-]{36}$/);
+  return result;
+}
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -93,7 +98,9 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     await writeFile(join(agentDir, "skills", "profile-fixture", "SKILL.md"), "---\nname: profile-fixture\ndescription: PROFILE SKILL MARKER\n---\nSkill contents.\n");
   }
   await writeFile(join(fixture, "fixture.txt"), "ROOT DIRECTORY");
-  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  const profileRoot = join(fixture, ".pi", "extensions", "pi-factorio");
+  await mkdir(join(profileRoot, "agents"), { recursive: true });
   const capture = [];
   const firstDialog = Promise.withResolvers();
   let scriptError;
@@ -486,8 +493,8 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   } } }));
   const mcpMarker = join(fixture, "mcp-started");
   if (nesting) {
-    await writeFile(join(agentDir, "agents", "fixture.md"), `---\nname: fixture\ndescription: Immediate caller\ntools: [subagent]\nmaxSubagentDepth: 2\ndefaultContext: fresh\nextensions: []\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
-    await writeFile(join(agentDir, "agents", "grandchild.md"), `---\nname: grandchild\ndescription: Leaf child\ntools: [subagent, ask_supervisor, ask, read]\nextensions: []\n---\nFACTORIO_CHILD_INSTRUCTIONS GRANDCHILD\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Immediate caller\ntools: [subagent]\nmaxSubagentDepth: 2\ndefaultContext: fresh\nextensions: []\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "grandchild.md"), `---\nname: grandchild\ndescription: Leaf child\ntools: [subagent, ask_supervisor, ask, read]\nextensions: []\n---\nFACTORIO_CHILD_INSTRUCTIONS GRANDCHILD\n`);
   } else if (childMcp) {
     const serverPath = join(fixture, "mcp.mjs");
     await writeFile(serverPath, `import { createInterface } from "node:readline";
@@ -505,7 +512,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     const serverConfig = (name) => ({ command: process.execPath, args: [serverPath, name] });
     await writeFile(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { selected: serverConfig("selected"), ignored: serverConfig("ignored") } }));
     for (const [agent, tool] of Object.entries({ fixture: "fixture", missing: "not_offered" })) {
-      await writeFile(join(agentDir, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: MCP fixture\ndefaultContext: fresh\nextensions: []\ntools: [mcp:selected/${tool}]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+      await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: MCP fixture\ndefaultContext: fresh\nextensions: []\ntools: [mcp:selected/${tool}]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (ambientExtensions) {
     await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["grep", "subagent", "ask", "local_fixture"] }));
@@ -517,10 +524,10 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       });
     };`);
     for (const [agent, config] of Object.entries({ fixture: "", empty: "extensions: []\n" })) {
-      await writeFile(join(agentDir, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Ambient fixture\ndefaultContext: fresh\n${config}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+      await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Ambient fixture\ndefaultContext: fresh\n${config}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (childExtensions) {
-    const extensions = join(agentDir, "fixtures");
+    const extensions = join(profileRoot, "fixtures");
     await mkdir(extensions);
     await writeFile(join(extensions, "local.ts"), `export default (pi) => {
       pi.registerTool({ name: "local_fixture", label: "Child fixture", description: "Returns a fixture result",
@@ -531,36 +538,36 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
         parameters: { type: "object", properties: {} }, async execute() { throw new Error("unexpected"); } });
     };`);
     for (const [agent, tool] of Object.entries({ fixture: "local_fixture", missing: "missing_fixture" })) {
-      await writeFile(join(agentDir, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Extension fixture\nextensions: []\nsubagentOnlyExtensions: [fixtures/local.ts]\ntools: [${tool}]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+      await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Extension fixture\nextensions: []\nsubagentOnlyExtensions: [fixtures/local.ts]\ntools: [${tool}]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (toolDefaults) {
     await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["grep", "ls"] }));
     for (const [agent, tools] of Object.entries({ fixture: "", empty: "tools: []\n", bare: "tools:\n", listed: "tools: [read]\n" })) {
-      await writeFile(join(agentDir, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Real Pi fixture\n${tools}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+      await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Real Pi fixture\n${tools}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (callOverrides) {
     for (const agent of ["fixture", "locked"]) {
-      await writeFile(join(agentDir, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Override fixture\ntools: []\nextensions: []\nsystemPromptMode: replace\ndefaultContext: fresh\nmodel: factoriofixture/fixture\nfallbackModels: [factoriofixture/fixture]\n${agent === "locked" ? "allowOverride: false\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS ORIGINAL\n`);
+      await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Override fixture\ntools: []\nextensions: []\nsystemPromptMode: replace\ndefaultContext: fresh\nmodel: factoriofixture/fixture\nfallbackModels: [factoriofixture/fixture]\n${agent === "locked" ? "allowOverride: false\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS ORIGINAL\n`);
     }
   } else if (modelCategory) {
     await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "factoriofixture", defaultModel: "configured-default" }));
     await writeFile(join(agentDir, "factorio-settings.json"), JSON.stringify({ modelCategories: { high: "factoriofixture/tier" } }));
     for (const [name, settings] of [["both", "model: factoriofixture/pinned\nmodelCategory: high\n"], ["defaulted", ""]]) {
-      await writeFile(join(agentDir, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Category fixture\nextensions: []\ntools: []\ndefaultContext: fresh\n${settings}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+      await writeFile(join(profileRoot, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Category fixture\nextensions: []\ntools: []\ndefaultContext: fresh\n${settings}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (fallbackModel) {
-    await writeFile(join(agentDir, "agents", "fixture.md"), `---\nname: fixture\ndescription: Fallback fixture\nextensions: []\ntools: ${afterTool ? "[read]" : "[]"}\nmodel: factoriofixture/${afterTool ? "primary" : "missing"}\nfallbackModels: [factoriofixture/fixture]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Fallback fixture\nextensions: []\ntools: ${afterTool ? "[read]" : "[]"}\nmodel: factoriofixture/${afterTool ? "primary" : "missing"}\nfallbackModels: [factoriofixture/fixture]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else if (budgets) {
     for (const [agent, config] of Object.entries({ fixture: 'toolBudget: { hard: 1, block: "*" }', turns: 'turnBudget: { maxTurns: 1, graceTurns: 1 }' })) {
-      await writeFile(join(agentDir, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Budget fixture\ntools: [read]\ndefaultContext: fresh\ncompletionGuard: true\n${config}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+      await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Budget fixture\ntools: [read]\ndefaultContext: fresh\ncompletionGuard: true\n${config}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (watchdog) {
     const tools = ["retry", "stream", "hard"].includes(watchdog) ? "[]" : watchdog === "uncooperative" ? "[ask]" : "[bash]";
-    await writeFile(join(agentDir, "agents", "fixture.md"), `---\nname: fixture\ndescription: Watchdog fixture\nextensions: []\ntools: ${tools}\n${watchdog === "uncooperative" ? "timeoutMs: 3500\n" : ""}defaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Watchdog fixture\nextensions: []\ntools: ${tools}\n${watchdog === "uncooperative" ? "timeoutMs: 3500\n" : ""}defaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else if (deadlineMs) {
-    await writeFile(join(agentDir, "agents", "fixture.md"), `---\nname: fixture\ndescription: Profile fixture\ntools: []\nsystemPromptMode: replace\ntimeoutMs: ${deadlineMs}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Profile fixture\ntools: []\nsystemPromptMode: replace\ntimeoutMs: ${deadlineMs}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else {
-    await writeFile(join(agentDir, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "ask" : supervised ? "ask_supervisor, ask" : forkCwd ? "read" : "ask, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "ask" : supervised ? "ask_supervisor, ask" : forkCwd ? "read" : "ask, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   }
   const helper = join(fixture, "parent.ts");
   await writeFile(helper, `export default function (pi) {
@@ -574,7 +581,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     });
   }`);
   const parent = spawn(process.execPath, [resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
-    "--mode", "rpc", "--no-session", "--offline", forkCwd ? "--approve" : "--no-approve", "--no-extensions", "--no-mcp", "--no-context-files",
+    "--mode", "rpc", "--no-session", "--offline", "--approve", "--no-extensions", "--no-mcp", "--no-context-files",
     "--no-skills", "--no-prompt-templates", "--no-themes", "--no-tools", "--tools",
     supervised || timedWait ? "subagent,subagent_reply,subagent_wait,ask" : "subagent,ask,fixture_echo,read",
     "--model", "factoriofixture/fixture", "-e", resolve("src/index.ts"), "-e", helper], {
@@ -700,7 +707,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   } else if (toolDefaults) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
     assert.equal(outer.isError, false);
-    assert.deepEqual(outer.result.details.results, Object.keys(toolCases).map((agent) => ({ agent, status: "completed", text: `COMPLETE ${agent}` })));
+    assert.deepEqual(outer.result.details.results.map(stripHistory), Object.keys(toolCases).map((agent) => ({ agent, status: "completed", text: `COMPLETE ${agent}` })));
   } else if (truncated) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
     assert.equal(outer.isError, true);
@@ -725,7 +732,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
     assert.equal(outer.isError, false, JSON.stringify(outer.result));
     assert.equal(summaries, 1);
-    assert.deepEqual(outer.result.details.results, forkTasks.map(({ agent, task }) => ({
+    assert.deepEqual(outer.result.details.results.map(stripHistory), forkTasks.map(({ agent, task }) => ({
       agent, status: "completed", text: `COMPLETE ${task}`,
     })));
     assert.equal(outcomes.filter(({ parentToolCallId }) => parentToolCallId === "call_subagent").length, 0);
@@ -745,7 +752,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       assert.deepEqual(resumed, [2, 1]);
       assert.deepEqual(waits[0].result.details.questions, [notice.questions[0]]);
       assert.deepEqual(outcomes.filter(({ toolName }) => toolName === "ask").map(({ parentToolCallId }) => parentToolCallId), ["wait_two", "wait_one"]);
-      assert.deepEqual(final.result.details.results, [
+      assert.deepEqual(final.result.details.results.map(stripHistory), [
         { agent: "fixture", status: "completed", text: "CHILD 1 RESUMED WITH Answer one" },
         { agent: "fixture", status: "completed", text: "CHILD 2 RESUMED WITH Answer two" },
       ]);
@@ -756,14 +763,14 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     });
     assert.ok(outcomes.some(({ toolName, parentToolCallId, isError }) => toolName === "ask" && parentToolCallId === "call_subagent_wait" && !isError));
     assert.ok(!outcomes.some(({ toolName }) => toolName === "ask_supervisor"));
-    assert.deepEqual(outcomes.find(({ toolName }) => toolName === "subagent_wait").result.details, { agent: "fixture", status: "completed" });
+    assert.deepEqual(stripHistory(outcomes.find(({ toolName }) => toolName === "subagent_wait").result.details), { agent: "fixture", status: "completed" });
     assert.match(textOf(capture.at(-1).last), /CHILD RESUMED WITH KEEP IT/);
   } else if (parallel) {
     assert.equal(started, 2);
     assert.equal(outcomes.filter((outcome) => outcome.toolName === "ask" && outcome.parentToolCallId === "call_subagent").length, 2);
     const outer = outcomes.find((outcome) => outcome.toolName === "subagent");
     assert.equal(outer.isError, false);
-    assert.deepEqual(outer.result.details.results, [
+    assert.deepEqual(outer.result.details.results.map(stripHistory), [
       { agent: "fixture", status: "completed", text: "FIRST DISMISSED" },
       { agent: "fixture", status: "completed", text: "SECOND ANSWERED" },
     ]);

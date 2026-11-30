@@ -13,7 +13,7 @@ import { asRecord, readJsonl, sendJsonl, type RecordObject } from "../../core/js
 import { MissingChildToolError, reservedChildTools, serveParentTools, type ParentTool } from "../../core/tool-bridge.ts";
 import { STRUCTURED_OUTPUT_TOOL } from "../../core/structured-output.ts";
 import type { AgentThinking } from "../../core/agent-profile.ts";
-import type { Recording } from "./history.ts";
+import type { Recording } from "../../core/workspace-storage.ts";
 
 /** Metadata-only progress from the child's Pi RPC events. No content is forwarded. */
 export type SubagentActivity = "model" | "tool" | "recovery" | "idle";
@@ -71,7 +71,7 @@ export function createRunner(invocation?: Invocation): RunSubagent {
     const choices = [{ model, thinking }, ...(options.extensions?.length || options.inheritSkills || options.inheritExtensions || options.mcp?.length ? [] : fallbackModels)];
     const generationMs = positiveTimeout(process.env.FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS, DEFAULT_GENERATION_TIMEOUT_MS, 3_600_000);
     const generationHardMs = Math.max(generationMs, positiveTimeout(process.env.FACTORIO_SUBAGENT_GENERATION_HARD_TIMEOUT_MS, 1_200_000, 7_200_000));
-    const mayRestartStalled = !options.inheritExtensions && !options.inheritSkills && !options.inheritProjectContext
+    const mayRestartStalled = !options.recording?.persistent && !options.inheritExtensions && !options.inheritSkills && !options.inheritProjectContext
       && !options.extensions?.length && !options.mcp?.length && !options.useDefaultTools
       && !options.localTools?.length && !options.parentTools.length;
     let restartedStall = false;
@@ -102,7 +102,7 @@ export function createRunner(invocation?: Invocation): RunSubagent {
   };
 }
 
-const retryableModelError = /\b(?:401|403|429|502|503|504|quota|overloaded)\b|rate.?limit|too many requests|api key|authentication|unauthori[sz]ed|model.*(?:unavailable|not found)|service unavailable|connection refused|network error|fetch failed/i;
+const retryableModelError = /\b(?:401|403|429|502|503|504|quota|overloaded)\b|rate.?limit|too many requests|api key|authentication|unauthori[sz]ed|model.*(?:unavailable|not found)|service unavailable|connection (?:refused|error)|network error|fetch failed|\b(?:ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET)\b/i;
 
 async function runAttempt(invocation: Invocation | undefined,
   { cwd, task, parentContext, instructions, model, thinking, systemPromptMode, inheritProjectContext, inheritSkills, inheritExtensions, mcp, timeoutMs, turnBudget = DEFAULT_TURN_BUDGET, toolBudget, parentTools, localTools = [], extensions = [], requiredExtensionTools, useDefaultTools, outputSchema, signal, onActivity, onToolStart, recording }: RunOptions,
@@ -137,8 +137,8 @@ async function runAttempt(invocation: Invocation | undefined,
       ...["ask", "ask_supervisor"].filter((name) => !toolNames.includes(name))];
     let child;
     try {
-      const sessionArgs = recording ? ["--session", recording.attempt()] : ["--no-session"];
-      child = spawn(command, [...args, "--mode", "rpc", "--offline", ...sessionArgs, "--no-approve",
+      if (!recording) throw new Error("Child transcript storage is unavailable.");
+      child = spawn(command, [...args, "--mode", "rpc", "--offline", "--session", recording.attempt(), "--no-approve",
         ...(!inheritExtensions ? ["--no-extensions"] : []), "--no-prompt-templates", "--no-themes", "--no-mcp",
         "--exclude-tools", excluded.join(","),
         ...(!inheritSkills ? ["--no-skills"] : []),

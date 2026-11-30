@@ -28,14 +28,14 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
     sendUserMessage: (text) => { prompt = text; },
   });
   const emit = (name, event) => hooks.get(name).map((fn) => fn(event, ctx));
-  let approved = 0;
+  let selections = 0;
   const ctx = {
     cwd, hasUI: true, model: {}, isProjectTrusted: () => true, isIdle: () => true, hasPendingMessages: () => false,
     ui: {
       notify: (text) => assert.fail(text),
       input: async () => '{"label":"PRIVATE"}',
       select: async (title, options) => {
-        if (title.startsWith("Run saved")) { approved++; return options[1]; }
+        selections++;
         assert.match(title, /2 invalid/);
         assert.deepEqual(options, ["Cancel", "example [no tools] — Example choice"]);
         return options[1];
@@ -60,5 +60,5 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
   await pick();
   await save("throw Error('replacement ran');");
   assert.match((await run()).content[0].text, /changed since selection/);
-  assert.equal(approved, 1);
+  assert.equal(selections, 2, "only the two workflow selections should prompt");
 });

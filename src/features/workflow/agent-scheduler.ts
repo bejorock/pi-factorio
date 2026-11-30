@@ -54,11 +54,13 @@ interface Checkpoint {
   payload?: string;
   uncertain?: true;
 }
-export function canRecoverInterruptedAgent({ payload, action, attempt, toolFree, uncertain }: Checkpoint): boolean {
-  return !uncertain && payload === undefined && action === undefined && toolFree === true && attempt < WORKFLOW_AGENT_ATTEMPTS;
+export function canRecoverInterruptedAgent({ payload, action, attempt, toolFree, uncertain }: Checkpoint, stateful = false): boolean {
+  return !uncertain && payload === undefined && action === undefined && (!stateful || toolFree === true) && attempt < WORKFLOW_AGENT_ATTEMPTS;
 }
+type Admission = { instance: string; ready(): boolean };
 interface Work extends AgentSpec {
   attempt: number;
+  admission?: Admission;
   recovered?: true;
   launch: LaunchAgent;
   resolve: (result: AgentOutcome) => void;
@@ -111,7 +113,7 @@ export function readAgentCheckpoint(entries: readonly AgentRecord[]): Map<string
       if ((record.toolFree !== undefined && record.toolFree !== true) || (record.recovered !== undefined && record.recovered !== true)) throw invalid();
       if (previous ? record.attempt !== previous.attempt + 1 || record.replayInput !== undefined || previous.fingerprint !== record.fingerprint
         || previous.group !== record.group || (previous.toolFree !== undefined && previous.toolFree !== record.toolFree)
-        || (record.recovered ? !canRecoverInterruptedAgent(previous) || record.toolFree !== true
+        || (record.recovered ? !canRecoverInterruptedAgent(previous) || previous.toolFree !== record.toolFree
           : previous.action !== "restart" || previous.payload === undefined)
         : record.attempt !== 1 || record.recovered || items.size >= WORKFLOW_AGENT_LIMIT) throw invalid();
       items.set(record.key, { fingerprint: record.fingerprint, attempt: record.attempt, group: record.group, toolFree: record.toolFree,
@@ -150,8 +152,10 @@ export function createWorkflowAgentScheduler({ recorded = [], recoverInterrupted
   let newAgents = 0;
   const running = new Map<string, Running>();
   let fatal: Error | undefined;
+  let queueTimer: ReturnType<typeof setTimeout> | undefined;
 
   function flushCancelled() {
+    clearTimeout(queueTimer);
     for (const job of queue.splice(0)) {
       if (fatal) job.reject(fatal);
       else job.resolve(cancelled());
@@ -214,13 +218,31 @@ export function createWorkflowAgentScheduler({ recorded = [], recoverInterrupted
   let pumping = false;
   function pump() {
     if (pumping) return;
+    clearTimeout(queueTimer);
     pumping = true;
     try {
-      while (!lifetime.aborted && !pause?.paused && running.size < WORKFLOW_AGENT_CONCURRENCY && queue.length) {
-        const next = recovering.size ? queue.findIndex(({ key }) => recovering.has(key)) : 0;
-        if (next < 0) break;
-        void execute(queue.splice(next, 1)[0]!);
+      const checked = new Set([...running.values()].flatMap(({ job }) => job.admission ? [job.admission.instance] : []));
+      let blocked = false;
+      for (let i = 0; !lifetime.aborted && !pause?.paused && running.size < WORKFLOW_AGENT_CONCURRENCY && i < queue.length;) {
+        const job = queue[i]!;
+        if (recovering.size && !recovering.has(job.key)) { i++; continue; }
+        try {
+          if (job.admission) {
+            const { instance, ready } = job.admission;
+            if (checked.has(instance)) { i++; continue; }
+            checked.add(instance);
+            if (!ready()) { blocked = true; i++; continue; }
+          }
+        } catch (error) {
+          queue.splice(i, 1);
+          blocked = true;
+          job.reject(error instanceof Error ? error : new Error("Could not access the named subagent queue."));
+          continue;
+        }
+        queue.splice(i, 1);
+        void execute(job);
       }
+      if (blocked && !lifetime.aborted && !pause?.paused && running.size < WORKFLOW_AGENT_CONCURRENCY) queueTimer = setTimeout(pump, 100);
     } finally { pumping = false; }
   }
   const unsubscribe = pause?.onChange(pump);
@@ -241,7 +263,8 @@ export function createWorkflowAgentScheduler({ recorded = [], recoverInterrupted
       current.controller.abort();
       return true;
     },
-    async submit({ key, fingerprint, replayInput, toolFree, phase, group }: AgentSpec, launch: LaunchAgent, validateReplay?: (value: unknown) => void): Promise<AgentOutcome> {
+    async submit({ key, fingerprint, replayInput, toolFree, phase, group }: AgentSpec, launch: LaunchAgent,
+      validateReplay?: (value: unknown) => void, admission?: Admission): Promise<AgentOutcome> {
       if (fatal) throw fatal;
       if (lifetime.aborted) return cancelled();
       if (typeof key !== "string" || !keyPattern.test(key) || typeof fingerprint !== "string" || !fingerprintPattern.test(fingerprint)) throw new Error("Invalid workflow agent key or fingerprint.");
@@ -250,11 +273,11 @@ export function createWorkflowAgentScheduler({ recorded = [], recoverInterrupted
       if (prior) {
         if (prior.fingerprint !== fingerprint || prior.group !== group) throw stopOnError(`Workflow agent ${key} changed since checkpoint.`);
         if (!uncertain && recovering.has(key)) {
-          if (toolFree !== true) throw stopOnError(`Workflow agent ${key} now has tool grants; recovery refused.`);
+          if (toolFree !== prior.toolFree) throw stopOnError(`Workflow agent ${key} changed its tool grants since checkpoint.`);
           submitted.add(key);
           unmatched--;
           const { promise, resolve, reject } = Promise.withResolvers<AgentOutcome>();
-          queue.push({ key, fingerprint, toolFree, phase, group, recovered: true, attempt: prior.attempt + 1, launch, resolve, reject });
+          queue.push({ key, fingerprint, toolFree, phase, group, admission, recovered: true, attempt: prior.attempt + 1, launch, resolve, reject });
           pump();
           return promise;
         }
@@ -274,7 +297,7 @@ export function createWorkflowAgentScheduler({ recorded = [], recoverInterrupted
       submitted.add(key);
       newAgents++;
       const { promise, resolve, reject } = Promise.withResolvers<AgentOutcome>();
-      queue.push({ key, fingerprint, replayInput, toolFree, phase, group, attempt: 1, launch, resolve, reject });
+      queue.push({ key, fingerprint, replayInput, toolFree, phase, group, admission, attempt: 1, launch, resolve, reject });
       pump();
       return promise;
     },

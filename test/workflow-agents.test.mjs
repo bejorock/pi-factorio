@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,7 +9,7 @@ import { compileWorkflow } from "../src/features/workflow/script.ts";
 async function setup(t, run, { allowed = true, journal, isolated = false } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "factorio-workflow-agents-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const dir = join(cwd, ".pi", "agents");
+  const dir = join(cwd, ".pi", "extensions", "pi-factorio", "agents");
   await mkdir(dir, { recursive: true });
   const definition = (name, tools = "[]") => `---\nname: ${name}\ndescription: fixture\n${tools ? `tools: ${tools}\n` : ""}---\nReview the fixture.\n`;
   await writeFile(join(dir, "reviewer.md"), definition("suite-reviewer"));
@@ -27,6 +27,47 @@ async function setup(t, run, { allowed = true, journal, isolated = false } = {})
 
 const request = (key, values) => ({ sequence: 1, name: "agent", input: { key, agent: "suite-reviewer", task: "Review this file", ...values } });
 const outputSchema = { type: "object", properties: { count: { type: "integer" } }, required: ["count"], additionalProperties: false };
+
+test("a manually restarted named workflow job reopens the same conversation after cleanup", { timeout: 5_000, skip: process.platform !== "linux" }, async (t) => {
+  const started = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const drain = Promise.withResolvers();
+  t.after(() => drain.resolve());
+  const records = [];
+  const paths = [];
+  const id = "4761955e-f0c7-4a6d-b658-2ad0f24ff317";
+  let snapshot;
+  const journal = { id, recordedAgents: [], commitAgent(entry) { records.push(entry); }, recording() {
+    return { attempt: () => snapshot };
+  } };
+  const { agents, controller, cwd } = await setup(t, async ({ recording, signal, task }) => {
+    assert.equal(task, "Review this file");
+    const file = recording.attempt();
+    paths.push(file);
+    if (paths.length > 1) {
+      assert.equal(JSON.parse(await readFile(file, "utf8")).id, id);
+      return { status: "completed", text: "replacement finished" };
+    }
+    await writeFile(file, `${JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd })}\n`);
+    signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    started.resolve();
+    await drain.promise;
+    return { status: "cancelled", text: "cancelled" };
+  }, { journal });
+  snapshot = join(cwd, "snapshot.jsonl");
+  await writeFile(snapshot, "");
+  const final = agents.dispatch(request("job", { instance: "bob", context: "fresh", overrides: { tools: ["read", "bash"] } }), controller.signal);
+  await Promise.race([started.promise, final.then(() => assert.fail("job finished before restart"))]);
+  assert.equal(agents.canControl("job", 1, "restart"), true);
+  assert.equal(agents.control("job", 1, "restart"), true);
+  await aborted.promise;
+  assert.equal(paths.length, 1);
+  drain.resolve();
+  assert.deepEqual(await final, { status: "completed", value: "replacement finished" });
+  assert.equal(paths.length, 2);
+  assert.equal(paths[0], paths[1]);
+  assert.deepEqual(records.filter(({ kind }) => kind === "start").map(({ attempt }) => attempt), [1, 2]);
+});
 
 test("workflow recovery records only explicitly empty grants as tool-free", async (t) => {
   const records = [];
@@ -107,10 +148,10 @@ test("workflow agents with extension startup code are never recorded as tool-fre
     launches.push(options);
     return { status: "completed", text: "done" };
   }, { journal: { recordedAgents: [], commitAgent(record) { records.push(record); } } });
-  await writeFile(join(cwd, ".pi", "local.ts"), "export default () => {};\n");
+  await writeFile(join(dir, "..", "local.ts"), "export default () => {};\n");
   await writeFile(join(dir, "local.md"), "---\nname: suite-local\ndescription: Fixture\ntools: []\nextensions: [local.ts]\n---\nFixture.\n");
   assert.deepEqual(await agents.dispatch(request("local", { agent: "suite-local" }), controller.signal), { status: "completed", value: "done" });
-  assert.deepEqual(launches[0].extensions, [{ path: join(cwd, ".pi", "local.ts"), sha256: launches[0].extensions[0].sha256 }]);
+  assert.deepEqual(launches[0].extensions, [{ path: join(dir, "..", "local.ts"), sha256: launches[0].extensions[0].sha256 }]);
   assert.match(launches[0].extensions[0].sha256, /^[0-9a-f]{64}$/);
   assert.equal(records.find(({ kind }) => kind === "start").toolFree, undefined);
 });
@@ -164,8 +205,8 @@ test("the output schema is fingerprinted and replays must satisfy it before new 
   const records = [];
   const cwd = await mkdtemp(join(tmpdir(), "factorio-agent-schema-replay-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
-  await writeFile(join(cwd, ".pi", "agents", "review.md"), "---\nname: suite-reviewer\ndescription: fixture\n---\nReview the fixture.\n");
+  await mkdir(join(cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
+  await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "agents", "review.md"), "---\nname: suite-reviewer\ndescription: fixture\n---\nReview the fixture.\n");
   const pi = { getAllTools: () => [], getActiveTools: () => [] };
   const ctx = { cwd, tools: [], isProjectTrusted: () => true };
   const signal = new AbortController().signal;

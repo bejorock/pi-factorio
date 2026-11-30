@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,14 +15,14 @@ const fixture = (t) => {
 };
 
 function harness(cwd) {
-  const tools = new Map(), events = new Map(), checks = [], prompts = [];
+  const tools = new Map(), events = new Map(), checks = [];
   registerWorkflows({
     registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {},
     on: (name, fn) => events.set(name, [...(events.get(name) ?? []), fn]),
   });
   let session = "session", trusted = true;
   const ctx = {
-    cwd, mode: "tui", hasUI: true, isProjectTrusted: () => trusted,
+    cwd, mode: "rpc", hasUI: false, isProjectTrusted: () => trusted,
     sessionManager: { getSessionId: () => session },
     executeTool(name, input) {
       checks.push([name, input]);
@@ -31,20 +30,12 @@ function harness(cwd) {
     },
     ui: {
       setWidget() {},
-      async select(title, choices) { prompts.push(title); assert.equal(choices[0], "Cancel"); return choices[1]; },
-      async custom(factory) {
-        let value;
-        const view = factory({ terminal: { rows: 80 }, requestRender() {} }, { fg: (_, value) => value },
-          { matches: (key, action) => key === action }, (result) => { value = result; });
-        view.render(200);
-        view.handleInput("tui.select.confirm");
-        view.dispose();
-        return value;
-      },
+      select() { assert.fail("workflow must not ask for approval"); },
+      custom() { assert.fail("workflow must not require source review"); },
     },
   };
   const call = (name, args, signal) => tools.get(name).execute(name, args, signal, undefined, ctx);
-  return { ctx, checks, prompts, emit: (name) => events.get(name).forEach((fn) => fn({}, ctx)),
+  return { ctx, checks, emit: (name) => events.get(name).forEach((fn) => fn({}, ctx)),
     session: (id) => { session = id; }, trust: (value) => { trusted = value; },
     run: (params, signal) => call("workflow_run", params, signal), save: (params) => call("workflow_save", params),
     validate: (params) => call("workflow_validate", params) };
@@ -157,39 +148,12 @@ test("aborting inline fan-out drains all dispatched jobs", async () => {
   assert.equal(drained, 2);
 });
 
-test("inline source review requires reaching the end and gives explicit separate approval", async (t) => {
+test("inline source runs without a review or an approval dialog", async (t) => {
   const h = harness(await fixture(t));
-  const source = draft('/*\x1b[31m*/\n' + '// more lines\n'.repeat(22) + 'return 42;', "[]");
-  const hash = createHash("sha256").update(source).digest("hex");
-  let finishReview = false;
-  let escaped;
-  h.ctx.ui.custom = async (factory) => {
-    let value;
-    const view = factory({ terminal: { rows: 13 }, requestRender() {} }, { fg: (_, text) => text },
-      { matches: (key, action) => key === action }, (result) => { value = result; });
-    const first = view.render(180).join("\n");
-    assert.doesNotMatch(first, /\x1b/);
-    escaped = first.includes('\\u{1b}');
-    view.handleInput("tui.select.confirm");
-    assert.equal(value, undefined);
-    if (finishReview) {
-      for (let i = 0; i < 30; i++) view.handleInput("tui.select.down");
-      assert.match(view.render(180).join("\n"), /return 42/);
-      view.handleInput("tui.select.confirm");
-    } else view.handleInput("tui.select.cancel");
-    view.dispose();
-    return value;
-  };
-  assert.equal((await h.run({ source })).details.status, "cancelled");
-  assert.deepEqual(h.prompts, []);
-  finishReview = true;
-  assert.match((await h.run({ source })).content[0].text, /42$/);
-  assert.ok(escaped);
-  assert.match(h.prompts[0], new RegExp(hash));
-  assert.match(h.prompts[0], /no|none/);
+  assert.match((await h.run({ source: draft("return 42;", "[]") })).content[0].text, /42$/);
 });
 
-test("completed drafts save exact bytes only after separate approval, never overwrite and rerun in isolation", async (t) => {
+test("completed drafts save exact bytes without a prompt, never overwrite and rerun in isolation", async (t) => {
   const cwd = await fixture(t);
   const h = harness(cwd);
   const source = draft('return (await activity("read", {path: args.path})).content[0].text + ":" + typeof process;');
@@ -200,11 +164,6 @@ test("completed drafts save exact bytes only after separate approval, never over
   assert.ok(draftId);
   assert.deepEqual(await readdir(cwd), []);
   const req = { draftId, name: "example" };
-  const select = h.ctx.ui.select;
-  h.ctx.ui.select = async () => "Cancel";
-  assert.equal((await h.save(req)).details.status, "cancelled");
-  assert.deepEqual(await readdir(cwd), []);
-  h.ctx.ui.select = select;
   const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
   await mkdir(dir, { recursive: true });
   const target = join(dir, "example.js");
@@ -229,16 +188,12 @@ test("saving into a fresh project creates only the new workflow directory chain"
   assert.equal((await h.save({ draftId, name: "example" })).details.status, "completed");
   assert.deepEqual(await readdir(join(cwd, ".pi")), ["extensions"]);
   assert.equal(await readFile(join(cwd, ".pi/extensions/pi-factorio/workflows/example.js"), "utf8"), source);
-  assert.match(h.prompts.at(-1), /\.pi\/extensions\/pi-factorio\/workflows\/example\.js/);
 });
 
-test("inline launch and save enforce modes, trust, exact IDs, branch lifetime and real directories", async (t) => {
+test("inline launch and save enforce trust, exact IDs, branch lifetime and real directories", async (t) => {
   const cwd = await fixture(t), outside = await fixture(t);
   const h = harness(cwd);
   const source = draft("return 42", "[]");
-  h.ctx.mode = "rpc";
-  assert.match((await h.run({ source })).content[0].text, /require source review/);
-  h.ctx.mode = "tui";
   assert.equal((await h.run({ source, name: "other" })).isError, true);
   assert.equal((await h.run({ source, resumeId: "x" })).isError, true);
   const { draftId } = (await h.run({ source })).details;

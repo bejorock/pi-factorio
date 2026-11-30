@@ -1,18 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { parseSessionEntries, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { checkDirectory, childRecording, readPrivateText, recentRunDirectories, syncDirectory, workspaceRunId, workspaceRuns, type Recording } from "../../core/workspace-storage.ts";
+import { parseSessionEntries, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { asRecord } from "../../core/jsonl.ts";
+import { instanceName } from "./instances.ts";
 import type { RunOptions, RunResult } from "./runner.ts";
 
 const entryType = "factorio.subagent.v1";
-const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const idPattern = workspaceRunId;
 const digestPattern = /^[0-9a-f]{64}$/;
 const maxTranscriptBytes = 16 * 1024 * 1024;
 const attemptLimit = 12;
-export type Recording = { attempt(): string };
-type Context = Pick<ExtensionContext, "sessionManager">;
-type Entry = { id: string; session: string; agent: string; cwd: string; profile: string; pure: boolean; ownerPid: number; continuationOf?: string };
+type Context = Pick<ExtensionContext, "sessionManager"> & Partial<Pick<ExtensionContext, "cwd">>;
+type Entry = { id: string; session: string; agent: string; cwd: string; profile: string; pure: boolean; ownerPid: number; continuationOf?: string; instance?: string };
 type Result = { status: RunResult["status"]; attempt: number; transcript?: string };
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
@@ -25,17 +26,7 @@ function fsync(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function secureDirectory(path: string, create: boolean) {
-  if (create) {
-    try { mkdirSync(path, { mode: 0o700 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  }
-  const stat = lstatSync(path);
-  const uid = process.getuid?.();
-  if (!stat.isDirectory() || stat.isSymbolicLink() || (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o077) !== 0))) {
-    throw new Error("Subagent history directory is not private.");
-  }
-}
+const secureDirectory = (path: string) => checkDirectory(path, true);
 
 function readBounded(path: string, maxBytes: number) {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -101,27 +92,57 @@ function transcript(path: string, cwd: string, completed: boolean) {
   return source;
 }
 
+function workspaceEntry(dir: string): Entry {
+  checkDirectory(dir, true);
+  const data = asRecord(JSON.parse(readPrivateText(join(dir, "intent.json"), 16 * 1024)));
+  if (!data || data.id !== basename(dir) || typeof data.agent !== "string" || typeof data.cwd !== "string" || typeof data.profile !== "string"
+    || !digestPattern.test(data.profile) || typeof data.pure !== "boolean" || typeof data.ownerPid !== "number"
+    || !Number.isInteger(data.ownerPid) || data.ownerPid <= 0 || data.ownerPid > 0x7fffffff
+    || (data.instance !== undefined && (typeof data.instance !== "string" || !instanceName.test(data.instance)))) throw new Error("Invalid subagent history intent.");
+  return data as Entry;
+}
+
 export function listSubagentHistory(ctx: Context) {
-  return entries(ctx).slice(-20).reverse().map(({ id, agent, continuationOf }) => {
+  const local: { id: string; agent: string; continuationOf?: string; instance?: string; instanceSession?: string; status: string; directory: string }[] = [];
+  if (ctx.cwd) try {
+    const root = workspaceRuns(ctx.cwd, "subagents");
+    for (const dir of recentRunDirectories(root, 20)) try {
+      const { id, agent, continuationOf, instance } = workspaceEntry(dir);
+      local.push({ id, agent, continuationOf, ...(instance && { instance, instanceSession: `.pi/extensions/pi-factorio/runs/subagents/instances/${instance}/session.jsonl` }),
+        status: readResult(dir)?.status ?? "unsettled", directory: `.pi/extensions/pi-factorio/runs/subagents/${id}/` });
+    } catch { /* Do not use malformed or inaccessible records. */ }
+  } catch { /* No usable workspace records. */ }
+  const legacy = entries(ctx).slice(-20).reverse().map(({ id, agent, continuationOf }) => {
     try {
       const { root, dir } = directory(ctx, id);
-      secureDirectory(root, false);
-      secureDirectory(dir, false);
+      secureDirectory(root);
+      secureDirectory(dir);
       const result = readResult(dir);
       return { id, agent, continuationOf, status: result?.status ?? "unsettled" };
     } catch { return { id, agent, continuationOf, status: "unavailable" }; }
   });
+  const known = new Set(local.map(({ id }) => id));
+  return [...local, ...legacy.filter(({ id }) => !known.has(id))].slice(0, 20);
 }
 
 export function prepareContinuation(ctx: Context, id: string) {
   if (!idPattern.test(id)) throw new Error("Invalid subagent history ID.");
-  const entry = entries(ctx).find((record) => record.id === id);
-  if (!entry) throw new Error("No matching recorded subagent on this Pi session branch.");
-  const { root, dir } = directory(ctx, id);
-  secureDirectory(root, false);
-  secureDirectory(dir, false);
+  let entry: Entry | undefined;
+  let dir: string | undefined;
+  if (ctx.cwd) try {
+    dir = join(workspaceRuns(ctx.cwd, "subagents"), id);
+    entry = workspaceEntry(dir);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (!entry || !dir) {
+    entry = entries(ctx).find((record) => record.id === id);
+    if (!entry) throw new Error("No matching recorded subagent in this workspace or on this Pi session branch.");
+    const legacy = directory(ctx, id);
+    dir = legacy.dir;
+    secureDirectory(legacy.root);
+    secureDirectory(dir);
+  }
   const result = readResult(dir);
-  if (result?.status === "unknown" || (!entry.pure && result?.status !== "completed")) {
+  if (result?.status === "unknown" || ((!entry.pure || entry.instance) && result?.status !== "completed")) {
     throw new Error("This subagent did not have a confirmed completion. Check its tool effects before starting new work.");
   }
   if (!result) {
@@ -138,29 +159,37 @@ export function prepareContinuation(ctx: Context, id: string) {
   return { entry, source };
 }
 
-export function startSubagentHistory(pi: Pick<ExtensionAPI, "appendEntry">, ctx: Context,
-  record: Pick<Entry, "agent" | "cwd" | "profile" | "pure">, continuation?: ReturnType<typeof prepareContinuation>) {
+export function startSubagentHistory(cwd: string,
+  record: Pick<Entry, "agent" | "cwd" | "profile" | "pure" | "instance">, continuation?: ReturnType<typeof prepareContinuation>) {
   const id = randomUUID();
-  const { file, root, dir } = directory(ctx, id);
-  secureDirectory(root, true);
+  const root = workspaceRuns(cwd, "subagents", true);
+  const dir = join(root, id);
   mkdirSync(dir, { mode: 0o700 });
-  const entry: Entry = { ...record, id, session: ctx.sessionManager.getSessionId(), ownerPid: process.pid, ...(continuation && { continuationOf: continuation.entry.id }) };
-  pi.appendEntry(entryType, entry);
-  fsync(file);
-  if (process.platform === "linux") { fsync(dir); fsync(root); fsync(dirname(root)); }
+  const entry: Entry = { ...record, id, session: "workspace", ownerPid: process.pid, ...(continuation && { continuationOf: continuation.entry.id }) };
+  const intent = join(dir, "intent.json");
+  writeFileSync(intent, JSON.stringify(entry), { mode: 0o600, flag: "wx" });
+  fsync(intent);
+  syncDirectory(dir);
+  syncDirectory(root);
   let attempt = 0;
   let settled = false;
+  const files = childRecording(dir, continuation?.source);
   return {
     id,
-    recording: { attempt() {
-      if (settled || ++attempt > attemptLimit) throw new Error("Subagent history attempt limit reached.");
-      const path = attemptPath(dir, attempt);
-      writeFileSync(path, continuation?.source ?? "", { mode: 0o600, flag: "wx" });
+    recording: { ...files, attempt() {
+      if (settled) throw new Error("Subagent run already settled.");
+      const path = files.attempt();
+      attempt++;
+      if (continuation) fsync(path);
       return path;
     } } satisfies Recording,
-    settle(result: RunResult) {
+    settle(result: RunResult, snapshot?: string) {
       if (settled) return;
       settled = true;
+      if (snapshot !== undefined) {
+        if (attempt !== 0 || !entry.instance) throw new Error("Unexpected named subagent snapshot.");
+        writeFileSync(attemptPath(dir, ++attempt), snapshot, { mode: 0o600, flag: "wx" });
+      }
       let digest: string | undefined;
       if (attempt && result.status !== "unknown") {
         const path = attemptPath(dir, attempt);
@@ -169,6 +198,7 @@ export function startSubagentHistory(pi: Pick<ExtensionAPI, "appendEntry">, ctx:
         let source: string | undefined;
         try { source = transcript(path, entry.cwd, result.status === "completed"); } catch { /* Not resumable. */ }
         if (source) { fsync(path); digest = hash(source); }
+        else if (snapshot !== undefined && result.status === "completed") throw new Error("Named subagent completed without a usable transcript.");
       }
       const path = join(dir, "result.json");
       const temporary = `${path}.tmp`;

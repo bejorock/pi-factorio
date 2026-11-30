@@ -12,9 +12,9 @@ async function project(t) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cwd = join(dir, "project");
   const agentDir = join(dir, "config");
-  await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+  await mkdir(join(cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
   await mkdir(join(agentDir, "agents"), { recursive: true });
-  const define = (source, file, definition) => writeFile(join(source === "project" ? join(cwd, ".pi") : agentDir, "agents", `${file}.md`), definition);
+  const define = (source, file, definition) => writeFile(join(source === "project" ? join(cwd, ".pi", "extensions", "pi-factorio") : agentDir, "agents", `${file}.md`), definition);
   return { cwd, agentDir, define };
 }
 
@@ -29,7 +29,7 @@ test("discovery requires project trust and rejects ambiguous or broad grants", a
   await define("project", "a", definition("dup", "A"));
   await define("project", "b", definition("dup", "B"));
   const untrusted = await discoverAgents(cwd, false, agentDir);
-  assert.deepEqual(untrusted.agents.map(({ description }) => description), ["Global reader"]);
+  assert.deepEqual(untrusted.agents, []);
   assert.deepEqual(untrusted.errors, []);
   const trusted = await discoverAgents(cwd, true, agentDir);
   assert.deepEqual(trusted.agents.map(({ description, tools }) => [description, tools]), [["Local reader", ["read", "ask"]]]);
@@ -95,7 +95,7 @@ test("attached-only calls reject detachment before any member of the batch start
   assert.deepEqual((await h.control("subagent_wait", { status: true })).details, { runs: [] });
 });
 
-test("list and run resolve by hierarchy: trusted project first, then user", async (t) => {
+test("list and run only use the trusted workspace profiles",  async (t) => {
   const { cwd, agentDir, define } = await project(t);
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -120,21 +120,21 @@ test("list and run resolve by hierarchy: trusted project first, then user", asyn
   for (const name of ["list_agents", "subagent"]) {
     assert.equal(Object.hasOwn(h.tools.get(name).parameters.properties, "agentScope"), false);
   }
-  assert.deepEqual(await list(), ["user:personal-helper", "project:project-helper", "project:reviewer"]);
+  assert.deepEqual(await list(), ["project:project-helper", "project:reviewer"]);
   assert.equal((await h.submit(task)).isError, false);
-  assert.equal((await h.submit({ tasks: [task, { ...task, agent: "personal-helper" }] })).isError, false);
-  assert.deepEqual(launches, [["read"], ["read"], []]);
+  assert.equal((await h.submit({ tasks: [task, { ...task, agent: "personal-helper" }] })).isError, true);
+  assert.deepEqual(launches, [["read"]]);
 
   // An invalid project definition must not silently run a different agent.
   await define("project", "shared", definition("reviewer", "Invalid override", "'read*'"));
   assert.equal((await h.submit(task)).isError, true);
-  assert.equal(launches.length, 3);
+  assert.equal(launches.length, 1);
 
   h.ctx.isProjectTrusted = () => false;
-  assert.deepEqual(await list(), ["user:personal-helper", "user:reviewer"]);
+  assert.deepEqual(await list(), []);
   assert.equal((await h.submit({ ...task, agent: "project-helper" })).isError, true);
-  assert.equal((await h.submit(task)).isError, false);
-  assert.deepEqual(launches.slice(3), [["ls"]]);
+  assert.equal((await h.submit(task)).isError, true);
+  assert.equal(launches.length, 1);
 });
 
 test("launch profiles distinguish explicit settings from defaults and keep labels out of the runner", async (t) => {
@@ -260,7 +260,9 @@ test("only supported caller tools use the caller dispatcher", async (t) => {
     return { status: "completed", text: "done" };
   }, ["ask", "echo_local"]);
   assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "subagent", "subagent_history", "subagent_reply", "subagent_wait"]);
-  assert.deepEqual((await h.call("factorio-test-map")).details, { agent: "factorio-test-map", status: "completed" });
+  const { historyId, ...mapResult } = (await h.call("factorio-test-map")).details;
+  assert.match(historyId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(mapResult, { agent: "factorio-test-map", status: "completed" });
   assert.match((await h.call("custom-tool")).content[0].text, /Tool echo_local is not available/);
   assert.equal(h.nested.length, 1);
   assert.deepEqual(h.nested[0].slice(0, 2), ["ask", { value: "hi" }]);
@@ -271,8 +273,8 @@ test("single and parallel tasks resolve working directories without changing par
   const { cwd, define } = await project(t);
   await define("project", "unit", definition("directory-agent", "Parent catalog", "[read]"));
   const childDir = join(cwd, "packages", "one");
-  await mkdir(join(childDir, ".pi", "agents"), { recursive: true });
-  await writeFile(join(childDir, ".pi", "agents", "unit.md"), definition("directory-agent", "Do not discover me"));
+  await mkdir(join(childDir, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
+  await writeFile(join(childDir, ".pi", "extensions", "pi-factorio", "agents", "unit.md"), definition("directory-agent", "Do not discover me"));
   const launches = [];
   const h = harness(cwd, async (options) => {
     launches.push(options);
@@ -322,7 +324,8 @@ test("batches overlap, retain input order, and report independent outcomes", { t
   waiting.get("first").resolve({ status: "failed", text: "first result" });
   const { details, isError } = await result;
   assert.equal(isError, true);
-  assert.deepEqual(details.results, [
+  assert.equal(new Set(details.results.map(({ historyId }) => historyId)).size, 2);
+  assert.deepEqual(details.results.map(({ historyId: _id, ...result }) => result), [
     { agent: tasks[0].agent, status: "failed", text: "first result" },
     { agent: tasks[1].agent, status: "completed", text: "second result" },
   ]);
@@ -422,7 +425,9 @@ test("ask_supervisor is an explicit child grant and a reply resumes under the cu
   assert.equal((await h.control("subagent_reply", { runId, questionId, answer: "Duplicate" })).isError, true);
   const owner = { ...h.ctx, executeTool: async (name, args) => ({ result: { content: [{ type: "text", text: `${name}: ${args.value}` }] }, isError: false }) };
   const final = await h.control("subagent_wait", { runId }, undefined, owner);
-  assert.deepEqual(final.details, { agent: "supervised", status: "completed" });
+  const { historyId, ...supervisedResult } = final.details;
+  assert.match(historyId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(supervisedResult, { agent: "supervised", status: "completed" });
   assert.equal(final.content[0].text, "ask: after reply");
   assert.deepEqual(h.nested, []);
   assert.equal((await h.control("subagent_wait", { runId })).isError, true);

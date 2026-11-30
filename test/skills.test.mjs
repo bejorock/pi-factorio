@@ -94,7 +94,7 @@ test("the profile reference lists each supported YAML key and its example is dis
   assert.ok(groupProfile);
   const project = mkdtempSync(join(tmpdir(), "factorio-skill-profile-"));
   try {
-    const dir = join(project, ".pi", "agents");
+    const dir = join(project, ".pi", "extensions", "pi-factorio", "agents");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "example.md"), profile);
     writeFileSync(join(dir, "note-summarizer.md"), groupProfile);

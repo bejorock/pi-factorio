@@ -78,7 +78,7 @@ test("workflow_validate reads only trusted, bounded saved workflow snapshots", a
 const agentHeader = `export const meta = { name: "draft", description: "Review changes", tools: ["agent"] };`;
 
 async function profile(dir, name, settings) {
-  const agents = join(dir, ".pi", "agents");
+  const agents = join(dir, ".pi", "extensions", "pi-factorio", "agents");
   await mkdir(agents, { recursive: true });
   await writeFile(join(agents, `${name}.md`), `---\nname: ${name}\ndescription: Reviewer\n${settings}\n---\nReview changes.\n`);
 }

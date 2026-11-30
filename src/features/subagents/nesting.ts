@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import { childOverridesSchema } from "../../core/child-overrides.ts";
 import { asRecord } from "../../core/jsonl.ts";
+import type { Recording } from "../../core/workspace-storage.ts";
 import { TOOL_NAME, toolError, type ParentTool } from "../../core/tool-bridge.ts";
 import { DELEGATE_TOOL, type ChildCaller, type loadChildPreparation } from "./prepare.ts";
 import type { RunOptions, RunSubagent } from "./runner.ts";
@@ -56,7 +57,7 @@ export function createNestedBudget(maxChildren: number, maxLive: number, admit?:
 export function createNestedCaller(
   run: RunSubagent, prepare: Awaited<ReturnType<typeof loadChildPreparation>>,
   caller: ChildCaller, dispatch: CallerDispatch, budget: ReturnType<typeof createNestedBudget>,
-  lifetime: AbortSignal, allowAmbientExtensions: boolean, waitForAdmission?: (signal: AbortSignal) => Promise<void>,
+  lifetime: AbortSignal, allowAmbientExtensions: boolean, waitForAdmission?: (signal: AbortSignal) => Promise<void>, recording?: Recording,
 ) {
   const batches = createSubagentBatches();
   const outcome = <T extends { isError?: boolean }>(result: T) => ({ result, isError: result.isError === true });
@@ -90,7 +91,7 @@ export function createNestedCaller(
             launched = true;
             const held = AbortSignal.any([lifetime, childSignal]);
             try {
-              return await runChildTree(run, prepared.options, parentTools, held, prepare, prepared.delegation, budget, dispatch,
+              return await runChildTree(run, { ...prepared.options, recording: recording?.child?.() }, parentTools, held, prepare, prepared.delegation, budget, dispatch,
                 allowAmbientExtensions, waitForAdmission);
             } finally { release(); }
           } }], dispatch, combined));
@@ -119,7 +120,7 @@ export async function runChildTree(
   const lifetime = new AbortController();
   const combined = AbortSignal.any([signal, lifetime.signal]);
   const nested = createNestedCaller(run, prepare, { cwd: options.cwd, model: options.model, ...delegation }, dispatch,
-    budget, combined, allowAmbientExtensions, waitForAdmission);
+    budget, combined, allowAmbientExtensions, waitForAdmission, options.recording);
   try { return await run({ ...options, parentTools: [...parentTools, ...nested.tools], signal: combined }); }
   finally { lifetime.abort(); await nested.shutdown(); }
 }

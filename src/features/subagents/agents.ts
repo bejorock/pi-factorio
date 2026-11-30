@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { checkDirectory, workspaceRoot } from "../../core/workspace-storage.ts";
+import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { TOOL_NAME } from "../../core/tool-bridge.ts";
 import { parseAgentSettings, type AgentSettings } from "../../core/agent-profile.ts";
 
@@ -12,7 +13,7 @@ export type AgentDefinition = AgentSettings & {
   configRoot: string;
 };
 
-export async function discoverAgents(cwd: string, projectTrusted: boolean, agentDir = getAgentDir()) {
+export async function discoverAgents(cwd: string, projectTrusted: boolean) {
   const agents = new Map<string, AgentDefinition>();
   const errors: string[] = [];
   async function load(root: string, source: AgentDefinition["source"]) {
@@ -20,7 +21,10 @@ export async function discoverAgents(cwd: string, projectTrusted: boolean, agent
     const names = new Set<string>();
     const duplicates = new Set<string>();
     let entries;
-    try { entries = await readdir(dir, { withFileTypes: true }); }
+    try {
+      for (const path of [join(cwd, ".pi"), join(cwd, ".pi", "extensions"), root, dir]) checkDirectory(path);
+      entries = await readdir(dir, { withFileTypes: true });
+    }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(`Cannot read ${source} agents directory.`);
       return;
@@ -52,7 +56,6 @@ export async function discoverAgents(cwd: string, projectTrusted: boolean, agent
       }
     }
   }
-  await load(agentDir, "user");
-  if (projectTrusted) await load(join(cwd, ".pi"), "project");
+  if (projectTrusted) await load(workspaceRoot(cwd), "project");
   return { agents: [...agents.values()].sort((a, b) => a.name.localeCompare(b.name)), errors };
 }

@@ -29,7 +29,6 @@ type ActiveRun = {
   inspection: Map<string, AgentInspection>; controls?: RunControls;
 };
 const quiet = (activity: AgentActivity | undefined, now: number) => activity?.kind === "model" && now - activity.at >= stallMs;
-type Confirmation = { id: string; key: string; attempt: number; action: AgentControl } | { id: string; action: "stop"; key?: undefined };
 const isLive = (run: RunView) => ["running", "paused", "stopping"].includes(run.status);
 type OpenPanel = { close?: () => void; refresh?: () => void };
 
@@ -78,7 +77,7 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
     panel?.close?.();
   });
   pi.registerCommand("workflow-runs", {
-    description: "Inspect and control the attached workflow and view recent workflow runs in this Pi session branch",
+    description: "Inspect and control the attached workflow and view recent workflow runs in this workspace",
     async handler(_args, ctx) {
       if (stopped || panel) return;
       if (ctx.mode !== "tui" || !ctx.hasUI) {
@@ -102,7 +101,6 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
           let offset = 0;
           let page = 1;
           let lastIndex = 0;
-          let confirmation: Confirmation | undefined;
           let notice: string | undefined;
           const selectedRun = () => runs.find(({ id }) => id === detailId);
           const currentAgents = () => selectedRun()?.agents ?? [];
@@ -205,19 +203,16 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
                   }
                 }
               }
-              const preview = showInspection && run && agent && !confirmation ? inspect(run.id, agent.key) : undefined;
+              const preview = showInspection && run && agent ? inspect(run.id, agent.key) : undefined;
               const inspectionLines = showInspection ? ["", "Task prompt", ...(preview?.prompt?.split("\n") ?? ["  Not available."]),
                 "", "Recent tool calls (names only)", ...(preview?.tools?.length ? preview.tools.map((name) => `  ${name}`) : ["  None recorded."]),
                 "", "Result preview", ...(preview?.result?.split("\n") ?? ["  Not available."])] : [];
-              const body = confirmation ? wrap([
-                confirmation.key === undefined ? "Stop the workflow?" : `${confirmation.action === "stop" ? "Stop" : "Restart"} ${confirmation.key} (attempt ${confirmation.attempt})?`,
-                confirmation.action === "restart" ? "A fresh attempt may repeat side effects. Changes already made are not undone." : "Work already done is not undone.",
-              ]) : agent
+              const body = agent
                 ? wrap([`Agent: ${agent.key}`, ...(agent.phase ? [`Phase: ${agent.phase}`] : []), `Status: ${agent.status}${agent.reused ? " (reused checkpoint)" : ""}`, ...(agent.attempt === undefined ? [] : [`Attempt: ${agent.attempt}${agent.stallRestarted ? " (child replaced once after idle stall)" : ""}`]), `Elapsed: ${agentElapsed(agent, now)}`, ...(hint ? ["", hint] : []), ...(diagnostic ? ["", diagnostic] : []), ...inspectionLines])
                 : agentList ? groupedRows.length ? groupedRows : ["No agents match this filter."]
                 : run ? wrap(details(run, liveActivity ? [...liveActivity.values()].filter((value) => quiet(value, monotonic)).length : 0))
                 : runs.length ? runs.map(({ id, name, status }) => `${id === selectedId ? "›" : "·"} ${status} — ${name}`)
-                  : ["No workflow runs in this session branch."];
+                  : ["No workflow runs in this workspace."];
               lastIndex = Math.max(0, body.length - page);
               offset = Math.max(0, Math.min(offset, lastIndex));
               if (!run || (agentList && !agent)) offset = Math.max(0, Math.min(lastIndex, Math.max(selected - page + 1, Math.min(selected, offset))));
@@ -239,8 +234,8 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
                 ]
                 : [...(control.togglePause ? [control.state() === "paused" ? "p Resume run" : "p Pause run"] : []), "x Stop run"]);
               const replayHint = !agentList && run?.canPickReplayPhase && replayPhase ? "R Replay phase" : undefined;
-              const help = confirmation ? "Enter Confirm · Esc Back" : (notice ?? (shortcuts?.length ? [...shortcuts, ...(agentList && !agent ? ["f Filter"] : [])].join(" · ") : replayHint ?? footer + position));
-              return [heading, !confirmation && (replayHint || shortcuts?.length) && !compact ? theme.fg("dim", footer + position) : "", ...visible, theme.fg("dim", help)].map((line) => {
+              const help = notice ?? (shortcuts?.length ? [...shortcuts, ...(agentList && !agent ? ["f Filter"] : [])].join(" · ") : replayHint ?? footer + position);
+              return [heading, (replayHint || shortcuts?.length) && !compact ? theme.fg("dim", footer + position) : "", ...visible, theme.fg("dim", help)].map((line) => {
                 const text = truncateToWidth(line, inner);
                 const padded = `  ${text}${" ".repeat(Math.max(0, width - 2 - visibleWidth(text)))}`;
                 return theme.bg("toolPendingBg", truncateToWidth(padded, width));
@@ -249,20 +244,6 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
             handleInput(data: string) {
               const escape = keys.matches(data, "tui.select.cancel") || matchesKey(data, Key.escape);
               const enter = keys.matches(data, "tui.select.confirm");
-              if (confirmation) {
-                if (escape || enter) {
-                  const action = confirmation;
-                  confirmation = undefined;
-                  if (enter) {
-                    const control = controls();
-                    if (!control || active?.id !== action.id) notice = "The run is no longer active.";
-                    else if (action.key === undefined) control.stop();
-                    else if (!control.control(action.key, action.attempt, action.action)) notice = "The agent attempt is no longer available.";
-                  }
-                  tui.requestRender();
-                }
-                return;
-              }
               notice = undefined;
               if (escape) { state.close?.(); return; }
               const run = selectedRun();
@@ -283,11 +264,12 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
               }
               if (control && active && (data === "x" || data === "r")) {
                 const action = data === "r" ? "restart" : "stop";
-                if (!agentList && action === "stop") confirmation = { id: active.id, action };
+                if (!agentList && action === "stop") control.stop();
                 else if (target?.attempt !== undefined && control.canControl(target.key, target.attempt, action)) {
-                  confirmation = { id: active.id, key: target.key, attempt: target.attempt, action };
+                  if (!control.control(target.key, target.attempt, action)) notice = "The agent attempt is no longer available.";
                 }
-                if (confirmation) { offset = 0; tui.requestRender(); return; }
+                tui.requestRender();
+                return;
               }
               const up = keys.matches(data, "tui.select.up");
               const down = keys.matches(data, "tui.select.down");
@@ -332,7 +314,7 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
         }, { overlay: true, overlayOptions: { anchor: "top-center", width: "100%", margin: { top: 1 }, maxHeight: "60%" } });
         if (replay && !stopped) {
           const labels = replay.phases.map((phase, i) => `${i + 1}. ${displayLine(phase, 160)}`);
-          const choice = await ctx.ui.select("Choose an agent-only phase to review", ["Cancel", ...labels]);
+          const choice = await ctx.ui.select("Choose an agent-only phase to replay", ["Cancel", ...labels]);
           const selected = labels.indexOf(choice ?? "");
           if (selected >= 0 && !stopped) replayPhase?.(ctx, replay.runId, replay.phases[selected]);
         }

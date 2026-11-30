@@ -59,12 +59,12 @@ export function createWorkflowStateTool(state: WorkflowState, key: string, attem
   };
 }
 
-export async function openWorkflowState(sessionFile: string, sessionId: string, runId: string, create: boolean): Promise<WorkflowState> {
+export async function openWorkflowState(sessionFile: string, sessionId: string, runId: string, create: boolean, runDirectory?: string): Promise<WorkflowState> {
   if (!/^[a-f0-9-]{36}$/.test(runId) || !sessionFile || !sessionId) throw new Error("Invalid workflow state identity.");
   const identity = createHash("sha256").update(JSON.stringify([resolve(sessionFile), sessionId, runId])).digest("hex");
-  const directory = join(dirname(sessionFile), ".factorio-workflow-state");
+  const directory = runDirectory ?? join(dirname(sessionFile), ".factorio-workflow-state");
   const worker = new Worker(new URL("./state-worker.mjs", import.meta.url), {
-    workerData: { directory, path: join(directory, `${identity}.sqlite`), create, identity },
+    workerData: { directory, path: join(directory, runDirectory ? "state.sqlite" : `${identity}.sqlite`), create, identity },
     execArgv: [],
   });
   let closed = false;

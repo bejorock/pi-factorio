@@ -20,7 +20,7 @@ async function setup(t) {
     if (data.kind === rejectEntry) throw new Error("disk full");
     return manager.appendCustomEntry(type, data);
   } };
-  const open = (id, { source = "review source", args = { check: true }, recoverable = true, agentReplay = false } = {}) => openJournal(pi, ctx, "review", source, args, recoverable, id, agentReplay);
+  const open = (id, { source = "review source", args = { check: true }, recoverable = true, agentReplay = false, expectedInterrupted = [] } = {}) => openJournal(pi, ctx, "review", source, args, recoverable, id, agentReplay, expectedInterrupted);
   const openReplay = (plan, source = "review source") => openAgentReplayJournal(pi, ctx, plan, source);
   return { ctx, open, openReplay, reject: (kind) => { rejectEntry = kind; }, restart: () => { manager = SessionManager.open(manager.getSessionFile()); } };
 }
@@ -55,6 +55,55 @@ test("journal survives opening the session on disk and reuses success without di
   assert.equal(listWorkflowRuns(h.ctx)[0].status, "completed");
   assert.equal(listWorkflowRuns(h.ctx)[0].diagnostic, "Final report");
   assert.throws(() => h.open(original.id), /Only an interrupted/);
+});
+
+test("a direct subagent retry requires matching preflight, durable intent and a remaining attempt", async (t) => {
+  const h = await setup(t);
+  const job = { sequence: 1, name: "subagent", input: { agent: "worker", task: "Write report" }, phase: "Check" };
+  const original = h.open();
+  const exitAfterStart = async (run, kind) => {
+    const started = Promise.withResolvers();
+    // Simulate a process that never returns an activity result after the journal write.
+    void run.dispatch(() => { started.resolve(); return new Promise(() => {}); })(job, signal);
+    await started.promise;
+    assert.equal(h.ctx.sessionManager.getEntries().at(-1).data.kind, kind);
+    run.release();
+    h.restart();
+  };
+  await exitAfterStart(original, "activity");
+  assert.throws(() => h.open(original.id), /changed during resume preflight/);
+  const options = { expectedInterrupted: ["subagent #1"] };
+  h.reject("retry-subagent");
+  const refused = h.open(original.id, options);
+  await assert.rejects(refused.dispatch(() => assert.fail("retry intent was not recorded"))(job, signal), /Could not journal the start/);
+  refused.release();
+  h.reject(undefined);
+  for (let attempt = 2; attempt <= 6; attempt++) {
+    await exitAfterStart(h.open(original.id, options), "retry-subagent");
+    assert.equal(h.ctx.sessionManager.getEntries().at(-1).data.attempt, attempt);
+  }
+  assert.throws(() => h.open(original.id, options), /Outcome unknown for subagent #1/);
+});
+
+test("copied Pi files cannot acquire the same workspace recovery lock", async (t) => {
+  const h = await setup(t);
+  const manager = h.ctx.sessionManager;
+  const cwd = manager.getCwd();
+  const pi = (session) => ({ appendEntry: (type, data) => session.appendCustomEntry(type, data) });
+  const open = (session, id) => openJournal(pi(session), { cwd, sessionManager: session }, "review", "source", {}, true, id);
+  const run = open(manager);
+  await run.dispatch(() => "confirmed")(request(1), signal);
+  const copy = join(cwd, "copied-session.jsonl");
+  await writeFile(copy, await readFile(manager.getSessionFile()), { mode: 0o600 });
+  try {
+    assert.throws(() => open(SessionManager.open(copy), run.id), /recoverable workflow already owns/);
+  } finally { run.release(); }
+  const resumed = open(SessionManager.open(copy), run.id);
+  try {
+    assert.equal(await resumed.dispatch(() => assert.fail("must reuse confirmed activity"))(request(1), signal), "confirmed");
+    resumed.finish("completed", "Done");
+  } finally { resumed.release(); }
+  assert.throws(() => open(SessionManager.open(manager.getSessionFile()), run.id), /workspace workflow journal and Pi branch disagree/);
 });
 
 test("an explicit stop remains terminal even if Pi exits before its final snapshot", async (t) => {
@@ -248,7 +297,7 @@ test("separate Pi session handles cannot claim the same journal concurrently or 
   h.open(run.id).release();
 });
 
-test("preflight writes no workflow entries and the post-approval lock recheck is authoritative", async (t) => {
+test("preflight writes no workflow entries and the lock recheck is authoritative", async (t) => {
   const h = await setup(t);
   const run = h.open();
   await run.dispatch(() => "first")(request(1), signal);

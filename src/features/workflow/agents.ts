@@ -4,6 +4,8 @@ import { asRecord } from "../../core/jsonl.ts";
 import { compileStructuredOutput, OUTPUT_SCHEMA_BYTES, STRUCTURED_VALUE_BYTES } from "../../core/structured-output.ts";
 import { TOOL_NAME, type ParentTool } from "../../core/tool-bridge.ts";
 import { createForkHandoff } from "../subagents/context.ts";
+import { profileIdentity } from "../subagents/history.ts";
+import { instanceName, queueInstance, settleInstanceRecording, type InstanceTicket } from "../subagents/instances.ts";
 import { createNestedBudget, runChildTree } from "../subagents/nesting.ts";
 import { loadChildPreparation } from "../subagents/prepare.ts";
 import type { RunSubagent, SubagentActivity } from "../subagents/runner.ts";
@@ -17,17 +19,18 @@ import type { WorkflowPause } from "./pause.ts";
 import { createWorkflowStateTool, type WorkflowState } from "./state.ts";
 
 function readTask(input: unknown) {
-  const invalid = () => new Error('Agent activity needs { key, agent, task, cwd?, context?, overrides?, outputSchema?, state? }; key must be unique and task must not be blank.');
+  const invalid = () => new Error('Agent activity needs { key, agent, task, instance?, cwd?, context?, overrides?, outputSchema?, state? }; key must be unique and task must not be blank.');
   if (!input || typeof input !== "object" || Array.isArray(input)) throw invalid();
   const fields = Object.getOwnPropertyDescriptors(input);
-  if (Reflect.ownKeys(fields).some((key) => typeof key !== "string" || !["key", "agent", "task", "cwd", "context", "overrides", "outputSchema", "state"].includes(key) || !("value" in fields[key]))) throw invalid();
-  const { key, agent, task, cwd, context, overrides, outputSchema, state } = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
+  if (Reflect.ownKeys(fields).some((key) => typeof key !== "string" || !["key", "agent", "task", "instance", "cwd", "context", "overrides", "outputSchema", "state"].includes(key) || !("value" in fields[key]))) throw invalid();
+  const { key, agent, task, instance, cwd, context, overrides, outputSchema, state } = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
   if (typeof key !== "string" || !workflowAgentKey.test(key)
       || typeof agent !== "string" || !TOOL_NAME.test(agent)
       || typeof task !== "string" || task.length > 32_000 || !task.trim()
       || (context !== undefined && context !== "fresh" && context !== "fork")
       || (state !== undefined && typeof state !== "boolean")
       || (cwd !== undefined && (typeof cwd !== "string" || cwd.length > 4_096 || !cwd.trim() || /[\x00-\x1f\x7f]/.test(cwd)))) throw invalid();
+  if (instance !== undefined && (typeof instance !== "string" || !instanceName.test(instance))) throw new Error("Invalid named subagent instance.");
   let schema: Record<string, unknown> | undefined;
   if (outputSchema !== undefined) {
     if (!asRecord(outputSchema)) throw new Error("outputSchema must be a JSON Schema object.");
@@ -37,7 +40,7 @@ function readTask(input: unknown) {
     if (Buffer.byteLength(json) > OUTPUT_SCHEMA_BYTES) throw new Error("outputSchema exceeds 16 KiB.");
     schema = JSON.parse(json) as Record<string, unknown>;
   }
-  return { key, agent, task, cwd, context: context as "fresh" | "fork" | undefined, overrides, schema, state: state === true };
+  return { key, agent, task, instance: instance as string | undefined, cwd, context: context as "fresh" | "fork" | undefined, overrides, schema, state: state === true };
 }
 
 type Task = ReturnType<typeof readTask>;
@@ -55,8 +58,8 @@ async function prepareRequest(ctx: ExtensionToolContext, prepare: ChildPreparati
   signal.throwIfAborted();
   if (!allowAmbientExtensions && delegation) throw new Error("Recoverable workflows and replay do not support nested delegation.");
   const fingerprint = createHash("sha256")
-    .update(JSON.stringify({ version: 1, agent: task.agent, options, tools, ...(delegation && { delegation }), ...(fork && { fork }), phase: request.phase, parentCwd: ctx.cwd, outputSchema: task.schema, ...(task.state && { state: true }) })).digest("hex");
-  return { options, tools, toolFree: toolFree && !task.state, fork, fingerprint, delegation };
+    .update(JSON.stringify({ version: 1, agent: task.agent, options, tools, ...(delegation && { delegation }), ...(fork && { fork }), ...(task.instance !== undefined && { instance: task.instance }), phase: request.phase, parentCwd: ctx.cwd, outputSchema: task.schema, ...(task.state && { state: true }) })).digest("hex");
+  return { options, tools, toolFree: toolFree && !task.state && task.instance === undefined, fork, fingerprint, delegation };
 }
 
 type PreparedReplay = ReadonlyMap<ActivityRequest, Awaited<ReturnType<typeof prepareRequest>>>;
@@ -196,6 +199,7 @@ export async function prepareWorkflowAgentReplay(
   const prepared = new Map();
   for (const { request, key, fingerprint } of requests) {
     const task = readTask(request.input);
+    if (task.instance) throw new Error("Selective replay cannot use a named subagent instance.");
     if (task.schema) compileStructuredOutput(task.schema);
     const result = await prepareRequest(ctx, prepare, task, request, signal);
     if (result.fork || result.options.inheritProjectContext || result.options.inheritSkills) throw new Error('Workflow replay requires context: "fresh" without inherited project files or skills.');
@@ -253,6 +257,10 @@ export function createWorkflowAgents(
       activitySignal.throwIfAborted();
       if (!allowed) throw new Error('Declare "agent" in meta.tools before running workflow agents.');
       const task = readTask(request.input);
+      if (task.instance !== undefined) {
+        if (replay || edited || parallel) throw new Error("Named subagent instances are not supported in selective replay, edited reruns or agent groups.");
+        if (!journal?.id) throw new Error("Named subagent instances require workspace workflow recording.");
+      }
       if (task.state && !state) throw new Error('Agent state access requires the workflow_state grant.');
       const validate = resultValidator(task);
       const replayInput = journal?.capturesAgentInputs ? workflowJson({ input: request.input, phase: request.phase, sequence: request.sequence }) : undefined;
@@ -266,6 +274,7 @@ export function createWorkflowAgents(
       let attempt: number | undefined;
       let stallRestarted: true | undefined;
       let admitted = false;
+      let ticket: InstanceTicket | undefined;
       if (!activityLifetime) {
         activityLifetime = activitySignal;
         activityLifetime.addEventListener("abort", stop, { once: true });
@@ -307,10 +316,16 @@ export function createWorkflowAgents(
           journal!.commitAgent({ kind: "reuse", key: task.key, fingerprint, attempt: 1, group, toolFree: true, phase, payload: cached.payload });
           return { outcome };
         }
+        if (task.instance !== undefined) ticket = await queueInstance(ctx.cwd, task.instance, activitySignal);
         admitted = true;
         const outcome = scheduler.submit({ key: task.key, fingerprint, replayInput, phase, group, ...(toolFree && { toolFree: true }) }, async (attemptSignal, number) => {
           const combined = AbortSignal.any([activitySignal, attemptSignal]);
           if (combined.aborted) return { status: "cancelled" };
+          let named: ReturnType<InstanceTicket["open"]> | undefined;
+          if (ticket) {
+            try { named = ticket.open({ agent: task.agent, cwd: options.cwd, profile: profileIdentity(options, tools, delegation, false, ctx.cwd) }); }
+            catch (error) { return { status: "failed", message: error instanceof Error ? error.message : "Could not open the named subagent instance." }; }
+          }
           const release = await nestedBudget.holdRoot(combined);
           try {
             if (pause?.paused) await pause.wait(combined);
@@ -324,9 +339,11 @@ export function createWorkflowAgents(
             const dispatch = (name: string, args: unknown, nestedSignal: AbortSignal) => ctx.executeTool(name, args, { signal: nestedSignal });
             const parentTools: ParentTool[] = tools.map((tool) => ({ ...tool, invoke: (args: unknown, nestedSignal: AbortSignal) => dispatch(tool.name, args, nestedSignal) }));
             if (task.state && state) parentTools.push(createWorkflowStateTool(state, task.key, number, combined));
-            const parentContext = fork ? await forkHandoff() : undefined;
+            const parentContext = fork && (!named || named.fresh) ? await forkHandoff() : undefined;
             if (combined.aborted) return { status: "cancelled" };
-            const childOptions = { ...options, ...(parentContext && { parentContext }), ...(task.schema && { outputSchema: task.schema }),
+            const recording = journal?.recording?.();
+            if (named && !recording) return { status: "failed", message: "Could not allocate workspace recording for the named subagent instance." };
+            const childOptions = { ...options, recording: named ? named.begin(journal!.id, recording!) : recording, ...(parentContext && { parentContext }), ...(task.schema && { outputSchema: task.schema }),
               ...(onInspection && { onToolStart(name: string) {
                 if (combined.aborted) return;
                 recentTools.push(name);
@@ -344,10 +361,17 @@ export function createWorkflowAgents(
                 }
               } }),
             };
-            const result = delegation
-              ? await runChildTree(run, childOptions, parentTools, combined, await preparation!, delegation, nestedBudget, dispatch,
-                true, pause && ((signal) => pause.wait(signal)))
-              : await run({ ...childOptions, parentTools, signal: combined });
+            let result;
+            try {
+              result = delegation
+                ? await runChildTree(run, childOptions, parentTools, combined, await preparation!, delegation, nestedBudget, dispatch,
+                  true, pause && ((signal) => pause.wait(signal)))
+                : await run({ ...childOptions, parentTools, signal: combined });
+              if (named && result.status !== "unknown") settleInstanceRecording(named, recording!);
+            } catch (error) {
+              if (named) return { status: "unknown" };
+              throw error;
+            }
             if (result.status === "completed") {
               if (!validate) return { status: "completed", value: result.text };
               try { validate(result.value); }
@@ -357,7 +381,7 @@ export function createWorkflowAgents(
             if (result.status === "cancelled" || result.status === "unknown") return { status: result.status };
             return { status: "failed", message: result.text };
           } finally { release(); }
-        }, validate);
+        }, validate, ticket && { instance: task.instance!, ready: ticket.ready });
         void outcome.catch(() => {});
         return { outcome };
       });
@@ -365,7 +389,8 @@ export function createWorkflowAgents(
       try {
         const outcome = await (await prepared).outcome;
         report({ key: task.key, status: outcome.status, attempt, startedAt, phase, stallRestarted, finishedAt: Date.now(),
-          ...(startedAt === undefined && ["completed", "failed"].includes(outcome.status) && { reused: true }),
+          ...(startedAt === undefined && (!ticket || journal?.recordedAgents.some(({ key }) => key === task.key))
+            && ["completed", "failed"].includes(outcome.status) && { reused: true }),
           ...(outcome.status === "failed" && { diagnostic: classifyAgentFailure(outcome.message) }),
           ...(outcome.status === "unknown" && { diagnostic: "unknown" }),
         });
@@ -378,7 +403,10 @@ export function createWorkflowAgents(
           ...(status !== "cancelled" && { diagnostic: status === "unknown" ? "unknown" : admitted ? "scheduling" : "preparation" }),
         });
         throw error;
-      } finally { attempts.delete(task.key); }
+      } finally {
+        attempts.delete(task.key);
+        ticket?.close();
+      }
   }
   return {
     canControl: (key: string, attempt: number, action: AgentControl) => !parallel && (!state || action !== "restart") && scheduler.canControl(key, attempt, action),

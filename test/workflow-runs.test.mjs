@@ -8,6 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { registerWorkflows } from "../src/features/workflow/index.ts";
+import { appendWorkspaceRecord, workflowRunDirectory } from "../src/features/workflow/workspace-journal.ts";
 import { listWorkflowRuns, openJournal } from "../src/features/workflow/journal.ts";
 
 async function setup(t, runAgent) {
@@ -30,7 +31,7 @@ async function setup(t, runAgent) {
     cwd, sessionManager: manager, mode: "tui", hasUI: true, tools: [],
     isIdle: () => false, isProjectTrusted: () => true,
     ui: {
-      select: async () => "Run workflow",
+      select: async () => assert.fail("running a workflow must not prompt"),
       setWidget() {},
       notify: (...args) => { holder.notification = args; },
       custom: (factory, options) => new Promise((resolve) => {
@@ -54,7 +55,7 @@ async function setup(t, runAgent) {
   return { ctx, manager, show, key, text, record, holder, run, shutdown, save, commands };
 }
 
-test("workflow-runs lists only workflow entries on the current branch and supports detail navigation", async (t) => {
+test("workflow-runs lists workspace history across branches and excludes standalone runs", async (t) => {
   const h = await setup(t);
   assert.ok(!h.commands.has("workflow-history"));
   h.manager.appendCustomEntry("subagent-run", { name: "STANDALONE" });
@@ -66,9 +67,14 @@ test("workflow-runs lists only workflow entries on the current branch and suppor
   h.manager.branch(leaf);
   h.record("latest").finish("cancelled", "");
   const open = h.show();
-  assert.match(h.text(), /› cancelled — latest[\s\S]*failed — older/);
-  assert.doesNotMatch(h.text(), /STANDALONE|other-branch/);
-  h.key("\x1b[B"); h.key("\r");
+  assert.match(h.text(), /cancelled — latest/);
+  assert.doesNotMatch(h.text(), /STANDALONE/);
+  assert.match(h.text(), /completed — other-branch/);
+  assert.match(h.text(), /failed — older/);
+  // Records can have identical timestamps; select the row by name in either order.
+  for (let moves = 0; moves < 3 && !h.text().includes("› failed — older"); moves++) h.key("\x1b[B");
+  assert.match(h.text(), /› failed — older/);
+  h.key("\r");
   assert.match(h.text(), /older — failed[\s\S]*Run ID: [a-f0-9-]{36}[\s\S]*#1 read — failed · 確認/);
   assert.doesNotMatch(h.text(), /private input/);
   for (const width of [12, 24, 60]) assert.ok(h.holder.component.render(width).every((line) => visibleWidth(line) <= width));
@@ -118,8 +124,8 @@ test("lists workflow agents in submission order and inspects one across out-of-o
     if (++launched === 16) started.resolve();
     return task.endsWith("0") ? first.promise : second.promise;
   });
-  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
-  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nPRIVATE INSTRUCTIONS\n");
+  await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
+  await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nPRIVATE INSTRUCTIONS\n");
   await h.save(`await Promise.all(Array.from({length:17}, (_, i) => activity("agent", { key: "item-" + i, agent: "reviewer", task: "PRIVATE TASK " + i })));`, ["agent"]);
   const run = h.run();
   await started.promise;
@@ -159,8 +165,8 @@ test("groups agents by phase, skips headings, and filters live and historical ro
     if (task === "Hold") return hold.promise;
     return Promise.resolve({ status: task === "Fail" ? "failed" : "completed", text: "Result" });
   });
-  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
-  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
+  await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
+  await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
   await h.save(`
     const submit = (key, task) => activity("agent", { key, task, agent: "reviewer" });
     const unphased = submit("unphased", "Done");
@@ -207,8 +213,8 @@ test("groups agents by phase, skips headings, and filters live and historical ro
 test("opt-in terminal preview shows bounded task, tool names and output without adding records", { timeout: 5_000 }, async (t) => {
   const started = Promise.withResolvers(), stop = Promise.withResolvers();
   const h = await setup(t, async (options) => { started.resolve(options); return stop.promise; });
-  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
-  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\ntools: [read]\n---\nPRIVATE INSTRUCTIONS\n");
+  await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
+  await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\ntools: [read]\n---\nPRIVATE INSTRUCTIONS\n");
   await h.save(`await activity("agent", { key: "inspect", agent: "reviewer", task: "VIEW TASK\\x1b[31m\\u202e" });`, ["agent"]);
   const run = h.run();
   const { parentTools, localTools, onToolStart } = await Promise.race([started.promise, run.then((result) => assert.fail(result.content[0].text))]);
@@ -243,8 +249,8 @@ test("stall warnings follow live model progress, not tools, recovery, or the jou
   const result = Promise.withResolvers();
   let attempts = 0;
   const h = await setup(t, (options) => { attempts++; started.resolve(options); return result.promise; });
-  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
-  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
+  await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
+  await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
   await h.save(`await activity("agent", { key: "review", agent: "reviewer", task: "Review" });`, ["agent"]);
   const run = h.run();
   const child = await started.promise;
@@ -304,7 +310,8 @@ test("stall warnings follow live model progress, not tools, recovery, or the jou
 test("historical checkpoints show elapsed and unknown outcomes without exposing recorded values", async (t) => {
   const h = await setup(t);
   const run = h.record("interrupted");
-  const append = (at, record) => h.manager.appendCustomEntry("factorio.workflow.v1", { session: h.manager.getSessionId(), id: run.id, at, kind: "agent", record });
+  const directory = workflowRunDirectory(h.ctx.cwd, run.id, false);
+  const append = (at, record) => appendWorkspaceRecord(directory, { session: h.manager.getSessionId(), id: run.id, at, kind: "agent", record });
   const start = (key) => ({ kind: "start", attempt: 1, key, phase: "Gather\x1b[31m\u202e", fingerprint: "a".repeat(64) });
   const settle = (key, payload) => ({ kind: "settled", attempt: 1, key, payload });
   append(1_000, start("missing"));
@@ -327,7 +334,7 @@ test("historical checkpoints show elapsed and unknown outcomes without exposing 
   h.key("\x1b"); await open;
 });
 
-test("pause holds a later Pi tool; stop is confirmed and releases the paused run", { timeout: 5_000 }, async (t) => {
+test("pause holds a later Pi tool until resumed", { timeout: 5_000 }, async (t) => {
   const h = await setup(t);
   const first = Promise.withResolvers(), firstStarted = Promise.withResolvers(), secondStarted = Promise.withResolvers();
   let launches = 0;
@@ -349,10 +356,6 @@ test("pause holds a later Pi tool; stop is confirmed and releases the paused run
   await tick();
   assert.equal(firstSignal.aborted, false);
   assert.equal(launches, 1);
-  h.key("x");
-  assert.match(h.text(), /Stop the workflow\?/);
-  h.key("\x1b");
-  assert.match(h.text(), /live — paused/);
   h.key("p");
   await secondStarted.promise;
   assert.equal((await run).details.status, "completed");
@@ -377,7 +380,7 @@ test("whole-run stop aborts a running Pi tool and does not admit work held by pa
   await started.promise;
   const open = h.show();
   t.after(async () => { release.resolve(); h.shutdown(); await Promise.all([run, open]); });
-  h.key("p"); h.key("x"); h.key("\r");
+  h.key("p"); h.key("x");
   await aborted.promise;
   await tick();
   assert.match(h.text(), /live — stopping/);
@@ -387,7 +390,7 @@ test("whole-run stop aborts a running Pi tool and does not admit work held by pa
   h.key("\x1b"); await open;
 });
 
-test("agent controls require confirmation, show attempts, and never affect a sibling or historical row", { timeout: 5_000 }, async (t) => {
+test("agent controls act immediately, show attempts, and never affect a sibling or historical row", { timeout: 5_000 }, async (t) => {
   const launches = [];
   const started = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
   const exits = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
@@ -397,8 +400,8 @@ test("agent controls require confirmation, show attempts, and never affect a sib
     started[index].resolve();
     return exits[index].promise;
   });
-  await mkdir(join(h.ctx.cwd, ".pi", "agents"));
-  await writeFile(join(h.ctx.cwd, ".pi", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nInstructions\n");
+  await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
+  await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nInstructions\n");
   await h.save('return await Promise.all([activity("agent", {key:"first", agent:"reviewer", task:"ONE"}), activity("agent", {key:"second", agent:"reviewer", task:"TWO"})]);', ["agent"]);
   const run = h.run();
   await started[1].promise;
@@ -406,10 +409,6 @@ test("agent controls require confirmation, show attempts, and never affect a sib
   t.after(async () => { for (const exit of exits) exit.resolve({ status: "completed", text: "Done" }); h.shutdown(); await Promise.all([run, open]); });
   h.key("\r"); h.key("\r");
   h.key("r");
-  assert.match(h.text(), /Restart first \(attempt 1\)\?[\s\S]*may repeat side effects/);
-  assert.equal(launches[0].signal.aborted, false);
-  h.key("\x1b"); assert.match(h.text(), /Attempt: 1/);
-  h.key("r"); h.key("\r");
   assert.equal(launches[0].signal.aborted, true);
   assert.equal(launches[1].signal.aborted, false);
   await tick();
@@ -419,14 +418,14 @@ test("agent controls require confirmation, show attempts, and never affect a sib
   await started[2].promise;
   await tick();
   assert.match(h.text(), /Agent: first[\s\S]*Status: running[\s\S]*Attempt: 2/);
-  h.key("x"); h.key("\r");
+  h.key("x");
   assert.equal(launches[2].signal.aborted, true);
   assert.equal(launches[1].signal.aborted, false);
   exits[2].resolve({ status: "completed", text: "Too late" });
   exits[1].resolve({ status: "completed", text: "Sibling" });
   assert.equal((await run).details.status, "completed");
   assert.match(h.text(), /Status: cancelled[\s\S]*Attempt: 2/);
-  h.key("r"); h.key("\r");
+  h.key("r");
   assert.equal(launches.length, 3);
   h.key("\x1b"); await open;
 });
