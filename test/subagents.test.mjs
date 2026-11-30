@@ -45,6 +45,7 @@ function harness(cwd, run, grants = [], toolOverrides = {}, disabled = []) {
   registerSubagents({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (tool) => tools.set(tool.name, tool),
+    registerCommand() {},
     getActiveTools: () => [...tools.keys(), ...grants].filter((name) => !disabled.includes(name)),
     getAllTools: () => [...tools.values(), ...grants.map((name) => ({ name, description: "Arbitrary parent tool", parameters, ...toolOverrides[name] }))],
   }, run);
@@ -259,7 +260,7 @@ test("only supported caller tools use the caller dispatcher", async (t) => {
     assert.equal((await parentTools[0].invoke({ value: "hi" }, signal)).result.details.normal, true);
     return { status: "completed", text: "done" };
   }, ["ask", "echo_local"]);
-  assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "subagent", "subagent_history", "subagent_reply", "subagent_wait"]);
+  assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "list_subagent_instances", "subagent", "subagent_history", "subagent_reply", "subagent_wait"]);
   const { historyId, ...mapResult } = (await h.call("factorio-test-map")).details;
   assert.match(historyId, /^[a-f0-9-]{36}$/);
   assert.deepEqual(mapResult, { agent: "factorio-test-map", status: "completed" });

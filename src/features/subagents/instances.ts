@@ -4,6 +4,7 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdi
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseSessionEntries } from "@earendil-works/pi-coding-agent";
+import { TOOL_NAME } from "../../core/tool-bridge.ts";
 import { asRecord } from "../../core/jsonl.ts";
 import { checkDirectory, readPrivateText, syncDirectory, workspaceRunId, workspaceRuns, type Recording } from "../../core/workspace-storage.ts";
 
@@ -53,6 +54,41 @@ function readState(path: string): State | undefined {
     throw new Error("Invalid named subagent instance state.");
   }
   return state as State;
+}
+
+export type InstanceSummary = { instance: string; agent: string; cwd: string };
+
+/** Read index metadata only: do not open transcripts, acquire locks, or create storage. */
+export function listSubagentInstances(cwd: string, after = ""): { instances: InstanceSummary[]; nextAfter?: string } {
+  if (after !== "" && !instanceName.test(after)) throw new Error("Invalid named subagent instance cursor.");
+  let root: string;
+  let names: string[];
+  try {
+    root = join(workspaceRuns(cwd, "subagents"), "instances");
+    checkDirectory(root, true);
+    names = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && instanceName.test(entry.name) && entry.name > after)
+      .map(({ name }) => name).sort();
+  } catch (error) {
+    if (missing(error)) return { instances: [] };
+    throw new Error("Cannot read named subagent instances in this workspace.");
+  }
+  const instances: InstanceSummary[] = [];
+  for (const instance of names) {
+    const directory = join(root, instance);
+    try {
+      checkDirectory(directory, true);
+      const state = readState(join(directory, "state.json"));
+      if (!state || !TOOL_NAME.test(state.agent) || !state.cwd || state.cwd.length > 4096) continue;
+      const session = lstatSync(join(directory, "session.jsonl"));
+      const uid = process.getuid?.();
+      if (!session.isFile() || session.nlink !== 1 || session.size === 0 ||
+          (uid !== undefined && (session.uid !== uid || (session.mode & 0o077) !== 0))) continue;
+      if (instances.length === 50) return { instances, nextAfter: instances.at(-1)!.instance };
+      instances.push({ instance, agent: state.agent, cwd: state.cwd });
+    } catch { /* Skip missing, malformed, or inaccessible instance records. */ }
+  }
+  return { instances };
 }
 
 function writeState(directory: string, path: string, state: State) {

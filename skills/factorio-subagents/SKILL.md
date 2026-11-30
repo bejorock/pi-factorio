@@ -1,6 +1,6 @@
 ---
 name: factorio-subagents
-description: Configure and delegate to Factorio subagents, run independent batches or nested tasks, override a model or instructions, and handle waits, supervisor replies, watchdogs, or transcript continuation.
+description: Configure and delegate to Factorio subagents, discover persistent named sessions, run independent batches or nested tasks, and handle overrides, waits, supervisor replies, and transcript continuation.
 ---
 
 # Delegate with Factorio subagents
@@ -22,7 +22,7 @@ subagent({
 });
 ```
 
-`tasks` replaces the top-level `agent`, `task`, `cwd`, `context`, and `overrides` fields. Read `details.results` for a batch; inspect each entry's status. Ordinary failures don't stop siblings; an `unknown` cleanup stops new admissions. Use `attachedOnly: true` when you need the call itself to return final results: it rejects wait limits and `ask_supervisor` profiles and does not support recording or continuation. Workflows using `activity("subagent", …)` enforce attached-only automatically.
+`tasks` replaces the top-level `agent`, `task`, `cwd`, `context`, and `overrides` fields. Read `details.results` for a batch; inspect each entry's status. Ordinary failures don't stop siblings; an `unknown` cleanup stops new admissions. Use `attachedOnly: true` when you need the call itself to return final results: it rejects wait limits, `ask_supervisor` profiles, and `continueFrom`. Transcripts are still recorded. Workflows using `activity("subagent", …)` enforce attached-only automatically.
 
 Use the least-privileged configured profile that fits. Asking a child not to edit isn't a permission boundary. Pi built-ins run in the child, outside the caller's tool hooks. Omitted profile `tools` uses Pi defaults; `tools: []` grants no tools. Only explicitly granted `ask` routes to the human's UI. `ask_supervisor` is child-only and asks the immediate calling agent, not the human.
 
@@ -33,7 +33,7 @@ Optional `overrides` replaces supported profile settings for one call, including
 - Child: call `ask_supervisor({ question })` if explicitly granted. Parent: on `waiting_for_supervisor`, use `subagent_reply({ runId, questionId, answer })` with the IDs returned by the run, then `subagent_wait({ runId })` to deliver recorded replies. A batch returns `questions` with a distinct ID and `taskIndex` per question. Enable both parent tools before starting this kind of run. Ask the human only if their input is needed.
 - Put `timeoutMs` on the top-level `subagent` call or on `subagent_wait` to give up waiting without killing a child. On `wait_timed_out`, the run did not stop. Rejoin it with `subagent_wait({ runId })`. Use `subagent_wait({ status: true })` to find the open run, or `{ runId, cancel: true }` to stop it. Don't start duplicates or repeatedly poll a child waiting for a parent tool.
 - Failed, cancelled, and unknown are different outcomes. Don't retry an unknown result until you've checked for effects. A timed wait is not a hard task deadline, and a live run cannot reattach across Pi restarts.
-- Use `instance: "bob"` only when the user asks to keep an ongoing named standalone session. A name keeps its conversation, not a running process. Same-name jobs queue; ordinary jobs and other names can run in parallel. See [named instances](references/calls.md#named-instances) before handling a stalled or interrupted instance.
+- Find existing named sessions with `list_subagent_instances({})`, or show the user `/subagent-instances`. These list standalone and workflow sessions in the workspace, not profiles or past runs. Use `instance: "bob"` only when the user asks to keep or reuse that conversation. A name keeps its conversation, not a running process. Same-name jobs queue; ordinary jobs and other names can run in parallel. See [named instances](references/calls.md#named-instances) before handling a stalled or interrupted instance.
 - Every launched child records a private Pi transcript in the workspace. `subagent_history({})` lists recent standalone children and storage directories; `subagent({ agent, task: newTask, continueFrom: historyId })` continues one eligible transcript in a new process, with matching effective settings and cwd and no new fork. It does not rerun the original task. Transcripts can retain prompts and tool outputs and are not automatically pruned. See [recording and continuation](references/calls.md#retention-continuation-and-failures).
 
 ## Configure agents and advanced behavior

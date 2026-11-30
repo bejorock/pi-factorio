@@ -111,13 +111,15 @@ Only one run or batch can be open per parent session. Completed detached results
 
 ## Record and continue a child
 
-Standalone runs always record their child Pi sessions under `.pi/extensions/pi-factorio/runs/subagents/<historyId>/`, even if the caller uses `--no-session`. A per-task `cwd` changes where the child works, not where its transcript lives. `subagent_history({})` lists recent IDs, outcomes, and relative storage directories from any Pi session started in that workspace. Older opt-in records remain readable from their original saved session branch.
+Standalone runs always record their child Pi sessions under `.pi/extensions/pi-factorio/runs/subagents/<historyId>/`, even if the caller uses `--no-session`. A per-task `cwd` changes where the child works, not where its transcript lives. `subagent_history({})` lists recent IDs, outcomes, and relative storage directories from any Pi session started in that workspace.
 
 Ask Pi to continue an eligible run with `subagent({ agent, task: "New instruction", continueFrom: "…" })`. This starts a **new** process with a copy of the child transcript and a new history ID. It does not rerun the original task or modify the original transcript. Effective settings and child `cwd` must match. Unconfirmed tool-enabled attempts and explicit `unknown` outcomes cannot continue. An interrupted tool-free child can continue only if its previous owner is gone and there is a usable transcript.
 
 Transcripts retain prompts and tool outputs; the history tool only shows metadata. Continuation reads at most 16 MiB. Workspace recordings are not automatically pruned or removed when the caller session is deleted. Never share a writable Pi session between processes.
 
 ## Reuse a named instance
+
+Run `/subagent-instances` in Pi to browse saved conversations in the current trusted workspace, or ask the main agent to call `list_subagent_instances({})`. Both list the instance name, bound profile, and child working directory for standalone and workflow sessions. They don't open transcripts, start children, or check whether a session is idle or can be reopened. `list_agents({})` lists profiles, not conversations.
 
 Call `subagent({ agent: "worker", instance: "bob", task: "Review the parser changes" })`, then use the same `agent` and `instance` for Bob's next task. Factorio opens Bob's existing **Pi session** in a new process. Nothing runs between calls. `context: "fork"` (or the profile default) only applies when Bob first gets a session; later calls do not inject caller context again.
 

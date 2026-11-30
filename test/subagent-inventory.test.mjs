@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { workspaceRuns } from "../src/core/workspace-storage.ts";
+import { registerSubagentInventory } from "../src/features/subagents/inventory.ts";
+
+async function project(t) {
+  const cwd = await mkdtemp(join(tmpdir(), "factorio-inventory-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const root = () => join(workspaceRuns(cwd, "subagents", true), "instances");
+  const seed = async (instance, { session = "PRIVATE TRANSCRIPT", agent = "worker", bound = cwd, corrupt = false } = {}) => {
+    const dir = join(root(), instance);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, "state.json"), corrupt ? "{" : JSON.stringify({ agent, cwd: bound, profile: "a".repeat(64) }), { mode: 0o600 });
+    if (session !== null) await writeFile(join(dir, "session.jsonl"), session, { mode: 0o600 });
+    return dir;
+  };
+  let tool, command;
+  registerSubagentInventory({ registerTool: (x) => tool = x, registerCommand: (name, x) => {
+    assert.equal(name, "subagent-instances"); command = x;
+  } });
+  const call = (args = {}, trusted = true, signal, path = cwd) => tool.execute("id", args, signal, undefined, { cwd: path, isProjectTrusted: () => trusted });
+  return { cwd, root, seed, call, command, tool };
+}
+
+test("inventory is workspace-scoped and reads only metadata for saved sessions", async (t) => {
+  const { cwd, root, seed, call, tool } = await project(t);
+  assert.equal(tool.name, "list_subagent_instances");
+  assert.equal(tool.exposure, "model-only");
+  assert.deepEqual((await call()).details, { instances: [] });
+  assert.deepEqual(await readdir(cwd), []);
+  const alpha = await seed("alpha");
+  await seed("bravo", { agent: "reviewer", bound: join(cwd, "different") });
+  await seed("empty", { session: "" });
+  await seed("incomplete", { session: null });
+  await seed("invalid", { corrupt: true });
+  await symlink(alpha, join(root(), "alias"), "dir");
+  await symlink(join(alpha, "session.jsonl"), join(await seed("linked-session", { session: null }), "session.jsonl"));
+  const result = await call();
+  assert.deepEqual(result.details.instances, [
+    { instance: "alpha", agent: "worker", cwd },
+    { instance: "bravo", agent: "reviewer", cwd: join(cwd, "different") },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE TRANSCRIPT|session\.jsonl|a{64}/);
+  assert.equal(await readFile(join(alpha, "session.jsonl"), "utf8"), "PRIVATE TRANSCRIPT");
+  assert.deepEqual(await readdir(alpha), ["session.jsonl", "state.json"]);
+  assert.deepEqual((await call({}, true, undefined, join(cwd, "different"))).details, { instances: [] });
+  assert.equal((await call({}, false)).isError, true);
+  await assert.rejects(call({}, true, AbortSignal.abort()), { name: "AbortError" });
+});
+
+test("command and tool use the same pages and selecting a row only displays it", async (t) => {
+  const { cwd, seed, call, command } = await project(t);
+  for (let n = 0; n < 51; n++) await seed(`agent-${String(n).padStart(2, "0")}`);
+  const first = await call();
+  assert.equal(first.details.instances.length, 50);
+  assert.equal(first.details.nextAfter, "agent-49");
+  const second = await call({ after: first.details.nextAfter });
+  assert.deepEqual(second.details, { instances: [{ instance: "agent-50", agent: "worker", cwd }] });
+  const pages = [], notices = [];
+  await command.handler("", { cwd, hasUI: true, isProjectTrusted: () => true, ui: {
+    select: async (_title, options) => { pages.push(options); return pages.length === 1 ? "Next page…" : options[0]; },
+    notify: (...args) => notices.push(args),
+  } });
+  assert.deepEqual(pages[0].slice(0, 50), first.content[0].text.split("\n").slice(0, 50));
+  assert.deepEqual(pages[1], [`agent-50 · worker · ${cwd}`, "Close"]);
+  assert.deepEqual(notices, [[`agent-50 · worker · ${cwd}`, "info"]]);
+  await command.handler("", { cwd, hasUI: true, isProjectTrusted: () => false, ui: {
+    select: () => assert.fail("untrusted inventory must not open"),
+    notify: (text, level) => { assert.match(text, /trusted workspace/); assert.equal(level, "warning"); },
+  } });
+});

@@ -15,7 +15,7 @@ const cli = fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-age
 const extension = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const factorio = (cwd) => join(cwd, ".pi", "extensions", "pi-factorio");
 const runRoot = (cwd, kind) => join(factorio(cwd), "runs", kind);
-const tools = "list_agents,subagent,subagent_history,subagent_wait,workflow_run,workflow_status";
+const tools = "list_agents,list_subagent_instances,subagent,subagent_history,subagent_wait,workflow_run,workflow_status";
 const text = (content) => typeof content === "string" ? content : content.map((part) => part.text ?? "").join("\n");
 
 function modelReply(res, delta, finish_reason) {
@@ -71,6 +71,8 @@ const [named, ordinary] = await Promise.all([
 ]);
 if (named.status !== "completed") throw new Error(named.message ?? named.status);
 return { named, ordinary };\n`);
+  await writeFile(join(scripts, "workflow-only-instance.js"), `export const meta = { name: "workflow-only instance", description: "Create a named conversation", tools: ["agent"] };
+return await activity("agent", { key: "worker", agent: "worker", instance: "workflow-only", task: "WORKFLOW CHILD TASK" });\n`);
   await writeFile(join(scripts, "subagent-false.js"), `export const meta = { name: "instance check", description: "Check named launch", tools: ["subagent"] };
 return await activity("subagent", { agent: "worker", instance: "bob", task: args.task });\n`);
   for (const activity of ["agent", "subagent"]) {
@@ -457,6 +459,22 @@ test("standalone and both ordinary workflow activity forms share a named Pi sess
   const history = await first.call("Inspect standalone named tasks", "subagent_history");
   assert.equal(history.details.runs.length, 2, "workflow tasks do not leak into standalone history");
   await Promise.all([first.stop(), workflow.stop()]);
+});
+
+test("a fresh Pi discovers named conversations created only by workflows without launching a child", { timeout: 20_000, skip: process.platform !== "linux" }, async (t) => {
+  const { a, b, launch, requests } = await fixture(t);
+  const source = launch(a);
+  const result = await source.call("Create workflow-only instance", "workflow_run", { name: "workflow-only-instance" });
+  assert.equal(result.details.status, "completed", text(result.content));
+  await source.stop();
+  const before = requests.length;
+  const [same, other] = [launch(a), launch(b)];
+  assert.deepEqual((await same.call("Show saved instances", "list_subagent_instances")).details, {
+    instances: [{ instance: "workflow-only", agent: "worker", cwd: a }],
+  });
+  assert.deepEqual((await other.call("Show saved instances in another workspace", "list_subagent_instances")).details, { instances: [] });
+  assert.equal(requests.length, before, "listing did not contact a child model");
+  await Promise.all([same.stop(), other.stop()]);
 });
 
 for (const activity of ["agent", "subagent"]) for (const named of [false, true]) for (const wrote of [false, true]) {

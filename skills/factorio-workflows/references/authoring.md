@@ -53,6 +53,8 @@ After `list_agents({})`, use `activity("agent", { key, agent, task, instance?, c
 
 ### Named subagent instances
 
+From the main agent, call `list_subagent_instances({})` to find saved workspace conversations and their bound profiles and working directories. Humans can open `/subagent-instances`. This inventory is read-only and isn't a workflow activity.
+
 Set `instance: "bob"` on `activity("agent", { key, agent, instance, task })` or the trusted saved `activity("subagent", { agent, instance, task })` (including individual batch jobs). An isolated script uses `agent`, not `subagent`. This requires Linux with `flock`. Recoverable workflows reuse a confirmed result. If an eligible interrupted step has no result checkpoint, an explicit resume request can retry it in the same named conversation without confirmation; earlier effects may repeat. A `key` identifies a job within a workflow; an `instance` identifies the durable workspace conversation, shared with standalone calls. Use the same effective profile and child `cwd`. The initial call alone applies `fresh` or `fork`; later calls reopen the same Pi session in a new process. Same-name jobs queue without taking an active slot while they wait. Don't use `instance` for selective replay, edited reruns, grouped relaunch, nested calls, or an independent conversation. The same model fallback and manual restart rules apply to named and unnamed jobs. If the previous task is unconfirmed, inspect the transcript and actual effects. A new instruction can use the saved conversation without repeating the previous task.
 
 At most 16 active children and 1,000 keys. Fan out independent calls with `Promise.all`, then fan in by checking each result before using it:

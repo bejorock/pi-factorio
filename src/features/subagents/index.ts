@@ -7,6 +7,7 @@ import { createForkHandoff } from "./context.ts";
 import { workflowChildStorage } from "../../core/workspace-storage.ts";
 import { listSubagentHistory, prepareContinuation, profileIdentity, startSubagentHistory } from "./history.ts";
 import { instanceName, queueInstance, settleInstanceRecording, type InstanceTicket } from "./instances.ts";
+import { registerSubagentInventory } from "./inventory.ts";
 import { createNestedBudget, runChildTree } from "./nesting.ts";
 import { loadChildPreparation } from "./prepare.ts";
 import { createRunner, type RunSubagent } from "./runner.ts";
@@ -56,6 +57,7 @@ function readBatch(input: Static<typeof parameters>): Batch | undefined {
 
 export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRunner()): void {
   const batches = registerSubagentBatches(pi);
+  registerSubagentInventory(pi);
   let stopped = false;
   let active: { abort: AbortController; done: Promise<void> } | undefined;
   pi.on("session_shutdown", async () => {

@@ -21,7 +21,7 @@ Open `/factorio-config` in Pi for Factorio’s settings menu. It groups settings
 
 Factorio looks for agent profiles in `.pi/extensions/pi-factorio/agents/` and saved workflows in `.pi/extensions/pi-factorio/workflows/`, relative to the workspace where you start Pi. Move any old `.pi/agents/` or personal profiles you want to use into the workspace's `agents/` directory.
 
-Workflow runs and standalone subagents automatically keep private records and child Pi transcripts under `.pi/extensions/pi-factorio/runs/`. Use `/workflow-runs`, `workflow_status`, or `subagent_history` to find them from another Pi session in that workspace. Keep `runs/` out of Git; transcripts can contain sensitive data and are not automatically pruned. Workflow recovery remains opt-in and requires the original eligible Pi session branch.
+Workflow runs and standalone subagents automatically keep private records and child Pi transcripts under `.pi/extensions/pi-factorio/runs/`. Use `/workflow-runs`, `workflow_status`, or `subagent_history` to find past runs from another Pi session in that workspace. For saved named conversations rather than past runs, use `/subagent-instances` or ask Pi to call `list_subagent_instances({})`. Keep `runs/` out of Git; transcripts can contain sensitive data and are not automatically pruned. Workflow recovery remains opt-in and requires the original eligible Pi session branch.
 
 ## Workflow run state
 
