@@ -13,6 +13,8 @@ npm run dev
 
 In Pi, run `/factorio-status`. It should show **Pi Factorio is loaded.** To try the first feature, prompt Pi with **Use `ask` to ask whether I want to run or skip the tests. Don't run anything.** Pick an option or press Esc to cancel.
 
+Factorio also styles your messages as right-aligned `You` cards on Pi 1.6.1 and 1.7.0. This is included and enabled by default in the terminal; no extra extension or theme selection is needed. Cards use your current Pi theme’s colors. Assistant messages, tools, and saved prompts are unchanged. Other Pi versions keep their native layout.
+
 ## Factorio settings
 
 Open `/factorio-config` in Pi for Factorio’s settings menu. It groups settings into sections, shows current values, and lets you search and edit in place. In **Ask integrations**, you can enable or disable an installed answer adapter by name, with no changes to Pi startup. In **Model categories**, choose a model for `high`, `medium`, or `low`, then set `modelCategory: medium` in a profile to use that mapping. Changes apply to future launches. Factorio stores its settings separately from Pi’s in `~/.pi/agent/factorio-settings.json` (or under `$PI_CODING_AGENT_DIR`). See [model selection and per-call overrides](src/features/subagents/README.md#choose-a-model-category).
