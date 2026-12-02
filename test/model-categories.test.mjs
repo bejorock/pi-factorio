@@ -121,11 +121,13 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
     let driving;
     await command.handler("", {
       cwd, hasUI: true, mode, isIdle: () => true, modelRegistry: registry,
-      ui: { notify: (message) => notices.push(message), custom: (factory) => new Promise((resolve, reject) => {
+      ui: { notify: (message) => notices.push(message), custom: (factory, options) => new Promise((resolve, reject) => {
+        assert.equal(options.overlayOptions.anchor, "center");
         let rendered;
-        const theme = { fg: (_color, text) => text, bold: (text) => text };
-        const panel = factory({ requestRender: () => { rendered?.(); rendered = undefined; } }, theme, getKeybindings(), resolve);
-        const screen = () => panel.render(100).join("\n");
+        const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
+        const terminal = { rows: 34 };
+        const panel = factory({ terminal, requestRender: () => { rendered?.(); rendered = undefined; } }, theme, getKeybindings(), resolve);
+        const screen = (rows = 34) => { terminal.rows = rows; return panel.render(100).join("\n"); };
         const keys = (...keys) => keys.forEach((key) => panel.handleInput(key));
         const save = async (search, label) => {
           for (const char of search) keys(char);
@@ -142,7 +144,12 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
     await driving;
   };
   await open(async ({ keys, screen, save }) => {
-    assert.match(screen(), /Factorio settings[\s\S]*Ask integrations[\s\S]*Model categories/);
+    const view = screen();
+    assert.match(view, /Factorio settings[\s\S]*│ Ask integrations[^\n]*\n│ › Answer adapters[^\n]*\n│ +│\n│ Model categories/);
+    const adapter = view.split("\n").find((line) => line.includes("Answer adapters"));
+    const model = view.split("\n").find((line) => line.includes("Not configured"));
+    assert.equal(adapter.indexOf("Off"), model.indexOf("Not configured"));
+    assert.match(screen(15), /Answer adapters[^\n]*\n│ Model categories/);
     assert.match(screen(), /No compatible adapter loaded/);
     keys(enter);
     assert.doesNotMatch(screen(), /Edit Answer adapters/);

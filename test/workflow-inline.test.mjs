@@ -37,7 +37,8 @@ function harness(cwd) {
   const call = (name, args, signal) => tools.get(name).execute(name, args, signal, undefined, ctx);
   return { ctx, checks, emit: (name) => events.get(name).forEach((fn) => fn({}, ctx)),
     session: (id) => { session = id; }, trust: (value) => { trusted = value; },
-    run: (params, signal) => call("workflow_run", params, signal), save: (params) => call("workflow_save", params),
+    run: (params, signal) => call("workflow_run_inline", params, signal), save: (params) => call("workflow_save", params),
+    runSaved: (params) => call("workflow_run", params), validateSaved: (params) => call("workflow_validate_saved", params),
     validate: (params) => call("workflow_validate", params) };
 }
 
@@ -175,8 +176,8 @@ test("completed drafts save exact bytes without a prompt, never overwrite and re
   assert.equal(await readFile(target, "utf8"), source);
   assert.deepEqual(await readdir(dir), ["example.js"]);
   assert.equal((await h.save({ ...req, name: "second" })).isError, true);
-  assert.equal((await h.validate({ name: "example" })).details.valid, true);
-  assert.match((await h.run({ name: "example", args: { path: "fixture.txt" } })).content[0].text, /READ RESULT:undefined/);
+  assert.equal((await h.validateSaved({ name: "example" })).details.valid, true);
+  assert.match((await h.runSaved({ name: "example", args: { path: "fixture.txt" } })).content[0].text, /READ RESULT:undefined/);
   assert.deepEqual(h.checks, [["read", { path: "secret-argument" }], ["read", { path: "fixture.txt" }]]);
 });
 

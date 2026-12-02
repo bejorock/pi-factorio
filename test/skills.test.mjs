@@ -135,7 +135,7 @@ test("the inline validation example sends only source even though the script dec
   assert.equal(result.details.meta.name, "preview");
   const mixed = await validator.execute("skill-example", { ...args, name: "preview" }, undefined, undefined, ctx);
   assert.equal(mixed.details.valid, false);
-  assert.match(mixed.details.diagnostics[0].message, /exactly one of source or name/);
+  assert.match(mixed.details.diagnostics[0].message, /only source.*workflow_validate_saved/);
 });
 
 test("the workflow references cover metadata and their examples compile and join results", async () => {

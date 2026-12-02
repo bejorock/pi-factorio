@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setImmediate as tick } from "node:timers/promises";
+import { setImmediate as tick, setTimeout as sleep } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -26,7 +26,7 @@ async function setup(t, runAgent) {
     on(name, callback) { events.set(name, [...(events.get(name) ?? []), callback]); },
   };
   registerWorkflows(pi, runAgent);
-  const holder = { renders: 0, opened: 0 };
+  const holder = { renders: 0, opened: 0, terminal: { rows: 40 } };
   const ctx = {
     cwd, sessionManager: manager, mode: "tui", hasUI: true, tools: [],
     isIdle: () => false, isProjectTrusted: () => true,
@@ -37,11 +37,15 @@ async function setup(t, runAgent) {
       custom: (factory, options) => new Promise((resolve) => {
         holder.opened++;
         assert.equal(options.overlay, true);
+        assert.equal(options.overlayOptions.anchor, "center");
         const keys = { matches: (input, key) => ({ up: "\x1b[A", down: "\x1b[B", confirm: "\r", cancel: "\x1b" })[key.split(".").at(-1)] === input };
-        holder.component = factory({ terminal: { rows: 40 }, requestRender: () => { holder.renders++; } }, { fg: (_c, s) => s, bg: (_c, s) => s }, keys, () => {
-          holder.component?.dispose?.();
+        const previous = holder.component;
+        const next = factory({ terminal: holder.terminal, requestRender: () => { holder.renders++; } }, { fg: (_c, s) => s, bg: (_c, s) => s, bold: (s) => s }, keys, () => {
+          next.dispose?.();
+          if (holder.component === next) holder.component = previous;
           resolve();
         });
+        holder.component = next;
       }),
     },
   };
@@ -49,7 +53,7 @@ async function setup(t, runAgent) {
   const text = () => holder.component.render(90).map((line) => stripVTControlCharacters(line).trimEnd()).join("\n");
   const key = (data) => holder.component.handleInput(data);
   const record = (name) => openJournal(pi, ctx, name, "", undefined, false);
-  const run = () => tools.get("workflow_run").execute("workflow", { name: "live" }, undefined, undefined, ctx);
+  const run = (update) => tools.get("workflow_run").execute("workflow", { name: "live" }, undefined, update, ctx);
   const shutdown = () => { for (const handler of events.get("session_shutdown")) handler({}, ctx); };
   const save = (body, tools = ["read", "subagent"]) => writeFile(join(dir, "live.js"), `export const meta = { name: "Live", description: "test", phases: ["Gather", "Review"], tools: ${JSON.stringify(tools)} };\n${body}`);
   return { ctx, manager, show, key, text, record, holder, run, shutdown, save, commands };
@@ -117,6 +121,44 @@ test("active detail follows phase, pending activity and final status without pol
   await open;
 });
 
+test("workflow cards show active Pi tools and agent stages, then replace progress with the final result", { timeout: 5_000 }, async (t) => {
+  const read = Promise.withResolvers(), ready = Promise.withResolvers(), exit = Promise.withResolvers();
+  const h = await setup(t, ({ onProgress }) => { ready.resolve(onProgress); return exit.promise; });
+  t.after(() => {
+    read.resolve({ result: { content: [] }, isError: false });
+    exit.resolve({ status: "completed", text: "PRIVATE REPORT" });
+    h.shutdown();
+  });
+  h.ctx.executeTool = () => read.promise;
+  const profiles = join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents");
+  await mkdir(profiles, { recursive: true });
+  await writeFile(join(profiles, "reviewer.md"), "---\nname: reviewer\ndescription: Test agent\ntools: []\nextensions: []\n---\nInstructions\n");
+  await h.save('phase("Gather"); await activity("read", {path:"PRIVATE PATH"}); phase("Review"); return await activity("agent", {key:"review", agent:"reviewer", task:"PRIVATE TASK"});', ["read", "agent"]);
+  const updates = [];
+  const run = h.run((update) => updates.push(update));
+  const waitRow = async (label, progress, phase) => {
+    for (let i = 0; i < 100; i++) {
+      if (updates.some(({ details: { card } }) => card.phase === phase && card.rows.some((row) => row.label === label && row.progress === progress))) return;
+      await sleep(20);
+    }
+    assert.fail(`Missing ${label} / ${progress}: ${JSON.stringify(updates)}`);
+  };
+  await waitRow("read", "Running tool", "Gather");
+  read.resolve({ result: { content: [] }, isError: false });
+  const report = await ready.promise;
+  await waitRow("review", "Starting", "Review");
+  report({ kind: "provider" });
+  await waitRow("review", "Waiting for provider", "Review");
+  report({ kind: "generating" });
+  await waitRow("review", "Generating response", "Review");
+  exit.resolve({ status: "completed", text: "PRIVATE REPORT" });
+  const result = await run;
+  assert.equal(result.details.status, "completed");
+  assert.match(result.content[0].text, /PRIVATE REPORT/);
+  assert.ok(result.details.card.rows.every((row) => !row.progress));
+  assert.doesNotMatch(JSON.stringify(updates), /PRIVATE PATH|PRIVATE TASK|PRIVATE REPORT/);
+});
+
 test("lists workflow agents in submission order and inspects one across out-of-order updates", { timeout: 5_000 }, async (t) => {
   const first = Promise.withResolvers(), second = Promise.withResolvers(), started = Promise.withResolvers();
   let launched = 0;
@@ -157,6 +199,33 @@ test("lists workflow agents in submission order and inspects one across out-of-o
   h.key("\x1b"); await reopened;
 });
 
+test("workflow transcript browser groups recordings and filters the selected agent's sessions", async (t) => {
+  const h = await setup(t, async ({ task, recording }) => {
+    const header = { type: "session" };
+    const row = { type: "message", id: "1", parentId: null, message: { role: "assistant", content: [{ type: "text", text: task }] } };
+    await writeFile(recording.attempt(), `${JSON.stringify(header)}\n${JSON.stringify(row)}\n`);
+    return { status: "completed", text: "done" };
+  });
+  const dir = join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "reviewer.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
+  await h.save(`await Promise.all([activity("agent", {key:"alpha",agent:"reviewer",task:"ALPHA RESPONSE"}),activity("agent", {key:"beta",agent:"reviewer",task:"BETA RESPONSE"})]);`, ["agent"]);
+  assert.equal((await h.run()).details.status, "completed");
+  const open = h.show();
+  t.after(h.shutdown);
+  h.key("\r"); h.key("t");
+  assert.match(h.text(), /alpha · Session 1/);
+  assert.match(h.text(), /beta · Session 1/);
+  assert.doesNotMatch(h.text(), /RESPONSE/);
+  h.key("\x1b"); h.key("\r"); h.key("\r"); h.key("t");
+  assert.match(h.text(), /Transcript · alpha[\s\S]*ALPHA RESPONSE/);
+  assert.doesNotMatch(h.text(), /BETA RESPONSE/);
+  h.key("\x1b");
+  assert.match(h.text(), /Agent: alpha/);
+  h.key("\x1b");
+  await open;
+});
+
 test("groups agents by phase, skips headings, and filters live and historical rows", { timeout: 5_000 }, async (t) => {
   const hold = Promise.withResolvers(), launched = Promise.withResolvers();
   let count = 0;
@@ -184,7 +253,13 @@ test("groups agents by phase, skips headings, and filters live and historical ro
     await Promise.all([run, panel]);
   });
   h.key("\r");
-  assert.match(h.text(), /agents · all[\s\S]*No phase \(1\)[\s\S]*unphased — completed[\s\S]*Gather \(2\)[\s\S]*first — completed[\s\S]*last — failed[\s\S]*Review \(1\)[\s\S]*pending — running/);
+  assert.match(h.text(), /agents · all[\s\S]*No phase \(1\)[\s\S]*unphased — completed[^\n]*\n│ +│\n│ ┈ Gather \(2\)[\s\S]*first — completed[\s\S]*last — failed[^\n]*\n│ +│\n│ ┈ Review \(1\)[\s\S]*pending — running/);
+  h.holder.terminal.rows = 17; // Fits all seven list rows, but not both group gaps.
+  assert.match(h.text(), /unphased — completed[^\n]*\n│ ┈ Gather \(2\)[\s\S]*last — failed[^\n]*\n│ ┈ Review \(1\)[\s\S]*pending — running/);
+  h.holder.terminal.rows = 13;
+  assert.match(h.text(), /1–4\/7/);
+  assert.doesNotMatch(h.text(), /^│ +│$/m);
+  h.holder.terminal.rows = 40;
   h.key("\x1b[B"); h.key("\r");
   assert.match(h.text(), /Agent: first[\s\S]*Phase: Gather/);
   h.key("\x1b[D"); h.key("f");
@@ -225,14 +300,14 @@ test("opt-in terminal preview shows bounded task, tool names and output without 
   h.key("\r"); h.key("\r");
   assert.doesNotMatch(h.text(), /VIEW TASK|Recent tool calls/);
   h.key("v");
-  assert.match(h.text(), /Task prompt\s+VIEW TASK/);
+  assert.match(h.text(), /Task prompt\s+│\s*\n│\s+VIEW TASK/);
   for (let i = 0; i < 9; i++) onToolStart("read");
   await tick();
-  assert.equal(h.text().split("\n").filter((line) => line.trim() === "read").length, 8);
+  assert.equal(h.text().split("\n").filter((line) => /^│\s+read\s+│$/.test(line)).length, 8);
   stop.resolve({ status: "completed", text: "VIEW OUTPUT\n" + "x".repeat(2_000) });
   assert.equal((await run).details.status, "completed");
   h.key("\x1b[6~");
-  assert.match(h.text(), /Result preview\s+VIEW OUTPUT/);
+  assert.match(h.text(), /Result preview\s+│\s*\n│\s+VIEW OUTPUT/);
   h.key("\x1b[6~");
   assert.match(h.text(), /preview truncated/);
   assert.doesNotMatch(h.text(), /PRIVATE ARG|PRIVATE INSTRUCTIONS|\u202e/);
@@ -329,7 +404,7 @@ test("historical checkpoints show elapsed and unknown outcomes without exposing 
   assert.doesNotMatch(h.text(), /PRIVATE|aaaaaa/);
   h.key("\x1b[D"); h.key("\x1b[B"); h.key("\r"); h.key("v");
   // This synthetic journal is not recoverable; stray records do not grant access to values.
-  assert.match(h.text(), /Result preview\s+Not available\./);
+  assert.match(h.text(), /Result preview\s+│\s*\n│\s+Not available\./);
   assert.doesNotMatch(h.text(), /PRIVATE OUTPUT/);
   h.key("\x1b"); await open;
 });

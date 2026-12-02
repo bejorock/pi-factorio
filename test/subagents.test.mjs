@@ -40,12 +40,13 @@ test("discovery requires project trust and rejects ambiguous or broad grants", a
 function harness(cwd, run, grants = [], toolOverrides = {}, disabled = []) {
   const tools = new Map();
   const hooks = new Map();
+  const commands = new Map();
   const nested = [];
   const parameters = Type.Object({ value: Type.String() });
   registerSubagents({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (tool) => tools.set(tool.name, tool),
-    registerCommand() {},
+    registerCommand: (name, command) => commands.set(name, command),
     getActiveTools: () => [...tools.keys(), ...grants].filter((name) => !disabled.includes(name)),
     getAllTools: () => [...tools.values(), ...grants.map((name) => ({ name, description: "Arbitrary parent tool", parameters, ...toolOverrides[name] }))],
   }, run);
@@ -56,8 +57,55 @@ function harness(cwd, run, grants = [], toolOverrides = {}, disabled = []) {
   const submit = (input, signal) => tools.get("subagent").execute("run-1", input, signal, undefined, ctx);
   const call = (agent, signal) => submit({ agent, task: "A task" }, signal);
   const control = (name, input, signal, owner = ctx) => tools.get(name).execute(name, input, signal, undefined, owner);
-  return { tools, nested, ctx, call, submit, control, reload: () => hooks.get("session_shutdown")() };
+  return { tools, commands, nested, ctx, call, submit, control, reload: () => hooks.get("session_shutdown")() };
 }
+
+test("basic delegation exposes only two required fields and runs a locked profile unchanged", async (t) => {
+  const { cwd, define } = await project(t);
+  await define("project", "reader", definition("reader", "Read only", "[read]").replace("\ntools:", "\nallowOverride: false\ntools:"));
+  const launches = [];
+  const h = harness(cwd, async (options) => { launches.push(options); return { status: "completed", text: "RESULT" }; });
+  const schema = h.tools.get("subagent_run").parameters;
+  assert.deepEqual(Object.keys(schema.properties), ["agent", "task"]);
+  assert.deepEqual(schema.required, ["agent", "task"]);
+  assert.equal(schema.additionalProperties, false);
+  assert.equal(h.tools.get("subagent").exposure, "codemode");
+  const result = await h.control("subagent_run", { agent: "reader", task: "Read a fixture" });
+  assert.equal(result.content[0].text, "RESULT");
+  assert.deepEqual(launches.map(({ task, localTools }) => [task, localTools]), [["Read a fixture", ["read"]]]);
+});
+
+test("direct command runs fresh without a model-issued parent call and cancels via Escape", async (t) => {
+  const { cwd, define } = await project(t);
+  await define("project", "reader", definition("reader", "Read only"));
+  await define("project", "interactive", definition("interactive", "Needs a caller", "[ask]"));
+  const started = Promise.withResolvers();
+  const h = harness(cwd, async ({ task, parentTools, parentContext, signal }) => {
+    assert.deepEqual(parentTools, []);
+    assert.equal(parentContext, undefined);
+    assert.equal(task, "Direct task");
+    started.resolve();
+    if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    return { status: "cancelled", text: "Direct task cancelled" };
+  });
+  let input;
+  const notices = [];
+  const result = h.commands.get("subagents").handler("", {
+    mode: "tui", cwd, hasUI: true, isIdle: () => true, isProjectTrusted: () => true,
+    ui: {
+      select: async (_title, choices) => { assert.deepEqual(choices, ["reader"]); return "reader"; },
+      editor: async () => "Direct task",
+      onTerminalInput: (handler) => { input = handler; return () => { input = undefined; }; },
+      notify: (text) => notices.push(text), setStatus() {},
+    },
+  });
+  await started.promise;
+  assert.deepEqual(input("\u001b"), { consume: true });
+  await result;
+  assert.equal(input, undefined);
+  assert.match(notices.join("\n"), /cancelled/i);
+  assert.deepEqual(h.nested, []);
+});
 
 test("skill names keep the legacy read requirement and inert fields do not read files", async (t) => {
   const { cwd, define } = await project(t);
@@ -260,7 +308,7 @@ test("only supported caller tools use the caller dispatcher", async (t) => {
     assert.equal((await parentTools[0].invoke({ value: "hi" }, signal)).result.details.normal, true);
     return { status: "completed", text: "done" };
   }, ["ask", "echo_local"]);
-  assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "list_subagent_instances", "subagent", "subagent_history", "subagent_reply", "subagent_wait"]);
+  assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "list_subagent_instances", "subagent", "subagent_history", "subagent_reply", "subagent_run", "subagent_wait"]);
   const { historyId, ...mapResult } = (await h.call("factorio-test-map")).details;
   assert.match(historyId, /^[a-f0-9-]{36}$/);
   assert.deepEqual(mapResult, { agent: "factorio-test-map", status: "completed" });
@@ -596,7 +644,9 @@ test("wait limits leave the same child alive and retain detached results until c
   assert.equal(started.isError, false);
   assert.equal(started.details.status, "wait_timed_out");
   assert.equal(childSignal.aborted, false);
-  assert.deepEqual((await wait({ status: true })).details, { runs: [{ runId, attached: false, resultsReady: false, tasks: [{ agent, taskIndex: 0, status: "running" }] }] });
+  const { historyId } = started.details.tasks[0];
+  assert.ok(historyId);
+  assert.deepEqual((await wait({ status: true })).details, { runs: [{ runId, attached: false, resultsReady: false, tasks: [{ agent, taskIndex: 0, status: "running", historyId }] }] });
   assert.deepEqual((await wait({ runId, timeoutMs: 5 })).details, started.details);
   assert.equal(childSignal.aborted, false);
   assert.equal((await h.call(agent)).isError, true, "cannot overwrite an open run");

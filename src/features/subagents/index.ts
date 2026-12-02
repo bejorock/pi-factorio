@@ -1,4 +1,8 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
+import { matchesKey } from "@earendil-works/pi-tui";
+import { toolCard, toolCardRows } from "../../core/tool-cards.ts";
+import { asRecord } from "../../core/jsonl.ts";
 import { Type, type Static } from "typebox";
 import { childOverridesSchema, validateRawChildOverrides } from "../../core/child-overrides.ts";
 import { TOOL_NAME, toolError } from "../../core/tool-bridge.ts";
@@ -6,24 +10,26 @@ import { discoverAgents } from "./agents.ts";
 import { createForkHandoff } from "./context.ts";
 import { workflowChildStorage } from "../../core/workspace-storage.ts";
 import { listSubagentHistory, prepareContinuation, profileIdentity, startSubagentHistory } from "./history.ts";
+import { registerSubagentRuns } from "./runs-panel.ts";
 import { instanceName, queueInstance, settleInstanceRecording, type InstanceTicket } from "./instances.ts";
 import { registerSubagentInventory } from "./inventory.ts";
 import { createNestedBudget, runChildTree } from "./nesting.ts";
 import { loadChildPreparation } from "./prepare.ts";
 import { createRunner, type RunSubagent } from "./runner.ts";
-import { invalidWaitTimeout, MAX_CONCURRENCY, registerSubagentBatches, waitTimeoutSchema } from "./supervisor.ts";
+import { invalidWaitTimeout, MAX_CONCURRENCY, registerSubagentBatches, waitTimeoutSchema, type CallerDispatch } from "./supervisor.ts";
 const MAX_BATCH_SIZE = 8;
 const taskProperties = {
-  agent: Type.String({ pattern: TOOL_NAME.source }),
-  task: Type.String({ minLength: 1, maxLength: 32_000, description: "Task and any specific context the child needs." }),
+  agent: Type.String({ pattern: TOOL_NAME.source, description: "Exact configured agent profile name from list_agents, not a filename, instance name, or child ID." }),
+  task: Type.String({ minLength: 1, maxLength: 32_000, description: "Non-empty instructions and context for this task. Put one-off instructions here; this does not change the agent profile." }),
   cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4_096, description: "Child working directory, absolute or relative to the caller. Native tools run in this directory." })),
   context: Type.Optional(Type.Union([Type.Literal("fresh"), Type.Literal("fork")], {
     description: 'Override the agent’s defaultContext. "fork" summarizes recent parent conversation; "fresh" shares none.'
   })),
-  overrides: Type.Optional(childOverridesSchema),
+  overrides: Type.Optional({ ...childOverridesSchema, description: "Optional settings patch for this task only. Omit entirely unless changing profile settings on request; locked profiles reject even an empty object. Use skill or skills, never both." }),
   instance: Type.Optional(Type.String({ pattern: instanceName.source, description: "Optional workspace-local name for reusing one Pi session. Set only when the user requests a persistent instance." })),
 };
 const taskSchema = Type.Object(taskProperties, { additionalProperties: false });
+const basicParameters = Type.Object({ agent: taskProperties.agent, task: taskProperties.task }, { additionalProperties: false });
 const parameters = Type.Object({
   agent: Type.Optional(taskProperties.agent),
   task: Type.Optional(taskProperties.task),
@@ -32,10 +38,10 @@ const parameters = Type.Object({
   overrides: taskProperties.overrides,
   instance: taskProperties.instance,
   timeoutMs: waitTimeoutSchema,
-  continueFrom: Type.Optional(Type.String({ minLength: 36, maxLength: 36, description: "Recorded child ID in this workspace to continue with a new task and the same agent settings." })),
+  continueFrom: Type.Optional(Type.String({ minLength: 36, maxLength: 36, description: "Recorded standalone child ID (historyId from a result or id from subagent_history). Single task only; use the same agent, and omit instance and fork context. Not a workflow run ID or subagent_wait run ID." })),
   attachedOnly: Type.Optional(Type.Boolean({ description: "Require final results in this call; reject wait limits and agents granted ask_supervisor." })),
   tasks: Type.Optional(Type.Array(taskSchema, {
-    minItems: 1, maxItems: MAX_BATCH_SIZE, description: `Run up to ${MAX_BATCH_SIZE} standalone tasks instead of supplying agent and task. At most ${MAX_CONCURRENCY} children run at once.`,
+    minItems: 1, maxItems: MAX_BATCH_SIZE, description: `Run up to ${MAX_BATCH_SIZE} standalone tasks instead of supplying any top-level task fields. Each item requires agent and task; omit unused options. At most ${MAX_CONCURRENCY} children run at once.`,
   })),
 }, { additionalProperties: false });
 
@@ -57,6 +63,7 @@ function readBatch(input: Static<typeof parameters>): Batch | undefined {
 
 export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRunner()): void {
   const batches = registerSubagentBatches(pi);
+  registerSubagentRuns(pi, batches.liveStandalone);
   registerSubagentInventory(pi);
   let stopped = false;
   let active: { abort: AbortController; done: Promise<void> } | undefined;
@@ -69,6 +76,7 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
   pi.registerTool({
     name: "list_agents",
     label: "List subagents",
+    ...toolCard("Subagent profiles"),
     description: "List available standalone subagents and their requested tools. Does not start a subagent.",
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_id, _args, _signal, _update, ctx) {
@@ -83,6 +91,7 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
   });
   pi.registerTool({
     name: "subagent_history", label: "Subagent history",
+    ...toolCard("Subagent history"),
     description: "List the latest recorded standalone children in this workspace, without displaying their prompts or tool results.",
     parameters: Type.Object({}, { additionalProperties: false }),
     exposure: "model-only",
@@ -91,20 +100,8 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
       return { content: [{ type: "text", text: runs.map(({ id, agent, status, ...run }) => `${id} ${agent}${"instance" in run && run.instance ? ` [${run.instance}]` : ""}: ${status}`).join("\n") || "No recorded standalone subagents in this workspace." }], details: { runs } };
     },
   });
-  pi.registerTool({
-    name: "subagent",
-    label: "Subagent",
-    description: "Run one named subagent (agent and task) or a parallel batch (tasks). Agents granted ask_supervisor may pause for a reply instead of returning a final result. Only delegate when the user requests it. Runs retain private workspace transcripts. Use instance only when the user requests an ongoing named session, or continueFrom to copy a specific recorded transcript.",
-    parameters,
-    prepareArguments(input) {
-      validateRawChildOverrides(input);
-      const raw = input as Static<typeof parameters> | undefined;
-      for (const task of [raw, ...(Array.isArray(raw?.tasks) ? raw.tasks : [])]) {
-        if (task?.instance !== undefined && (typeof task.instance !== "string" || !instanceName.test(task.instance))) throw new Error("Invalid named subagent instance.");
-      }
-      return input as Static<typeof parameters>;
-    },
-    async execute(_id, input, signal, onUpdate, ctx) {
+  async function launch(input: Static<typeof parameters>, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback | undefined,
+    ctx: ExtensionContext & Partial<Pick<ExtensionToolContext, "tools">>, dispatch: CallerDispatch) {
       if (stopped || signal?.aborted) return toolError("Subagent cancelled.");
       if (active) return toolError("Another attached subagent call is already running.");
       if (batches.active) return toolError("A subagent run is still open. Use subagent_wait to find, collect, or cancel it first.");
@@ -162,10 +159,13 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
           }
           if (combined.aborted) return toolError("Subagent cancelled.");
         }
-        const agents = prepared.map(({ agent }) => agent);
-        onUpdate?.({
-          content: [{ type: "text", text: batch.parallel ? `Starting a batch of ${agents.length} subagent tasks (up to ${MAX_CONCURRENCY} at once)…` : `Running ${agents[0]}…` }],
-          details: batch.parallel ? { agents, status: "running" } : { agent: agents[0], status: "running" },
+        const publish: AgentToolUpdateCallback | undefined = onUpdate || workflow?.onProgress ? (update) => {
+          try { workflow?.onProgress?.(toolCardRows(asRecord(update.details)?.tasks)); } catch { /* Presentation is advisory. */ }
+          try { onUpdate?.(update); } catch { /* Presentation is advisory. */ }
+        } : undefined;
+        publish?.({
+          content: [{ type: "text", text: batch.parallel ? `Starting a batch of ${prepared.length} subagent tasks (up to ${MAX_CONCURRENCY} at once)…` : `Starting ${prepared[0].agent}…` }],
+          details: { status: "running", tasks: profiles.map(({ agent, instance }) => ({ agent, instance, status: "queued" })) },
         });
         const budget = createNestedBudget(MAX_BATCH_SIZE - prepared.length, MAX_CONCURRENCY);
         for (const { instance } of profiles) tickets.push(instance === undefined ? undefined : await queueInstance(ctx.cwd, instance, combined));
@@ -193,7 +193,7 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
                 if (began && result.status !== "unknown") named!.commit();
               }
             },
-            async launch(parentTools, signal, dispatch, forkForAttachedCaller) {
+            async launch(parentTools, signal, dispatch, forkForAttachedCaller, onModel, onProgress) {
               let parentContext = options.parentContext;
               if (ticket) {
                 try { named = ticket.open(profiles[index]); }
@@ -206,7 +206,7 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
                 const recording = named ? named.begin((workflow?.id ?? item.id)!, item.recording!) : item.recording;
                 began = named !== undefined;
                 try {
-                  return await runChildTree(run, { ...options, parentContext, recording }, parentTools, signal, prepare, delegation, budget, dispatch);
+                  return await runChildTree(run, { ...options, parentContext, recording, onModel, onProgress }, parentTools, signal, prepare, delegation, budget, dispatch);
                 } catch (error) {
                   if (!began) throw error;
                   return { status: "unknown", text: "Could not confirm the named subagent’s outcome. Check its transcript and effects before continuing." };
@@ -214,14 +214,83 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
               } finally { release(); }
             },
           };
-        }), (name, args, signal) => ctx.executeTool(name, args, { signal }), combined, timeoutMs,
-        (batchSignal) => (handoff ??= createForkHandoff(ctx, batchSignal))());
+        }), dispatch, combined, timeoutMs,
+        (batchSignal) => (handoff ??= createForkHandoff(ctx, batchSignal))(), publish, workflow ? undefined : ctx.cwd);
       } catch (error) {
         return toolError(combined.aborted ? "Subagent cancelled." : hasInstances && error instanceof Error ? error.message : "Could not prepare or run the subagent.");
       } finally {
         if (!ownedByBatch) for (const ticket of tickets) try { ticket?.close(); } catch { /* Keep closing other tickets. */ }
         active = undefined;
         done.resolve();
+      }
+  }
+
+  const dispatchFrom = (ctx: ExtensionToolContext): CallerDispatch => (name, args, signal) => ctx.executeTool(name, args, { signal });
+  pi.registerTool({
+    name: "subagent_run", label: "Run subagent",
+    description: "Run one configured subagent with its profile unchanged. Use list_agents to find the name. Include instructions in task, not in settings. Only delegate when the user requests it.",
+    parameters: basicParameters,
+    ...toolCard("Subagent", ({ agent }) => typeof agent === "string" ? agent : undefined),
+    async execute(_id, { agent, task }, signal, onUpdate, ctx) {
+      return launch({ agent, task }, signal, onUpdate, ctx, dispatchFrom(ctx));
+    },
+  });
+  pi.registerTool({
+    name: "subagent",
+    label: "Subagent (advanced)",
+    exposure: "codemode",
+    description: "Advanced Factorio delegation: run a parallel batch, request profile overrides, reuse a named instance, continue a transcript, or specify launch options. For ordinary chat delegation use subagent_run with only agent and task. Only delegate when the user requests it.",
+    parameters,
+    ...toolCard("Subagent", ({ agent, tasks }) => Array.isArray(tasks) ? `${tasks.length} tasks` : typeof agent === "string" ? agent : undefined),
+    prepareArguments(input) {
+      try { validateRawChildOverrides(input); }
+      catch (error) { throw new Error(`${error instanceof Error ? error.message : "Invalid overrides."} For a normal launch use subagent_run with only agent and task.`); }
+      const raw = input as Static<typeof parameters> | undefined;
+      for (const task of [raw, ...(Array.isArray(raw?.tasks) ? raw.tasks : [])]) {
+        if (task?.instance !== undefined && (typeof task.instance !== "string" || !instanceName.test(task.instance))) throw new Error("Invalid named subagent instance.");
+      }
+      return input as Static<typeof parameters>;
+    },
+    async execute(_id, input, signal, onUpdate, ctx) {
+      return launch(input, signal, onUpdate, ctx, dispatchFrom(ctx));
+    },
+  });
+  pi.registerCommand("subagents", {
+    description: "Choose a configured subagent and give it a fresh task without a parent model call",
+    async handler(_args, ctx) {
+      if (ctx.mode !== "tui" || !ctx.hasUI || !ctx.isIdle() || stopped || active || batches.active) {
+        ctx.ui.notify("Open /subagents while Pi is idle with no open subagent run.", "warning");
+        return;
+      }
+      const { agents, errors } = await discoverAgents(ctx.cwd, ctx.isProjectTrusted());
+      // Commands cannot dispatch caller tools through Pi's regular tool hooks.
+      const choices = agents.filter(({ tools }) => !tools?.some((tool) => tool === "ask" || tool === "ask_supervisor"));
+      if (!choices.length) {
+        ctx.ui.notify(errors.join("\n") || "No profiles available for direct launch. Profiles using Ask or Ask Supervisor require chat delegation.", "warning");
+        return;
+      }
+      const agent = await ctx.ui.select("Run a subagent (fresh context)", choices.map(({ name }) => name));
+      if (!agent || !choices.some(({ name }) => name === agent) || stopped) return;
+      const task = await ctx.ui.editor(`Task for ${agent}`);
+      if (!task?.trim() || !ctx.isIdle() || stopped) return;
+      const abort = new AbortController();
+      const unsubscribe = ctx.ui.onTerminalInput((data) => {
+        if (!matchesKey(data, "escape")) return;
+        abort.abort();
+        return { consume: true };
+      });
+      const unavailable: CallerDispatch = async () => ({ result: toolError("Caller tools require chat delegation."), isError: true });
+      try {
+        ctx.ui.setStatus("factorio-subagents", `Running ${agent} (Esc to cancel)`);
+        const result = await launch({ agent, task, context: "fresh", attachedOnly: true }, abort.signal, (update) => {
+          const model = update?.details?.tasks?.[0]?.model;
+          if (model) ctx.ui.setStatus("factorio-subagents", `Running ${agent} · ${model} (Esc to cancel)`);
+        }, ctx, unavailable);
+        const text = result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
+        ctx.ui.notify(`${agent}: ${text}`, result.isError ? "error" : "info");
+      } finally {
+        unsubscribe();
+        ctx.ui.setStatus("factorio-subagents", undefined);
       }
     },
   });

@@ -132,12 +132,12 @@ export function resolveProfileOverrides(profile: AgentDefinition, overrides: unk
 
 /** Shared preparation: native tools stay local; caller endpoints need a live callable grant. */
 export async function loadChildPreparation(
-  pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">, ctx: ExtensionToolContext, signal: AbortSignal, isolated = false,
+  pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">, ctx: Pick<ExtensionToolContext, "cwd" | "isProjectTrusted" | "model" | "modelRegistry"> & Partial<Pick<ExtensionToolContext, "tools">>, signal: AbortSignal, isolated = false,
 ) {
   const projectTrusted = ctx.isProjectTrusted();
   const definitions = await discoverAgents(ctx.cwd, projectTrusted);
   signal.throwIfAborted();
-  const callable = new Set(ctx.tools.map((tool) => tool.name));
+  const callable = new Set(ctx.tools?.map((tool) => tool.name));
   const available = new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
   const catalog = new Map(definitions.agents.map((definition) => [definition.name, definition]));
   let categories: Promise<ModelCategories> | undefined;

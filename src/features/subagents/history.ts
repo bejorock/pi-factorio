@@ -5,7 +5,7 @@ import { checkDirectory, childRecording, readPrivateText, recentRunDirectories, 
 import { parseSessionEntries, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { asRecord } from "../../core/jsonl.ts";
 import { instanceName } from "./instances.ts";
-import type { RunOptions, RunResult } from "./runner.ts";
+import { validRunModel, type RunOptions, type RunResult } from "./runner.ts";
 
 const entryType = "factorio.subagent.v1";
 const idPattern = workspaceRunId;
@@ -14,7 +14,8 @@ const maxTranscriptBytes = 16 * 1024 * 1024;
 const attemptLimit = 12;
 type Context = Pick<ExtensionContext, "sessionManager"> & Partial<Pick<ExtensionContext, "cwd">>;
 type Entry = { id: string; session: string; agent: string; cwd: string; profile: string; pure: boolean; ownerPid: number; continuationOf?: string; instance?: string };
-type Result = { status: RunResult["status"]; attempt: number; transcript?: string };
+type Result = { status: RunResult["status"]; attempt: number; transcript?: string; model?: string };
+export type SubagentHistoryRow = { id: string; agent: string; continuationOf?: string; instance?: string; instanceSession?: string; status: string; model?: string; directory?: string };
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
 export function profileIdentity({ task: _task, parentContext: _context, ...options }: Omit<RunOptions, "parentTools" | "signal">, tools: unknown, delegation: unknown, supervised: boolean, callerCwd: string) {
@@ -102,14 +103,15 @@ function workspaceEntry(dir: string): Entry {
   return data as Entry;
 }
 
-export function listSubagentHistory(ctx: Context) {
-  const local: { id: string; agent: string; continuationOf?: string; instance?: string; instanceSession?: string; status: string; directory: string }[] = [];
+export function listSubagentHistory(ctx: Context): SubagentHistoryRow[] {
+  const local: SubagentHistoryRow[] = [];
   if (ctx.cwd) try {
     const root = workspaceRuns(ctx.cwd, "subagents");
     for (const dir of recentRunDirectories(root, 20)) try {
       const { id, agent, continuationOf, instance } = workspaceEntry(dir);
+      const result = readResult(dir);
       local.push({ id, agent, continuationOf, ...(instance && { instance, instanceSession: `.pi/extensions/pi-factorio/runs/subagents/instances/${instance}/session.jsonl` }),
-        status: readResult(dir)?.status ?? "unsettled", directory: `.pi/extensions/pi-factorio/runs/subagents/${id}/` });
+        status: result?.status ?? "unsettled", ...(validRunModel(result?.model) && { model: result.model }), directory: `.pi/extensions/pi-factorio/runs/subagents/${id}/` });
     } catch { /* Do not use malformed or inaccessible records. */ }
   } catch { /* No usable workspace records. */ }
   const legacy = entries(ctx).slice(-20).reverse().map(({ id, agent, continuationOf }) => {
@@ -202,7 +204,8 @@ export function startSubagentHistory(cwd: string,
       }
       const path = join(dir, "result.json");
       const temporary = `${path}.tmp`;
-      writeFileSync(temporary, JSON.stringify({ status: result.status, attempt, ...(digest && { transcript: digest }) }), { mode: 0o600, flag: "wx" });
+      writeFileSync(temporary, JSON.stringify({ status: result.status, attempt, ...(digest && { transcript: digest }),
+        ...(validRunModel(result.model) && { model: result.model }) }), { mode: 0o600, flag: "wx" });
       fsync(temporary);
       renameSync(temporary, path);
       if (process.platform === "linux") fsync(dir);

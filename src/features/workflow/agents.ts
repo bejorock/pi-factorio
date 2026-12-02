@@ -9,6 +9,7 @@ import { instanceName, queueInstance, settleInstanceRecording, type InstanceTick
 import { createNestedBudget, runChildTree } from "../subagents/nesting.ts";
 import { loadChildPreparation } from "../subagents/prepare.ts";
 import type { RunSubagent, SubagentActivity } from "../subagents/runner.ts";
+import type { ChildProgress } from "../../core/child-progress.ts";
 import { inspectionResult, inspectionText, type AgentInspection } from "./agent-inspection.ts";
 import { createWorkflowAgentScheduler, WORKFLOW_AGENT_CONCURRENCY, WORKFLOW_AGENT_LIMIT, type AgentControl } from "./agent-scheduler.ts";
 import { agentPhase, classifyAgentFailure, workflowAgentKey, type WorkflowAgentView } from "./agent-view.ts";
@@ -218,6 +219,7 @@ export function createWorkflowAgents(
   edited?: { readonly toolFree: true; readonly plan?: EditedAgentPlan },
   parallel?: { readonly plan?: ParallelAgentPlan },
   isolated = false, state?: WorkflowState,
+  onProgress?: (key: string, attempt: number, progress: ChildProgress) => void,
 ) {
   const inspect = (key: string, attempt: number | undefined, patch: AgentInspection) => {
     try { onInspection?.(key, attempt, patch); } catch { /* Inspection is advisory. */ }
@@ -341,7 +343,7 @@ export function createWorkflowAgents(
             if (task.state && state) parentTools.push(createWorkflowStateTool(state, task.key, number, combined));
             const parentContext = fork && (!named || named.fresh) ? await forkHandoff() : undefined;
             if (combined.aborted) return { status: "cancelled" };
-            const recording = journal?.recording?.();
+            const recording = journal?.recording?.(task.key);
             if (named && !recording) return { status: "failed", message: "Could not allocate workspace recording for the named subagent instance." };
             const childOptions = { ...options, recording: named ? named.begin(journal!.id, recording!) : recording, ...(parentContext && { parentContext }), ...(task.schema && { outputSchema: task.schema }),
               ...(onInspection && { onToolStart(name: string) {
@@ -355,6 +357,11 @@ export function createWorkflowAgents(
                 stallRestarted = true;
                 report({ key: task.key, status: "running", attempt: number, startedAt, phase, stallRestarted });
               },
+              ...(onProgress && { onProgress(progress: ChildProgress) {
+                if (!combined.aborted) {
+                  try { onProgress(task.key, number, progress); } catch { /* Progress is advisory. */ }
+                }
+              } }),
               ...(onActivity && { onActivity(activity: SubagentActivity) {
                 if (!combined.aborted) {
                   try { onActivity(task.key, number, activity); } catch { /* Inspection is advisory. */ }

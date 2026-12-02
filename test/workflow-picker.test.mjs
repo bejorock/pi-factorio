@@ -20,10 +20,11 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
   await writeFile(join(oldDirectory, "old.js"), `export const meta = { name: "old", description: "Old location", tools: [] }; return 1;`);
   const hooks = new Map();
   let command, tool, prompt;
+  const tools = new Map();
   registerWorkflows({
     on: (event, fn) => hooks.set(event, [...(hooks.get(event) ?? []), fn]),
     registerCommand: (_name, def) => { command = def; },
-    registerTool: (def) => { if (def.name === "workflow_run") tool = def; },
+    registerTool: (def) => { tools.set(def.name, def); if (def.name === "workflow_run") tool = def; },
     getActiveTools: () => ["workflow_run"],
     sendUserMessage: (text) => { prompt = text; },
   });
@@ -42,6 +43,24 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
       },
     },
   };
+  const catalog = tools.get("list_factorio_workflows");
+  const list = (overrides = {}) => catalog.execute("catalog", {}, undefined, undefined, { ...ctx, ...overrides });
+  const result = await list();
+  assert.deepEqual(result.details, { workflows: [{ name: "example", description: "Example choice", mode: "host", tools: [] }], skipped: 2 });
+  assert.match(result.content[0].text, /workflow_validate_saved.*workflow_run/);
+  assert.doesNotMatch(result.content[0].text, /return args|old\.js/);
+  assert.match((await list({ isProjectTrusted: () => false })).content[0].text, /trusted/);
+  assert.match((await list({ cwd: oldDirectory })).content[0].text, /No runnable saved Factorio workflows/);
+  const required = {
+    workflow_validate: ["source"], workflow_validate_saved: ["name"], workflow_run: ["name"], workflow_run_inline: ["source"],
+    workflow_resume: ["runId"], workflow_relaunch: ["runId"], workflow_edit_rerun: ["runId"],
+  };
+  for (const [name, keys] of Object.entries(required)) {
+    const { parameters } = tools.get(name);
+    assert.deepEqual(parameters.required, keys);
+    assert.equal(parameters.additionalProperties, false);
+  }
+  assert.ok(!tools.has("workflow_status"), "do not shadow the legacy extension's workflow history tool");
   const pick = async () => {
     await command.handler("", ctx);
     assert.match(prompt, /workflow_run.*example/);

@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Value } from "typebox/value";
 import { registerWorkflows } from "../src/features/workflow/index.ts";
 
 const header = `export const meta = { name: "draft", description: "Review changes", phases: ["Review"], tools: ["bash"] };`;
@@ -21,8 +22,9 @@ async function setup(t) {
     executeTool: () => assert.fail("validation dispatched a Pi tool"),
     get ui() { assert.fail("validation requested UI"); },
   };
-  const validate = (input, signal) => tool.execute("call", input, signal, undefined, ctx);
-  return { validate, dir, tool, trust: (value) => { trusted = value; } };
+  const saved = tools.get("workflow_validate_saved");
+  const validate = (input, signal) => ("name" in input ? saved : tool).execute("call", input, signal, undefined, ctx);
+  return { validate, dir, tool, saved, trust: (value) => { trusted = value; } };
 }
 
 test("workflow_validate compiles a draft with direct tools but never evaluates its body", async (t) => {
@@ -31,7 +33,7 @@ test("workflow_validate compiles a draft with direct tools but never evaluates i
   assert.equal(tool.reachesTools, undefined);
   trust(false); // Caller-supplied source does not read from the workspace.
   const result = await validate({ source: `${header}\nthrow new Error("this body must not run");\nawait activity("bash", { command: "exit 77" });` });
-  assert.equal(result.isError, undefined);
+  assert.equal(result.isError, false);
   assert.equal(result.details.valid, true);
   assert.equal(result.details.mode, "static");
   assert.equal(result.details.path, "inline-workflow.js");
@@ -140,10 +142,12 @@ return activity("agent", { agent: "validate-dynamic", overrides: { tools: ["writ
 });
 
 test("workflow_validate bounds bytes and rejects ambiguous input or cancellation", async (t) => {
-  const { validate } = await setup(t);
+  const { validate, tool, saved } = await setup(t);
   assert.match((await validate({ source: `${header}\n//${"é".repeat(131_072)}` })).content[0].text, /256 KiB/);
-  assert.equal((await validate({ name: "draft", source: header })).details.diagnostics[0].code, "input");
-  assert.equal((await validate({})).details.diagnostics[0].code, "input");
-  assert.equal((await validate({ source: header, unknown: true })).details.diagnostics[0].code, "input");
+  for (const schema of [tool.parameters, saved.parameters]) {
+    assert.equal(Value.Check(schema, { name: "draft", source: header }), false);
+    assert.equal(Value.Check(schema, {}), false);
+  }
+  assert.equal(Value.Check(tool.parameters, { source: header, unknown: true }), false);
   assert.equal((await validate({ source: header }, AbortSignal.abort())).details.diagnostics[0].code, "cancelled");
 });

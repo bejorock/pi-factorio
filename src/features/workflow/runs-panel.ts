@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Key, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { framedPanel, panelCursor, panelKeys } from "../../core/panel-style.ts";
+import { statusStyle, type ToolCardRow } from "../../core/tool-cards.ts";
+import { childProgressLabel, type ChildProgress } from "../../core/child-progress.ts";
+import { browserOverlay, panelBodyRows } from "../../core/panel-layout.ts";
+import { listChildTranscripts } from "../../core/transcript.ts";
+import { showTranscript } from "../../core/transcript-panel.ts";
+import { recordingKey } from "../../core/workspace-storage.ts";
 import type { SubagentActivity } from "../subagents/runner.ts";
 import type { AgentInspection } from "./agent-inspection.ts";
 import type { AgentControl } from "./agent-scheduler.ts";
@@ -8,6 +15,7 @@ import { agentDiagnostic, agentElapsed, workflowAgentStatuses, type WorkflowAgen
 import { displayLine } from "./catalog.ts";
 import { inspectRecordedAgent, listReplayPhases, listWorkflowRuns, type WorkflowRunSummary } from "./journal.ts";
 import type { WorkflowProgress } from "./script.ts";
+import { workflowRunDirectory } from "./workspace-journal.ts";
 
 interface RunView extends Omit<WorkflowRunSummary, "status"> {
   readonly status: WorkflowRunSummary["status"] | "running" | "paused" | "stopping";
@@ -87,8 +95,10 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
       const state: OpenPanel = {};
       panel = state;
       try {
+        const browser = browserOverlay();
         const replay = await ctx.ui.custom<{ runId: string; phases: string[] } | undefined>((tui, theme, keys, done) => {
           state.close = () => done(undefined);
+          const lifetime = new AbortController();
           let runs: RunView[] = [];
           let selectedId = active?.id;
           let detailId = active?.id;
@@ -168,12 +178,15 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
             invalidate() {},
             render(width: number): string[] {
               const inner = Math.max(1, width - 4);
-              page = Math.max(1, Math.min(18, Math.floor(tui.terminal.rows * 0.6) - 3));
+              const bodyLimit = panelBodyRows(tui.terminal.rows);
+              page = panelBodyRows(tui.terminal.rows, 2);
               const run = selectedRun();
               const rows = run?.agents ?? [];
               const agent = agentDetail ? rows.find(({ key }) => key === selectedAgent) : undefined;
               let selected = Math.max(0, runs.findIndex(({ id }) => id === selectedId));
-              const wrap = (lines: string[]) => lines.flatMap((line) => line ? wrapTextWithAnsi(line, inner) : [""]);
+              const sectionNames = new Set(["Activities (newest first)", "Phases", "Task prompt", "Recent tool calls (names only)", "Result preview"]);
+              const wrap = (lines: string[]) => lines.flatMap((line) => line
+                ? wrapTextWithAnsi(sectionNames.has(line) ? theme.fg("accent", theme.bold(line)) : line, inner) : [""]);
               const now = Date.now();
               const monotonic = performance.now();
               const liveActivity = run && run.id === active?.id && run.status !== "stopping" ? active?.activity : undefined;
@@ -189,14 +202,20 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
                 const label = warning ? "possible stall" : row.status;
                 const showElapsed = inner >= 36;
                 const keyWidth = Math.max(2, inner - 5 - label.length - (showElapsed ? elapsed.length : 0));
-                return `${row.key === selectedAgent ? "›" : "·"} ${truncateToWidth(row.key, keyWidth)} — ${label}${showElapsed ? elapsed : ""}`;
+                const active = row.key === selectedAgent;
+                const key = truncateToWidth(row.key, keyWidth);
+                return `${panelCursor(theme, active)} ${active ? theme.bold(key) : key} — ${theme.fg(warning ? "warning" : statusStyle(row.status)[1], label)}${showElapsed ? theme.fg("dim", elapsed) : ""}`;
               };
               const groupedRows: string[] = [];
               if (agentList && !agent) {
                 const groups = agentGroups();
                 selected = 0;
+                // Separate phase groups only when the entire list still fits.
+                const agentCount = [...groups.values()].reduce((count, group) => count + group.length, 0);
+                const spaced = groups.size > 1 && agentCount + groups.size * 2 - 1 <= page;
                 for (const [phase, group] of groups) {
-                  if (phase || groups.size > 1) groupedRows.push(theme.fg("dim", `${truncateToWidth(phase ?? "No phase", Math.max(1, inner - String(group.length).length - 3))} (${group.length})`));
+                  if (spaced && groupedRows.length) groupedRows.push("");
+                  if (phase || groups.size > 1) groupedRows.push(theme.fg("muted", `┈ ${truncateToWidth(phase ?? "No phase", Math.max(1, inner - String(group.length).length - 5))} (${group.length})`));
                   for (const row of group) {
                     if (row.key === selectedAgent) selected = groupedRows.length;
                     groupedRows.push(agentRow(row));
@@ -211,20 +230,20 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
                 ? wrap([`Agent: ${agent.key}`, ...(agent.phase ? [`Phase: ${agent.phase}`] : []), `Status: ${agent.status}${agent.reused ? " (reused checkpoint)" : ""}`, ...(agent.attempt === undefined ? [] : [`Attempt: ${agent.attempt}${agent.stallRestarted ? " (child replaced once after idle stall)" : ""}`]), `Elapsed: ${agentElapsed(agent, now)}`, ...(hint ? ["", hint] : []), ...(diagnostic ? ["", diagnostic] : []), ...inspectionLines])
                 : agentList ? groupedRows.length ? groupedRows : ["No agents match this filter."]
                 : run ? wrap(details(run, liveActivity ? [...liveActivity.values()].filter((value) => quiet(value, monotonic)).length : 0))
-                : runs.length ? runs.map(({ id, name, status }) => `${id === selectedId ? "›" : "·"} ${status} — ${name}`)
+                : runs.length ? runs.map(({ id, name, status }) => `${panelCursor(theme, id === selectedId)} ${theme.fg(statusStyle(status)[1], status)} — ${id === selectedId ? theme.bold(name) : name}`)
                   : ["No workflow runs in this workspace."];
               lastIndex = Math.max(0, body.length - page);
               offset = Math.max(0, Math.min(offset, lastIndex));
               if (!run || (agentList && !agent)) offset = Math.max(0, Math.min(lastIndex, Math.max(selected - page + 1, Math.min(selected, offset))));
               const visible = body.slice(offset, offset + page);
               const compact = inner < 45;
-              const heading = theme.fg("accent", agent ? "Workflow agent details" : agentList ? `Workflow agents · ${agentFilter ?? "all"}` : run ? (compact ? "Workflow run details" : "Workflow runs · Run details") : "Workflow runs");
+              const heading = agent ? "Workflow agent details" : agentList ? `Workflow agents · ${agentFilter ?? "all"}` : run ? (compact ? "Workflow run details" : "Workflow runs · Run details") : "Workflow runs";
               const footer = compact
                 ? (agent ? `v ${showInspection ? "Hide" : "Preview"} · ← Agents · Esc` : agentList ? "f Filter · Enter Inspect · ← Run" : run
                   ? `${rows.length ? "Enter Agents · " : "↑↓ Scroll · "}← List · Esc` : "Enter Inspect · Esc")
                 : (agent ? `↑↓ Scroll · v ${showInspection ? "Hide preview" : "Preview"} · ← Agents` : agentList ? "f Filter · ↑↓ Move · Enter Inspect · ← Run" : run
                   ? `↑/↓ PgUp/PgDn Scroll${rows.length ? " · Enter Agents" : ""} · ← List` : "↑↓ Move · Enter Inspect") + " · Esc Close";
-              const position = !compact && body.length > page ? ` · ${offset + 1}–${offset + visible.length}/${body.length}` : "";
+              const position = body.length > page ? `${offset + 1}–${offset + visible.length}/${body.length}` : undefined;
               const control = controls();
               const target = agentTarget();
               const shortcuts = control && (agentList
@@ -234,11 +253,16 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
                 ]
                 : [...(control.togglePause ? [control.state() === "paused" ? "p Resume run" : "p Pause run"] : []), "x Stop run"]);
               const replayHint = !agentList && run?.canPickReplayPhase && replayPhase ? "R Replay phase" : undefined;
-              const help = notice ?? (shortcuts?.length ? [...shortcuts, ...(agentList && !agent ? ["f Filter"] : [])].join(" · ") : replayHint ?? footer + position);
-              return [heading, (replayHint || shortcuts?.length) && !compact ? theme.fg("dim", footer + position) : "", ...visible, theme.fg("dim", help)].map((line) => {
-                const text = truncateToWidth(line, inner);
-                const padded = `  ${text}${" ".repeat(Math.max(0, width - 2 - visibleWidth(text)))}`;
-                return theme.bg("toolPendingBg", truncateToWidth(padded, width));
+              const help = shortcuts?.length ? [...shortcuts, ...(agentList && !agent ? ["f Filter"] : [])].join(" · ")
+                : replayHint ?? (body.length ? footer : "Esc Close");
+              const canViewTranscript = run && (!agentList || agent) && ctx.isProjectTrusted?.();
+              return framedPanel(theme, width, heading, [
+                ...((replayHint || shortcuts?.length) && !compact ? [panelKeys(theme, footer)] : []), ...visible,
+                ...(canViewTranscript ? [panelKeys(theme, agent ? "T Agent transcript" : "T Child transcripts")] : []),
+              ], notice ? theme.fg("warning", notice) : panelKeys(theme, help), {
+                context: agent ? "Workflow / Run / Agent" : agentList ? "Workflow / Run / Agents" : run ? "Workflow / Run" : "This workspace",
+                meta: position ?? (!run ? `${runs.length} ${runs.length === 1 ? "run" : "runs"}` : undefined),
+                bodyLimit: position === undefined ? bodyLimit : undefined,
               });
             },
             handleInput(data: string) {
@@ -247,6 +271,13 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
               notice = undefined;
               if (escape) { state.close?.(); return; }
               const run = selectedRun();
+              if (data.toLowerCase() === "t" && run && (!agentList || agentDetail) && ctx.isProjectTrusted?.()) {
+                const agent = agentDetail ? selectedAgent : undefined;
+                const agentKeys = new Map(run.agents.map(({ key }) => [recordingKey(key), key]));
+                void showTranscript(ctx, agent ?? run.name,
+                  () => listChildTranscripts(workflowRunDirectory(ctx.cwd, run.id, false), { agentKeys, agent }), lifetime.signal, browser).catch(() => {});
+                return;
+              }
               if (data === "R" && !agentList && run?.canPickReplayPhase && replayPhase) {
                 try {
                   const phases = listReplayPhases(ctx, run.id);
@@ -309,9 +340,9 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
               updateClock();
               tui.requestRender();
             },
-            dispose() { state.refresh = undefined; clearInterval(timer); },
+            dispose() { state.refresh = undefined; clearInterval(timer); lifetime.abort(); },
           };
-        }, { overlay: true, overlayOptions: { anchor: "top-center", width: "100%", margin: { top: 1 }, maxHeight: "60%" } });
+        }, browser.options);
         if (replay && !stopped) {
           const labels = replay.phases.map((phase, i) => `${i + 1}. ${displayLine(phase, 160)}`);
           const choice = await ctx.ui.select("Choose an agent-only phase to replay", ["Cancel", ...labels]);
@@ -336,11 +367,15 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
     });
   }
   return {
-    begin(name: string, id: string = randomUUID(), previous: readonly WorkflowAgentView[] = [], replayOf?: WorkflowRunSummary["replayOf"]) {
+    begin(name: string, id: string = randomUUID(), previous: readonly WorkflowAgentView[] = [], replayOf?: WorkflowRunSummary["replayOf"], update?: () => void) {
       const run: ActiveRun = { id, name: displayLine(name), replayOf, agents: new Map(previous.map((view) => [view.key, view])), activity: new Map(), inspection: new Map() };
       latest = undefined;
       active = run;
-      const refresh = () => { if (active === run) scheduleRefresh(); };
+      const started = performance.now();
+      // Ephemeral card metadata only; never enters the run journal or inspector history.
+      const agentProgress = new Map<string, string>();
+      const direct = new Map<number, readonly ToolCardRow[]>();
+      const refresh = () => { if (active === run) { scheduleRefresh(); update?.(); } };
       refresh();
       return {
         progress(snapshot: WorkflowProgress) { run.progress = snapshot; refresh(); },
@@ -348,12 +383,33 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
         agent(view: WorkflowAgentView) {
           const prior = run.agents.get(view.key);
           if (view.status === "queued" && prior) return; // A replay check does not relaunch the child.
-          if (view.status !== "running" || prior?.attempt !== view.attempt) run.activity.delete(view.key);
+          if (view.status !== "running" || prior?.attempt !== view.attempt) {
+            run.activity.delete(view.key);
+            agentProgress.delete(view.key);
+          }
           if (view.status === "running" && prior?.attempt !== view.attempt) {
             run.inspection.set(view.key, { prompt: run.inspection.get(view.key)?.prompt });
           }
           const reuseTiming = prior?.status === view.status && (view.reused || view.status === "unknown");
           run.agents.set(view.key, reuseTiming ? { ...prior, ...(view.reused && { reused: true }) } : view);
+          refresh();
+        },
+        agentProgress(key: string, attempt: number, progress: ChildProgress) {
+          const row = run.agents.get(key);
+          if (active !== run || row?.attempt !== attempt || row.status !== "running") return;
+          const label = childProgressLabel(progress);
+          if (agentProgress.get(key) === label) return;
+          agentProgress.set(key, label);
+          refresh();
+        },
+        activityStarted(sequence: number, name: string) {
+          direct.set(sequence, [{ label: name, status: "running", progress: "Running tool" }]);
+          refresh();
+        },
+        activityEnded(sequence: number) { if (direct.delete(sequence)) refresh(); },
+        subagentProgress(sequence: number, rows: readonly ToolCardRow[]) {
+          if (!direct.has(sequence) || !rows.length) return;
+          direct.set(sequence, rows);
           refresh();
         },
         agentActivity(key: string, attempt: number, kind: SubagentActivity) {
@@ -375,6 +431,19 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
           refresh();
         },
         agentSummaries() { return [...run.agents.values()]; },
+        card(status?: string) {
+          const agents = [...run.agents.values()];
+          const phases = run.progress?.phases ?? [];
+          const rows: ToolCardRow[] = [
+            ...agents.filter((agent) => agent.status === "running").map(({ key }) => ({ label: key, status: "running", progress: agentProgress.get(key) ?? "Starting" })),
+            ...[...direct.values()].flat(),
+            ...agents.filter((agent) => agent.status !== "running").map(({ key, status }) => ({ label: key, status })),
+          ];
+          return { title: run.name, runId: id, status: status ?? run.controls?.state() ?? "running", elapsedMs: performance.now() - started,
+            phase: phases.find((phase) => phase.status === "active")?.title,
+            counts: agents.length ? agentSummary(agents) : undefined,
+            rows: rows.length ? rows : phases.map(({ title, status }) => ({ label: title, status })) };
+        },
         refresh,
         finish() {
           if (active !== run) return;

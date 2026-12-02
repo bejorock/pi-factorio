@@ -1,5 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Input, Key, matchesKey, SelectList, truncateToWidth, type Focusable } from "@earendil-works/pi-tui";
+import { panelBodyRows, panelOverlay } from "./panel-layout.ts";
+import { framedPanel, panelKeys } from "./panel-style.ts";
+import { safeTerminalText } from "./tool-cards.ts";
 
 export interface SettingsSection {
   title: string;
@@ -49,7 +52,7 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
       };
       const pick = (query: string) => {
         const matches = items.filter(({ label }) => label.toLowerCase().includes(query.toLowerCase().trim()));
-        const list = new SelectList(matches, 8, {
+        const list = new SelectList(matches, Math.max(1, Math.min(8, panelBodyRows(tui.terminal.rows) - 5)), {
           selectedPrefix: (text) => theme.fg("accent", text), selectedText: (text) => theme.fg("accent", text),
           description: (text) => theme.fg("muted", text), scrollInfo: (text) => theme.fg("dim", text),
           noMatch: () => theme.fg("warning", "  No matching choices"),
@@ -70,24 +73,35 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
       set focused(value: boolean) { focused = value; if (editor) editor.input.focused = value; },
       render(width: number) {
         const row = rows[selected];
-        const lines = [theme.fg("accent", theme.bold("Factorio settings")), theme.fg("dim", `User settings · ${path}`), ""];
-        if (editor) {
-          lines.push(theme.bold(`Edit ${row.label}`), ...editor.input.render(width), ...editor.list.render(width), "",
-            theme.fg("dim", "Type to filter · ↑↓ move · Enter save · Esc back"));
-        } else {
-          let index = 0;
+        const lines: string[] = [];
+        const capacity = panelBodyRows(tui.terminal.rows);
+        const inner = Math.max(1, width - 4);
+        if (editor) lines.push(theme.fg("accent", theme.bold(`Edit ${row.label}`)), ...editor.input.render(inner), ...editor.list.render(inner));
+        else {
+          let index = 0, position = 0;
+          const items: string[] = [];
+          const page = Math.max(1, capacity - 2);
+          const spaced = rows.length + sections.length * 2 - 1 <= page;
+          const labelWidth = Math.min(19, Math.max(1, Math.floor(inner * 0.5)));
           for (const section of sections) {
-            lines.push(theme.bold(section.title));
+            if (spaced && items.length) items.push("");
+            items.push(theme.bold(section.title));
             for (const item of section.rows) {
-              const line = `${index === selected ? "> " : "  "}${item.label.padEnd(19)}  ${item.value()}`;
-              lines.push(index++ === selected ? theme.fg("accent", line) : line);
+              const active = index++ === selected;
+              if (active) position = items.length;
+              const label = truncateToWidth(item.label, labelWidth, "…", true);
+              const line = `${active ? "› " : "  "}${label}  ${safeTerminalText(item.value())}`;
+              items.push(active ? theme.fg("accent", line) : line);
             }
-            lines.push("");
           }
-          lines.push(theme.fg("muted", typeof row.help === "function" ? row.help() : row.help), theme.fg("dim", "↑↓ move · Enter edit · Esc close"));
+          const start = Math.max(0, Math.min(position - Math.floor(page / 2), items.length - page));
+          lines.push(...items.slice(start, start + page), theme.fg("muted", safeTerminalText(typeof row.help === "function" ? row.help() : row.help)));
         }
-        lines.push(theme.fg(error ? "error" : "dim", notice));
-        return lines.map((line) => truncateToWidth(line, width));
+        const help = editor ? (inner < 48 ? "Enter Save · Esc Back" : "Type to filter · ↑↓ Move · Enter Save · Esc Back") : "↑↓ Move · Enter Edit · Esc Close";
+        return framedPanel(theme, width, "Factorio settings",
+          [...lines.slice(0, Math.max(0, capacity - 1)), theme.fg(error ? "error" : "dim", safeTerminalText(notice))], panelKeys(theme, help), {
+            context: `User settings · ${safeTerminalText(path)}`,
+          });
       },
       invalidate() { editor?.input.invalidate(); editor?.list.invalidate(); },
       handleInput(data: string) {
@@ -109,5 +123,5 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
         else if (up || down) { selected = (selected + (up ? -1 : 1) + rows.length) % rows.length; render(); }
       },
     } satisfies Focusable & import("@earendil-works/pi-tui").Component;
-  });
+  }, panelOverlay);
 }

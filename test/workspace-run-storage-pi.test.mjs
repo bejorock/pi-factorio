@@ -15,7 +15,7 @@ const cli = fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-age
 const extension = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 const factorio = (cwd) => join(cwd, ".pi", "extensions", "pi-factorio");
 const runRoot = (cwd, kind) => join(factorio(cwd), "runs", kind);
-const tools = "list_agents,list_subagent_instances,subagent,subagent_history,subagent_wait,workflow_run,workflow_status";
+const tools = "list_agents,list_subagent_instances,subagent,subagent_history,subagent_wait,workflow_run,workflow_resume,list_factorio_workflow_runs";
 const text = (content) => typeof content === "string" ? content : content.map((part) => part.text ?? "").join("\n");
 
 function modelReply(res, delta, finish_reason) {
@@ -322,6 +322,8 @@ test("ordinary subagents record in the launching workspace and keep continueFrom
   await assertChildTranscript(join(runRoot(a, "subagents"), id), "STANDALONE CHILD TASK", "STANDALONE CHILD RESULT", alternateCwd);
   await assert.rejects(readdir(runRoot(alternateCwd, "subagents")), { code: "ENOENT" });
   const resumed = launch(a, parentFile);
+  const history = await resumed.call("Inspect the completed standalone task", "subagent_history");
+  assert.equal(history.details.runs.find((entry) => entry.id === id)?.model, "fixture/fixture");
   const followup = await resumed.call("Continue recorded child", "subagent", { ...args, task: "CONTINUATION CHILD TASK", continueFrom: id });
   assert.equal(text(followup.content), "CONTINUATION CHILD RESULT");
   historyId(followup.details.historyId);
@@ -340,7 +342,7 @@ test("ordinary workflow runs and their child sessions are inspectable from a new
   historyId(id);
   await assertChildTranscript(join(runRoot(a, "workflows"), id), "WORKFLOW CHILD TASK", "WORKFLOW CHILD RESULT", a);
   const [inA, inB] = await Promise.all([
-    launch(a).call("Workflow history A", "workflow_status"), launch(b).call("Workflow history B", "workflow_status"),
+    launch(a).call("Workflow history A", "list_factorio_workflow_runs"), launch(b).call("Workflow history B", "list_factorio_workflow_runs"),
   ]);
   assert.ok(inA.details.runs.some((run) => run.runId === id && run.status === "completed"
     && run.directory === `.pi/extensions/pi-factorio/runs/workflows/${id}/`));
@@ -367,7 +369,7 @@ test("an interrupted ordinary workflow leaves a journal and child transcript", {
   await caller.stop("SIGKILL");
   await Promise.all([interrupted, released.promise]);
   const reopened = launch(a);
-  const status = await reopened.call("Find interrupted run", "workflow_status");
+  const status = await reopened.call("Find interrupted run", "list_factorio_workflow_runs");
   const [run] = status.details.runs;
   assert.equal(run.status, "interrupted");
   await assertChildTranscript(join(runRoot(a, "workflows"), run.runId), "INTERRUPTED CHILD TASK", undefined, a);
@@ -495,11 +497,11 @@ for (const activity of ["agent", "subagent"]) for (const named of [false, true])
     await caller.stop("SIGKILL");
     await Promise.all([interrupted, released.promise]);
     const reopened = launch(a, parentFile);
-    const { details: { runs: [run] } } = await reopened.call("Find crashed run", "workflow_status");
+    const { details: { runs: [run] } } = await reopened.call("Find crashed run", "list_factorio_workflow_runs");
     assert.equal(requests.filter((request) => request.task === task).length, 1);
     assert.ok(!requests.some(({ task }) => task === "WORKFLOW CHILD TASK"));
     await assertFile();
-    const result = await reopened.call("Resume interrupted retry", "workflow_run", { name: `fault-${activity}`, args, resumeId: run.runId });
+    const result = await reopened.call("Resume interrupted retry", "workflow_resume", { name: `fault-${activity}`, args, runId: run.runId });
     assert.equal(result.details.status, "completed", text(result.content));
     assert.equal(result.details.resumed, true);
     assert.match(text(result.content), /RETRIED AFTER (?:WRITE|INTERRUPTION)/);
@@ -540,9 +542,9 @@ for (const activity of ["agent", "subagent"]) for (const named of [false, true])
       assert.equal(starts(), boundary === "before-start" ? 0 : 1);
       assert.equal(nexts(), 0);
       const reopened = launch(a, parentFile);
-      const { details: { runs: [run] } } = await reopened.call("Find interrupted run", "workflow_status");
+      const { details: { runs: [run] } } = await reopened.call("Find interrupted run", "list_factorio_workflow_runs");
       if (boundary === "after-result") {
-        const changed = await reopened.call("Resume with different arguments", "workflow_run", { ...input, args: { ...args, next: false }, resumeId: run.runId });
+        const changed = await reopened.call("Resume with different arguments", "workflow_resume", { ...input, args: { ...args, next: false }, runId: run.runId });
         assert.match(text(changed.content), /source or arguments changed/i);
         assert.equal(starts(), 1);
         assert.equal(nexts(), 0);
@@ -550,8 +552,8 @@ for (const activity of ["agent", "subagent"]) for (const named of [false, true])
       if (boundary === "before-result") {
         await assertChildTranscript(join(runRoot(a, "workflows"), run.runId), args.task, "STANDALONE CHILD RESULT", a);
       }
-      const resume = { ...input, resumeId: run.runId };
-      const result = await reopened.call("Resume interrupted run", "workflow_run", resume);
+      const resume = { ...input, runId: run.runId };
+      const result = await reopened.call("Resume interrupted run", "workflow_resume", resume);
       assert.equal(result.details.status, "completed", text(result.content));
       assert.match(text(result.content), /STANDALONE CHILD RESULT/);
       assert.equal(nexts(), 1);
@@ -658,7 +660,7 @@ for (const named of [false, true]) {
       assert.equal(requests.length, 1, "crashing Bash never restarts or switches models");
       assert.equal(await readFile(join(a, "fixture-shell.txt"), "utf8"), "started\n");
       if (path !== "standalone") {
-        const { details: { runs: [run] } } = await caller.call("Read the failed workflow status", "workflow_status");
+        const { details: { runs: [run] } } = await caller.call("Read the failed workflow status", "list_factorio_workflow_runs");
         const entries = (await readFile(join(runRoot(a, "workflows"), run.runId, "journal.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
         if (path === "subagent") {
           assert.equal(entries.filter(({ kind }) => kind === "activity").length, 1);
@@ -736,7 +738,7 @@ test("an interrupted ordinary workflow does not block a new instruction to the s
   await workflow.stop("SIGKILL");
   await Promise.all([interrupted, released.promise]);
   const standalone = launch(a);
-  const status = await standalone.call("Find interrupted named run", "workflow_status");
+  const status = await standalone.call("Find interrupted named run", "list_factorio_workflow_runs");
   const [run] = status.details.runs;
   assert.equal(run.status, "interrupted");
   const followUp = await standalone.call("Give interrupted Bob a different instruction", "subagent", { agent: "worker", instance: "bob", task: "INSPECT WITHOUT EDITS" });

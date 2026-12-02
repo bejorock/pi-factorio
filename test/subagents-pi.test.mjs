@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-function stripHistory({ historyId, ...result }) {
+function stripHistory({ historyId, model, ...result }) {
   assert.match(historyId, /^[a-f0-9-]{36}$/);
   return result;
 }
@@ -27,6 +27,7 @@ function call(res, name, args, id = `call_${name}`) {
 }
 
 const scenarios = [
+  { name: "real Pi declares only the two-field chat launcher and runs a locked profile", basic: true },
   { name: "real parent and child Pi: native read and multi-question caller Ask", parallel: false },
   { name: "real parallel Pi children queue Ask and get only their own reply in input order", parallel: true },
   { name: "real Pi exposes ask_supervisor only to the granted child and resumes it under wait", supervised: true },
@@ -56,7 +57,7 @@ const scenarios = [
 ];
 
 for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async (t) => {
-  const { parallel, supervised, cancel, forkCwd, forkFailure, timedWait, truncated, toolDefaults, deadlineMs, childExtensions, ambientExtensions, nesting, childMcp, fallbackModel, afterTool, budgets, watchdog, callOverrides, modelCategory } = scenario;
+  const { parallel, supervised, cancel, forkCwd, forkFailure, timedWait, truncated, toolDefaults, deadlineMs, childExtensions, ambientExtensions, nesting, childMcp, fallbackModel, afterTool, budgets, watchdog, callOverrides, modelCategory, basic } = scenario;
   const closedDeadlineRequest = Promise.withResolvers();
   const toolCases = { fixture: ["grep", "ls"], empty: [], bare: [], listed: ["read"] };
   const releaseChild = Promise.withResolvers();
@@ -124,14 +125,33 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
         res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
         return;
       }
-      if (afterTool && child && model === "primary" && last.role === "tool") {
-        assert.match(textOf(last), /ROOT DIRECTORY/);
+      if (fallbackModel && child && model === "primary" && (!afterTool || last.role === "tool")) {
+        if (afterTool) assert.match(textOf(last), /ROOT DIRECTORY/);
         res.writeHead(401, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
         return;
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      if (nesting) {
+      if (basic) {
+        if (!child) {
+          assert.ok(!names.includes("subagent"));
+          const launcher = tools.find(({ function: { name } }) => name === "subagent_run").function.parameters;
+          assert.deepEqual(Object.keys(launcher.properties), ["agent", "task"]);
+          assert.deepEqual(launcher.required, ["agent", "task"]);
+          assert.equal(launcher.additionalProperties, false);
+          if (last.role === "tool") {
+            assert.equal(textOf(last), "READ FIXTURE");
+            answer(res, "PARENT FINISHED");
+          } else call(res, "subagent_run", { agent: "fixture", task: firstTask });
+        } else if (last.role !== "tool") {
+          assert.deepEqual(names, ["read"]);
+          assert.equal(textOf(last), firstTask);
+          call(res, "read", { path: "fixture.txt" });
+        } else {
+          assert.match(textOf(last), /ROOT DIRECTORY/);
+          answer(res, "READ FIXTURE");
+        }
+      } else if (nesting) {
         if (!child) {
           assert.ok(!names.includes("ask_supervisor"));
           if (last.role === "tool") {
@@ -489,7 +509,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   t.after(() => { server.closeAllConnections(); server.close(); firstDialog.resolve(); releaseChild.resolve(); });
   await once(server, "listening");
   await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { factoriofixture: {
-    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }, ...(afterTool ? [{ id: "primary" }] : []), ...(callOverrides ? [{ id: "override" }, { id: "missing" }] : []), ...(modelCategory ? [{ id: "tier" }, { id: "configured-default" }, { id: "pinned" }] : [])],
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }, ...(fallbackModel ? [{ id: "primary" }] : []), ...(callOverrides ? [{ id: "override" }, { id: "missing" }] : []), ...(modelCategory ? [{ id: "tier" }, { id: "configured-default" }, { id: "pinned" }] : [])],
   } } }));
   const mcpMarker = join(fixture, "mcp-started");
   if (nesting) {
@@ -556,7 +576,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       await writeFile(join(profileRoot, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Category fixture\nextensions: []\ntools: []\ndefaultContext: fresh\n${settings}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (fallbackModel) {
-    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Fallback fixture\nextensions: []\ntools: ${afterTool ? "[read]" : "[]"}\nmodel: factoriofixture/${afterTool ? "primary" : "missing"}\nfallbackModels: [factoriofixture/fixture]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Fallback fixture\nextensions: []\ntools: ${afterTool ? "[read]" : "[]"}\nmodel: factoriofixture/primary\nfallbackModels: [factoriofixture/fixture]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else if (budgets) {
     for (const [agent, config] of Object.entries({ fixture: 'toolBudget: { hard: 1, block: "*" }', turns: 'turnBudget: { maxTurns: 1, graceTurns: 1 }' })) {
       await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Budget fixture\ntools: [read]\ndefaultContext: fresh\ncompletionGuard: true\n${config}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
@@ -564,6 +584,8 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   } else if (watchdog) {
     const tools = ["retry", "stream", "hard"].includes(watchdog) ? "[]" : watchdog === "uncooperative" ? "[ask]" : "[bash]";
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Watchdog fixture\nextensions: []\ntools: ${tools}\n${watchdog === "uncooperative" ? "timeoutMs: 3500\n" : ""}defaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+  } else if (basic) {
+    await writeFile(join(profileRoot, "agents", "fixture.md"), "---\nname: fixture\ndescription: Locked reader\ntools: [read]\nallowOverride: false\nextensions: []\ndefaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n");
   } else if (deadlineMs) {
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Profile fixture\ntools: []\nsystemPromptMode: replace\ntimeoutMs: ${deadlineMs}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else {
@@ -582,8 +604,9 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   }`);
   const parent = spawn(process.execPath, [resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
     "--mode", "rpc", "--no-session", "--offline", "--approve", "--no-extensions", "--no-mcp", "--no-context-files",
-    "--no-skills", "--no-prompt-templates", "--no-themes", "--no-tools", "--tools",
-    supervised || timedWait ? "subagent,subagent_reply,subagent_wait,ask" : "subagent,ask,fixture_echo,read",
+    "--no-skills", "--no-prompt-templates", "--no-themes",
+    ...(basic ? ["--no-builtin-tools"] : ["--no-tools", "--tools", supervised || timedWait
+      ? "subagent,subagent_reply,subagent_wait,ask" : "subagent,ask,fixture_echo,read"]),
     "--model", "factoriofixture/fixture", "-e", resolve("src/index.ts"), "-e", helper], {
     cwd: fixture, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
       ...(watchdog && { FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS: "700", ...(watchdog === "hard" && { FACTORIO_SUBAGENT_GENERATION_HARD_TIMEOUT_MS: "1200" }), FACTORIO_SUBAGENT_SHELL_TIMEOUT_SECONDS: "1" }) }, stdio: ["pipe", "pipe", "pipe"],
@@ -636,9 +659,30 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   send({ type: "prompt", id: "test-run", message: "PARENT PRIVATE TASK" });
   await settled.promise;
   if (scriptError) throw scriptError;
-  assert.equal(seen, supervised || forkCwd || timedWait || truncated || toolDefaults || childExtensions || ambientExtensions || nesting || childMcp || fallbackModel || callOverrides || modelCategory || deadlineMs || budgets || watchdog ? 0 : 2, JSON.stringify({ stderr, capture, outcomes: records.filter((r) => r.type === "tool_execution_end") }));
+  assert.equal(seen, basic || supervised || forkCwd || timedWait || truncated || toolDefaults || childExtensions || ambientExtensions || nesting || childMcp || fallbackModel || callOverrides || modelCategory || deadlineMs || budgets || watchdog ? 0 : 2, JSON.stringify({ stderr, capture, outcomes: records.filter((r) => r.type === "tool_execution_end") }));
   const outcomes = records.filter((record) => record.type === "tool_execution_end");
-  if (nesting) {
+  if (!parallel && !supervised && scenario.parallel === false) {
+    const updates = records.filter(({ type, toolName }) => type === "tool_execution_update" && toolName === "subagent");
+    const labels = updates.flatMap(({ partialResult }) => partialResult?.details?.tasks?.map(({ progress }) => progress) ?? []);
+    let previous = -1;
+    for (const label of ["Starting", "Waiting for provider", "Generating response", "Running tool: read", "Waiting for human"]) {
+      const index = labels.indexOf(label, previous + 1);
+      assert.ok(index > previous, `Expected ${label} after ${previous} in ${JSON.stringify(labels)}`);
+      previous = index;
+    }
+    assert.doesNotMatch(JSON.stringify(updates.map(({ partialResult }) => partialResult)), /CHILD PRIVATE TASK|ROOT DIRECTORY|First parallel question/);
+    assert.equal(outcomes.find(({ toolName }) => toolName === "subagent").result.details.progress, undefined);
+  }
+  if (supervised && !parallel) {
+    assert.ok(records.some(({ type, toolName, partialResult }) => type === "tool_execution_update" && toolName === "subagent"
+      && partialResult?.details?.tasks?.[0]?.status === "waiting_for_supervisor"));
+  }
+  if (basic) {
+    assert.deepEqual(outcomes.map(({ toolName, isError }) => [toolName, isError]), [["subagent_run", false]]);
+    assert.equal(outcomes[0].result.content[0].text, "READ FIXTURE");
+    assert.equal(outcomes[0].result.details.model, "factoriofixture/fixture");
+    assert.ok(records.some((record) => record.type === "tool_execution_update" && record.partialResult?.details.tasks?.[0]?.model === "factoriofixture/fixture"), "live card receives the confirmed model");
+  } else if (nesting) {
     assert.equal(outcomes.find(({ toolName }) => toolName === "subagent").result.content[0].text, "CALLER COMPLETED");
     assert.deepEqual(outcomes.map(({ toolName }) => toolName), ["ask", "subagent"]);
     assert.equal(records.filter((record) => record.method === "select").length, 1);
@@ -651,7 +695,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   } else if (modelCategory) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
     assert.equal(outer.isError, false);
-    assert.deepEqual(outer.result.details.results.map(({ text }) => text), ["CHILD MODEL tier", "CHILD MODEL configured-default", "CHILD MODEL pinned"]);
+    assert.deepEqual(outer.result.details.results.map(({ text, model }) => [text, model]), ["tier", "configured-default", "pinned"].map((id) => [`CHILD MODEL ${id}`, `factoriofixture/${id}`]));
   } else if (fallbackModel) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
     if (afterTool) {
@@ -659,7 +703,8 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       assert.match(outer.result.content[0].text, /did not finish a model response/);
     } else {
       assert.match(outer.result.content[0].text, /FALLBACK CHILD COMPLETE/);
-      assert.equal(capture.filter(({ child }) => child).length, 1);
+      assert.equal(outer.result.details.model, "factoriofixture/fixture", "show the fallback that actually ran");
+      assert.equal(capture.filter(({ child }) => child).length, 2);
     }
   } else if (childMcp) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
@@ -719,7 +764,9 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     for (const toolCallId of ["call_subagent", "wait_short"]) {
       const event = outcomes.find((record) => record.toolCallId === toolCallId);
       assert.equal(event.isError, false);
-      assert.deepEqual(event.result.details, { runId: supervisorRunId, status: "wait_timed_out" });
+      assert.equal(event.result.details.runId, supervisorRunId);
+      assert.equal(event.result.details.status, "wait_timed_out");
+      assert.equal(event.result.details.tasks[0].agent, "fixture");
     }
     const nested = outcomes.filter(({ toolName }) => toolName === "ask");
     assert.equal(nested.length, 1);
@@ -737,7 +784,8 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     })));
     assert.equal(outcomes.filter(({ parentToolCallId }) => parentToolCallId === "call_subagent").length, 0);
   } else if (supervisedBatch) {
-    const notice = outcomes.find(({ toolName }) => toolName === "subagent").result.details;
+    const { tasks: progress, ...notice } = outcomes.find(({ toolName }) => toolName === "subagent").result.details;
+    for (const task of progress) assert.equal(task.model, task.status === "queued" ? undefined : "factoriofixture/fixture");
     assert.deepEqual(notice, { status: "waiting_for_supervisor", runId: supervisorRunId, questions: questionIds.map((questionId, taskIndex) => ({
       taskIndex, agent: "fixture", questionId, question: `Question ${taskIndex + 1}?`,
     })) });
@@ -758,7 +806,9 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       ]);
     }
   } else if (supervised) {
-    assert.deepEqual(outcomes.find(({ toolName }) => toolName === "subagent").result.details, {
+    const { tasks: progress, ...notice } = outcomes.find(({ toolName }) => toolName === "subagent").result.details;
+    assert.equal(progress[0].model, "factoriofixture/fixture");
+    assert.deepEqual(notice, {
       status: "waiting_for_supervisor", runId: supervisorRunId, questionId: supervisorQuestionId, question: "Keep the same format?", agent: "fixture",
     });
     assert.ok(outcomes.some(({ toolName, parentToolCallId, isError }) => toolName === "ask" && parentToolCallId === "call_subagent_wait" && !isError));

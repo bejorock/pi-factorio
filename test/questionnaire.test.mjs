@@ -5,6 +5,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import piFactorio from "../src/index.ts";
 
 const questions = [
@@ -56,12 +57,21 @@ test("Ask numbers its explicit choices and only submits a complete batch", async
   const { ask, press, render, history } = harness();
   const result = ask();
   assert.match(render(), /> 1\. Run\n {5}Check the change\n {2}2\. Skip/);
-  assert.match(render(), /Tests.*Note.*Submit/);
+  assert.match(render(), /Ask · 0\/2 answered/);
+  assert.match(render(), /\[1 Tests\].*2 Note.*Submit/);
   press("tab", "tab", "enter");
+  assert.match(render(), /Review answers/);
   assert.match(render(), /Answer every question/);
+  assert.doesNotMatch(render(), /Enter Submit/);
   assert.equal(history.length, 1);
-  press("tab", "down", "enter", "enter");
+  press("tab", "down", "enter");
+  assert.match(render(), /Ask · 1\/2 answered/);
+  assert.match(render(), /1 Tests ✓.*\[2 Note\]/);
+  press("enter");
+  assert.match(render(), /Ask · 2\/2 answered/);
   assert.match(render(), /Tests: Skip.*\n.*Note: Yes/);
+  assert.match(render(), /Enter Submit/);
+  assert.doesNotMatch(render(), /↑\/↓ Move/);
   press("enter");
   assert.deepEqual((await result).details, { answers: [answer(0, "Skip"), answer(1, "Yes")], cancelled: false });
   const [{ requestId }] = history.map(([, event]) => event);
@@ -83,6 +93,26 @@ test("Ask captures viewport keys for its scrollable Markdown preview", async () 
   assert.match(render(), /Preview \(1–10\/20\)/);
   press("esc");
   assert.equal((await result).details.cancelled, true);
+});
+
+test("Ask presentation keeps option rows and fits narrow terminals with wide text", async () => {
+  const { ask, ui, press, render } = harness();
+  const result = ask([{
+    question: "哪個選項？", header: "選項", options: [
+      { label: "Run ✅", description: "Read the complete description on narrow terminals", preview: "Short preview" },
+      { label: "Skip" },
+    ],
+  }]);
+  assert.match(render(), /Ask · Choose one/);
+  assert.match(render(), /Preview \(1–1\/1\)/);
+  assert.doesNotMatch(render(), /PgUp\/PgDn|Switch step/);
+  const narrow = ui.form.render(22);
+  assert.ok(narrow.every((line) => visibleWidth(line) <= 22), narrow.join("\n"));
+  assert.ok(narrow.includes("> 1. Run ✅"), narrow.join("\n"));
+  assert.ok(narrow.includes("  2. Skip"), narrow.join("\n"));
+  assert.ok(narrow.filter((line) => line.startsWith("     ")).length > 1, narrow.join("\n"));
+  press("down", "enter");
+  assert.deepEqual((await result).details.answers, [answer(0, "Skip")]);
 });
 
 test("Ask counts Unicode code points, rejects overflowing fields and never truncates routing labels", async () => {

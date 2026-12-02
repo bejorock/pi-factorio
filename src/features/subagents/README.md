@@ -1,6 +1,10 @@
 # Standalone subagents
 
-`list_agents` finds definitions; `subagent` runs one configured agent or a batch of up to eight tasks, with at most four live children at once. Each child starts a separate Pi session in the parent's working directory by default. It receives a task and agent definition, never the raw parent conversation. There is no workflow scheduler or general background job facility.
+`list_agents` finds definitions. For normal chat delegation, `subagent_run({ agent, task })` runs one profile as configured. Advanced `subagent` handles launch options and batches of up to eight tasks, with at most four live children at once. It stays callable by workflows and Pi codemode, but is not declared to the chat model by default. To expose it directly for a session, run `pi --tools +subagent`. Each child starts a separate Pi session in the parent's working directory by default.
+
+For direct terminal use, open `/subagents`, pick a profile, and enter a task. The command starts in fresh context and displays the result without a parent-model call. Press Esc to cancel. Profiles with `ask` or `ask_supervisor` require chat delegation because a Pi command cannot dispatch caller tools.
+
+The chat tool card shows each task’s live stage: Starting, Waiting for provider, Generating response (once Pi sees streamed output), Running tool, Waiting for human or supervisor, and recovery or cleanup when applicable. The stage is replaced by the final status; live updates contain no streamed text or tool arguments. The card also shows the `provider/model` confirmed by child Pi, per task for a parallel batch. If a fallback takes over, the card updates to that model. A task that never reaches model selection may not show a model. Open **`/subagent-runs`** to inspect live standalone tasks in this Pi and up to 20 recent standalone history entries in the workspace. Use ↑/↓ to select, Enter for status, model and IDs, **`T`** for the child transcript, R to refresh workspace history, and Esc to go back or close. Older records may not have a model. The list and details remain metadata-only; the separate transcript viewer is read-only and does not control the child or expose workflow-owned children. Use `/workflow-runs` for workflows.
 
 ## Define an agent
 
@@ -119,7 +123,7 @@ Transcripts retain prompts and tool outputs; the history tool only shows metadat
 
 ## Reuse a named instance
 
-Run `/subagent-instances` in Pi to browse saved conversations in the current trusted workspace, or ask the main agent to call `list_subagent_instances({})`. Both list the instance name, bound profile, and child working directory for standalone and workflow sessions. They don't open transcripts, start children, or check whether a session is idle or can be reopened. `list_agents({})` lists profiles, not conversations.
+Run `/subagent-instances` in Pi to browse saved conversations in the current trusted workspace, or ask the main agent to call `list_subagent_instances({})`. Both list the instance name, bound profile, and child working directory for standalone and workflow sessions. The list and model tool show only metadata. In the terminal press **`T`** on a named instance to open the saved conversation read-only. Browsing doesn't start children or check whether a session is idle or can be reopened. `list_agents({})` lists profiles, not conversations.
 
 Call `subagent({ agent: "worker", instance: "bob", task: "Review the parser changes" })`, then use the same `agent` and `instance` for Bob's next task. Factorio opens Bob's existing **Pi session** in a new process. Nothing runs between calls. `context: "fork"` (or the profile default) only applies when Bob first gets a session; later calls do not inject caller context again.
 

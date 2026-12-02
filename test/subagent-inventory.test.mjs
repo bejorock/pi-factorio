@@ -67,6 +67,38 @@ test("command and tool use the same pages and selecting a row only displays it",
   assert.deepEqual(pages[0].slice(0, 50), first.content[0].text.split("\n").slice(0, 50));
   assert.deepEqual(pages[1], [`agent-50 · worker · ${cwd}`, "Close"]);
   assert.deepEqual(notices, [[`agent-50 · worker · ${cwd}`, "info"]]);
+  await seed("agent-50", { session: '{"type":"session"}\n{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"NAMED CONVERSATION"}}\n' });
+  let panel;
+  const live = command.handler("", { cwd, mode: "tui", hasUI: true, isProjectTrusted: () => true, ui: {
+    notify: (...args) => assert.fail(args.join(" ")),
+    custom: (factory, options) => new Promise((done) => {
+      assert.equal(options.overlay, true);
+      assert.equal(options.overlayOptions.anchor, "center");
+      const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
+      const previous = panel;
+      const next = factory({ terminal: { rows: 35 }, requestRender() {} }, theme, {
+        matches: (input, binding) => ({ confirm: "\r", cancel: "\x1b" })[binding.split(".").at(-1)] === input,
+      }, () => { next.dispose?.(); if (panel === next) panel = previous; done(); });
+      panel = next;
+    }),
+  } });
+  const screen = () => panel.render(72).join("\n");
+  assert.match(screen(), /Named subagents · Page 1[\s\S]*agent-00/);
+  panel.handleInput("\x1b[C");
+  assert.match(screen(), /Named subagents · Page 2[\s\S]*agent-50/);
+  panel.handleInput("\r");
+  assert.match(screen(), /Details[\s\S]*Profile · worker/);
+  assert.ok(screen().includes(cwd));
+  assert.doesNotMatch(screen(), /NAMED CONVERSATION/);
+  panel.handleInput("t");
+  assert.match(screen(), /Transcript · agent-50[\s\S]*NAMED CONVERSATION/);
+  panel.handleInput("\x1b");
+  assert.match(screen(), /Details[\s\S]*Profile · worker/);
+  panel.handleInput("\x1b[D");
+  panel.handleInput("\x1b[D");
+  assert.match(screen(), /Page 1/);
+  panel.handleInput("\x1b");
+  await live;
   await command.handler("", { cwd, hasUI: true, isProjectTrusted: () => false, ui: {
     select: () => assert.fail("untrusted inventory must not open"),
     notify: (text, level) => { assert.match(text, /trusted workspace/); assert.equal(level, "warning"); },

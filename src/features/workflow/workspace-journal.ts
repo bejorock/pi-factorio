@@ -18,8 +18,8 @@ export function workflowRunDirectory(cwd: string, id: string, create: boolean): 
   return directory;
 }
 
-export function workflowRecording(directory: string) {
-  return childRecording(directory).child!();
+export function workflowRecording(directory: string, key?: string) {
+  return childRecording(directory).child!(key);
 }
 
 export function appendWorkspaceRecord(directory: string, entry: object) {

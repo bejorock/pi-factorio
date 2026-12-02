@@ -12,7 +12,9 @@ Delegate only when the user requests it. Use `/factorio-status` to check whether
 
 1. Call `list_agents({})` to find configured agent names, their grants, and any invalid definitions. Don't assume `reviewer` or any other name exists: Factorio bundles no agent profiles.
 2. Give each child a self-contained task and a clear deliverable. Use `context: "fresh"` to avoid sharing a conversation summary; choose `fork` only when a bounded summary helps and sharing it is appropriate. Without a call setting, Factorio uses the profile's `defaultContext` or defaults to `fork`. `cwd` sets the child's working directory, not a filesystem boundary.
-3. Call `subagent({ agent, task, context?, cwd?, overrides? })` for one task. For independent work, use `subagent({ tasks: [...] })` with up to eight entries and at most four live children. Put `context`, `cwd`, and `overrides` on each entry. Results are returned in input order. If one job needs another's output, await the first job before starting the next.
+3. For normal chat delegation, call **`subagent_run({ agent, task })`**. It accepts exactly those two fields and runs the configured profile unchanged. A human can also use **`/subagents`** to choose a profile and enter a fresh task without a parent-model tool call. For an explicit batch, override, named instance, or continuation, use advanced `subagent` via Pi codemode or explicitly activate it. If a job depends on another job's output, await the first job before starting the next.
+
+An advanced batch can have up to eight entries and at most four live children, with results in input order. Put `context`, `cwd`, and `overrides` on each entry. Example arguments for advanced `subagent`:
 
 ```js
 subagent({
@@ -34,6 +36,7 @@ Optional `overrides` replaces supported profile settings for one call, including
 - Put `timeoutMs` on the top-level `subagent` call or on `subagent_wait` to give up waiting without killing a child. On `wait_timed_out`, the run did not stop. Rejoin it with `subagent_wait({ runId })`. Use `subagent_wait({ status: true })` to find the open run, or `{ runId, cancel: true }` to stop it. Don't start duplicates or repeatedly poll a child waiting for a parent tool.
 - Failed, cancelled, and unknown are different outcomes. Don't retry an unknown result until you've checked for effects. A timed wait is not a hard task deadline, and a live run cannot reattach across Pi restarts.
 - Find existing named sessions with `list_subagent_instances({})`, or show the user `/subagent-instances`. These list standalone and workflow sessions in the workspace, not profiles or past runs. Use `instance: "bob"` only when the user asks to keep or reuse that conversation. A name keeps its conversation, not a running process. Same-name jobs queue; ordinary jobs and other names can run in parallel. See [named instances](references/calls.md#named-instances) before handling a stalled or interrupted instance.
+- `/subagent-runs` is the human terminal panel for live standalone tasks and recent workspace history, including the confirmed model when known. It is read-only; use `subagent_wait` for an explicit control request. Workflow-owned runs are separate.
 - Every launched child records a private Pi transcript in the workspace. `subagent_history({})` lists recent standalone children and storage directories; `subagent({ agent, task: newTask, continueFrom: historyId })` continues one eligible transcript in a new process, with matching effective settings and cwd and no new fork. It does not rerun the original task. Transcripts can retain prompts and tool outputs and are not automatically pruned. See [recording and continuation](references/calls.md#retention-continuation-and-failures).
 
 ## Configure agents and advanced behavior

@@ -1,10 +1,11 @@
-import { generateSummary, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { generateSummary, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const maxInput = 16_000;
 const maxRecent = 64;
 const maxMessage = 4_000;
 const maxSummary = 8_000;
 const timeoutMs = 30_000;
+type ForkContext = Pick<ExtensionContext, "sessionManager" | "model" | "modelRegistry">;
 
 function textOf(content: string | Array<{ type: string; text?: string }>, limit: number): string {
   if (typeof content === "string") return content.slice(0, limit).trim();
@@ -18,7 +19,7 @@ function textOf(content: string | Array<{ type: string; text?: string }>, limit:
 }
 
 /** Memoize one optional handoff per caller operation. A failed summary is fresh context. */
-export function createForkHandoff(ctx: ExtensionToolContext, signal: AbortSignal): () => Promise<string | undefined> {
+export function createForkHandoff(ctx: ForkContext, signal: AbortSignal): () => Promise<string | undefined> {
   let summary: Promise<string | undefined> | undefined;
   return () => summary ??= summarizeParentContext(ctx, signal).catch(() => {
     signal.throwIfAborted();
@@ -27,7 +28,7 @@ export function createForkHandoff(ctx: ExtensionToolContext, signal: AbortSignal
 }
 
 /** Summarize only projected conversation text, never raw history or nested tool data. */
-export async function summarizeParentContext(ctx: ExtensionToolContext, signal: AbortSignal): Promise<string | undefined> {
+export async function summarizeParentContext(ctx: ForkContext, signal: AbortSignal): Promise<string | undefined> {
   signal.throwIfAborted();
   const { messages } = ctx.sessionManager.buildSessionProjection();
   const previous = messages.findLast((message) => message.role === "compactionSummary");

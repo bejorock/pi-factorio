@@ -282,7 +282,7 @@ export interface JournalRun {
   readonly capturesAgentInputs: boolean;
   readonly recordedAgents: readonly AgentRecord[];
   readonly priorAgentViews: readonly WorkflowAgentView[];
-  recording(): Recording | undefined;
+  recording(agentKey?: string): Recording | undefined;
   openState(): Promise<WorkflowState>;
   commitAgent(record: AgentRecord): undefined;
   beforeNewAgent(): void;
@@ -716,10 +716,10 @@ function buildJournal(
   const describe = (request: ActivityRequest) => `${displayLine(request.name)} #${request.sequence}${request.phase ? ` in phase ${displayLine(request.phase)}` : ""}`;
   return {
     id, resumed: Boolean(previous), recoverable: replayable, capturesAgentInputs: agentReplay, release, recordedAgents, priorAgentViews: previous ? projectAgents(previous.agents, undefined) : [],
-    recording: () => {
+    recording: (agentKey) => {
       // Legacy interrupted journals still put new children in the workspace.
       childDirectory ??= ctx.cwd && workflowRunDirectory(ctx.cwd, id, true);
-      return childDirectory ? workflowRecording(childDirectory) : undefined;
+      return childDirectory ? workflowRecording(childDirectory, agentKey) : undefined;
     },
     openState() {
       if (!stateEnabled || !sessionFile || !replayable) return Promise.reject(new Error("Workflow state requires opt-in recovery in a saved Pi session."));

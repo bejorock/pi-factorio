@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { Key, Markdown, matchesKey, truncateToWidth, wrapTextWithAnsi, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { Key, Markdown, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { inlineRail, panelKeys } from "../../core/panel-style.ts";
 import type { Answer, Question } from "./questions.ts";
 
 type Card = { open(): void; close(): Promise<void> };
@@ -81,24 +82,40 @@ export async function showForm(
         },
         render(width: number) {
           const w = Math.max(1, width);
-          const border = theme.fg("accent", "─".repeat(w));
-          const lines = [border];
+          const multi = questions.length > 1;
+          const question = questions[tab];
+          const caption = multi ? `Ask · ${selected.size}/${questions.length} answered` : "Ask · Choose one";
+          const progress = multi ? questions.map((_, i) => selected.has(i) ? "●" : i === tab ? "◉" : "○").join(" ") : "";
+          const lines = [inlineRail(theme, w, caption.length + 4 <= w ? caption : "Ask", progress)];
           const row = (text: string) => lines.push(...wrapTextWithAnsi(text, w));
-          if (questions.length > 1) {
-            row(` ← ${questions.map((q, i) => `${selected.has(i) ? "■" : "□"} ${q.header}${i === tab ? " •" : ""}`).join("   ")}   ✓ Submit →`);
+          if (multi) {
+            const tabs = [...questions.map((q, i) => ({ label: `${i + 1} ${q.header}${selected.has(i) ? " ✓" : ""}`, ready: selected.has(i) })),
+              { label: "Submit", ready: canSubmit() }];
+            row(` ${tabs.map(({ label, ready }, i) => i === tab
+              ? theme.fg("accent", theme.bold(`[${label}]`))
+              : theme.fg(ready ? "success" : "muted", label)).join("   ")}`);
             lines.push("");
           }
-          const question = questions[tab];
           if (!question) {
-            row(theme.fg("accent", " Ready to submit"));
-            questions.forEach((q, i) => row(` ${q.header}: ${selected.get(i)?.answer ?? "(unanswered)"}`));
-            row(canSubmit() ? " Press Enter to submit" : " Answer every question before submitting.");
+            row(theme.fg("accent", theme.bold(" Review answers")));
+            questions.forEach((q, i) => {
+              const answer = selected.get(i);
+              row(` ${theme.fg("muted", `${q.header}:`)} ${answer?.answer ?? theme.fg("warning", "(unanswered)")}`);
+            });
+            if (!canSubmit()) row(theme.fg("warning", " Answer every question before submitting."));
           } else {
-            row(` ${question.question}`);
+            row(theme.bold(` ${question.question}`));
             lines.push("");
             question.options.forEach((option, i) => {
+              // Keep the native terminal/Moshi numbered rows unchanged, including their indentation.
               row(`${i === cursor ? "> " : "  "}${i + 1}. ${option.label}`);
-              if (option.description) row(`     ${option.description}`);
+              if (option.description) {
+                if (w > 7) {
+                  for (const line of wrapTextWithAnsi(option.description, w - 5)) {
+                    lines.push(theme.fg("muted", `     ${line}`));
+                  }
+                } else row(theme.fg("muted", `     ${option.description}`));
+              }
             });
             const preview = question.options[cursor].preview;
             if (preview !== previewText) {
@@ -106,19 +123,33 @@ export async function showForm(
               const safe = preview && stripVTControlCharacters(preview).replace(/[\p{Cc}]/gu, (ch) => ch === "\n" || ch === "\r" || ch === "\t" ? ch : "");
               markdown = safe ? new Markdown(safe, 0, 0, markdownTheme) : undefined;
             }
-            const rendered = markdown?.render(w);
+            const rail = w >= 18 ? theme.fg("borderMuted", " │ ") : "";
+            const rendered = markdown?.render(w - (rail ? 3 : 0));
             if (rendered?.length) {
               const rows = Math.max(2, Math.min(10, Math.floor(tui.terminal.rows / 3)));
               previewOffset = Math.min(previewOffset, Math.max(0, rendered.length - rows));
               const end = Math.min(rendered.length, previewOffset + rows);
               lines.push("");
-              row(theme.fg("muted", ` Preview (${previewOffset + 1}–${end}/${rendered.length}) · PgUp/PgDn`));
-              lines.push(...rendered.slice(previewOffset, end));
+              row(`${theme.fg("accent", ` Preview (${previewOffset + 1}–${end}/${rendered.length})`)}${rendered.length > rows ? theme.fg("muted", " · PgUp/PgDn scroll") : ""}`);
+              lines.push(...rendered.slice(previewOffset, end).map((line) => rail + line));
             }
           }
           lines.push("");
-          row(questions.length > 1 ? " Tab/←→ navigate • ↑↓ select • Enter confirm • Esc cancel" : " ↑↓ navigate • Enter select • Esc cancel");
-          lines.push(border);
+          const hints = question
+            ? ["↑/↓ Move", multi ? "Enter Confirm" : "Enter Select"]
+            : canSubmit() ? ["Enter Submit"] : [];
+          if (multi) hints.push(w < 58 ? "Tab Switch" : "Tab/←/→ Switch step");
+          hints.push("Esc Cancel");
+          let hintLine = "";
+          for (const hint of hints) {
+            const joined = hintLine ? `${hintLine} · ${hint}` : hint;
+            if (hintLine && visibleWidth(joined) + 1 > w) {
+              row(" " + panelKeys(theme, hintLine));
+              hintLine = hint;
+            } else hintLine = joined;
+          }
+          row(" " + panelKeys(theme, hintLine));
+          lines.push(inlineRail(theme, w));
           const rendered = lines.map((line) => truncateToWidth(line, w));
           if (card && !publish && !finished) publish = setTimeout(() => { if (!finished) card.open(); }, 100);
           return rendered;

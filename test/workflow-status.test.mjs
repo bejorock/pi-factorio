@@ -4,15 +4,18 @@ import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { registerWorkflowStatus } from "../src/features/workflow/status.ts";
 
-function fixture() {
-  let tool, shutdown;
-  registerWorkflowStatus({ registerTool: (definition) => { tool = definition; }, on: (_event, handler) => { shutdown = handler; } });
-  assert.equal(tool.exposure, "model-only");
+function fixture(draftId) {
+  let shutdown;
+  const tools = new Map();
+  registerWorkflowStatus({ registerTool: (definition) => { tools.set(definition.name, definition); }, on: (_event, handler) => { shutdown = handler; } }, () => draftId);
+  const tool = tools.get("factorio_workflow_status");
+  const agentTool = tools.get("factorio_workflow_agent_status");
+  assert.ok([...tools.values()].every((definition) => definition.exposure === "model-only"));
   const sessionManager = SessionManager.inMemory();
-  const call = (input = {}, signal) => tool.execute("status", input, signal, undefined, { sessionManager });
+  const call = (input = {}, signal) => (input.agentKey ? agentTool : input.runId ? tool : tools.get("list_factorio_workflow_runs")).execute("status", input, signal, undefined, { sessionManager });
   const append = (id, data, type = "factorio.workflow.v1") => sessionManager.appendCustomEntry(type, { id, session: sessionManager.getSessionId(), at: Date.now(), ...data });
   const start = (name, type) => { const id = randomUUID(); append(id, { kind: "start", name }, type); return id; };
-  return { sessionManager, call, append, start, shutdown };
+  return { sessionManager, call, append, start, shutdown, tool, agentTool };
 }
 
 test("status returns only recent workflow metadata from the current branch and never writes", async () => {
@@ -39,6 +42,22 @@ test("status returns only recent workflow metadata from the current branch and n
   assert.deepEqual(sessionManager.getEntries(), before);
 });
 
+test("the status schema and error explain how to recover from passing a draft ID", async () => {
+  const draftId = randomUUID();
+  const { call, start, tool, agentTool } = fixture(draftId);
+  const runId = start("Inline execution");
+  assert.match(tool.parameters.properties.runId.description, /Never use a draft ID/);
+  assert.deepEqual(tool.parameters.required, ["runId"]);
+  assert.deepEqual(agentTool.parameters.required, ["runId", "agentKey"]);
+  assert.match(agentTool.parameters.properties.agentKey.description, /not a profile name/);
+  const wrong = await call({ runId: draftId });
+  assert.equal(wrong.isError, true);
+  assert.match(wrong.content[0].text, /Draft ID, used only by workflow_save.*list_factorio_workflow_runs/);
+  const [recent] = (await call()).details.runs;
+  assert.equal(recent.runId, runId);
+  assert.equal((await call({ runId: recent.runId })).details.run.runId, runId);
+});
+
 test("status bounds listings, distinguishes unknown, and reports invalid or stopped requests", async () => {
   const { call, append, start, shutdown } = fixture();
   const old = start("Old");
@@ -58,7 +77,6 @@ test("status bounds listings, distinguishes unknown, and reports invalid or stop
   const agent = await call({ runId, agentKey: "unknown" });
   assert.equal(agent.details.agent.status, "unknown");
   assert.equal((await call({ runId: old })).isError, true);
-  assert.equal((await call({ agentKey: "unknown" })).isError, true);
   assert.equal((await call({ runId, agentKey: "missing" })).isError, true);
   assert.equal((await call({}, AbortSignal.abort())).isError, true);
   shutdown();

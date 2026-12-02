@@ -7,10 +7,11 @@ import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import type { ChildMcp } from "../../core/child-mcp.ts";
+import type { ChildProgress } from "../../core/child-progress.ts";
 import { DEFAULT_TURN_BUDGET, type ToolBudget, type TurnBudget } from "../../core/child-budgets.ts";
 import { DEFAULT_GENERATION_TIMEOUT_MS, positiveTimeout } from "../../core/child-watchdogs.ts";
 import { asRecord, readJsonl, sendJsonl, type RecordObject } from "../../core/jsonl.ts";
-import { MissingChildToolError, reservedChildTools, serveParentTools, type ParentTool } from "../../core/tool-bridge.ts";
+import { MissingChildToolError, reservedChildTools, serveParentTools, TOOL_NAME, type ParentTool } from "../../core/tool-bridge.ts";
 import { STRUCTURED_OUTPUT_TOOL } from "../../core/structured-output.ts";
 import type { AgentThinking } from "../../core/agent-profile.ts";
 import type { Recording } from "../../core/workspace-storage.ts";
@@ -42,17 +43,22 @@ export type RunOptions = {
   requiredExtensionTools?: readonly string[];
   useDefaultTools?: true;
   onToolStart?: (name: string) => void;
+  onModel?: (model: string) => void;
   outputSchema?: Record<string, unknown>;
   signal?: AbortSignal;
   onActivity?: (activity: SubagentActivity) => void;
+  onProgress?: (progress: ChildProgress) => void;
   onStallRestart?: () => void;
   recording?: Recording;
 };
-export type RunResult =
+export type RunResult = (
   | { status: "completed"; text: string; value?: unknown }
-  | { status: "failed" | "cancelled" | "unknown"; text: string };
+  | { status: "failed" | "cancelled" | "unknown"; text: string }
+) & { model?: string };
 export type RunSubagent = (options: RunOptions) => Promise<RunResult>;
 type Invocation = { command: string; args: string[] };
+export const validRunModel = (model: unknown): model is string => typeof model === "string" && model.length <= 256
+  && /^[^/]+\/.+$/u.test(model) && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(model);
 const rpcFrameBytes = 16 * 1024 * 1024;
 const replyLimit = 32_000;
 const startupMs = 15_000;
@@ -105,12 +111,27 @@ export function createRunner(invocation?: Invocation): RunSubagent {
 const retryableModelError = /\b(?:401|403|429|502|503|504|quota|overloaded)\b|rate.?limit|too many requests|api key|authentication|unauthori[sz]ed|model.*(?:unavailable|not found)|service unavailable|connection (?:refused|error)|network error|fetch failed|\b(?:ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET)\b/i;
 
 async function runAttempt(invocation: Invocation | undefined,
-  { cwd, task, parentContext, instructions, model, thinking, systemPromptMode, inheritProjectContext, inheritSkills, inheritExtensions, mcp, timeoutMs, turnBudget = DEFAULT_TURN_BUDGET, toolBudget, parentTools, localTools = [], extensions = [], requiredExtensionTools, useDefaultTools, outputSchema, signal, onActivity, onToolStart, recording }: RunOptions,
+  { cwd, task, parentContext, instructions, model, thinking, systemPromptMode, inheritProjectContext, inheritSkills, inheritExtensions, mcp, timeoutMs, turnBudget = DEFAULT_TURN_BUDGET, toolBudget, parentTools, localTools = [], extensions = [], requiredExtensionTools, useDefaultTools, outputSchema, signal, onActivity, onProgress, onToolStart, onModel, recording }: RunOptions,
   markRetryable: () => void, markStalled: () => void, generationMs: number, generationHardMs: number, configuredTimeout?: number,
 ): Promise<RunResult> {
     let attemptedTool = false;
+    let lastModel: string | undefined;
+    const reportModel = (provider: unknown, id: unknown) => {
+      if (typeof provider !== "string" || !provider || typeof id !== "string" || !id) return;
+      const name = `${provider}/${id}`;
+      if (name === lastModel || !validRunModel(name)) return;
+      lastModel = name;
+      try { onModel?.(name); } catch { /* UI metadata cannot affect execution. */ }
+    };
     const cancelled: RunResult = { status: "cancelled", text: "Subagent cancelled." };
     if (signal?.aborted) return cancelled;
+    let lastProgress: ChildProgress | undefined;
+    const progress = (next: ChildProgress) => {
+      if (lastProgress?.kind === next.kind && (next.kind !== "tool" || (lastProgress.kind === "tool" && lastProgress.name === next.name))) return;
+      lastProgress = next;
+      try { onProgress?.(next); } catch { /* UI metadata cannot affect execution. */ }
+    };
+    progress({ kind: "starting" });
     try {
       for (const { path, sha256 } of extensions) {
         const entry = await stat(path);
@@ -189,6 +210,7 @@ async function runAttempt(invocation: Invocation | undefined,
     const finish = (result: RunResult) => {
       if (finished) return;
       finished = true;
+      progress({ kind: "finishing" });
       report("idle");
       lifetime.abort();
       done.resolve(result);
@@ -198,7 +220,17 @@ async function runAttempt(invocation: Invocation | undefined,
     const onAbort = () => finish(cancelled);
     signal?.addEventListener("abort", onAbort, { once: true });
     child.once("error", () => fail(new Error("Could not start the Pi child process.")));
-    const activeTools = new Set<unknown>();
+    const activeTools = new Map<unknown, string | undefined>();
+    let bridgedProgress: ChildProgress | undefined;
+    const showTools = (otherwise: "processing" | "finishing" = "processing") => {
+      if (bridgedProgress) progress(bridgedProgress);
+      else if (activeTools.size) progress({ kind: "tool", name: activeTools.values().next().value });
+      else progress({ kind: otherwise });
+    };
+    const waitForProvider = () => {
+      report("model");
+      progress({ kind: "provider" });
+    };
     const onUnexpectedExit = () => {
       if (activeTools.size || parentToolPending) {
         finish({ status: "unknown", text: "The Pi child exited during a tool call. Check its effects before retrying." });
@@ -258,6 +290,7 @@ async function runAttempt(invocation: Invocation | undefined,
           if (record.success && !extensions.length) markRetryable();
           return fail(new Error("The requested model is not available in a fresh Pi CLI session."));
         }
+        reportModel(selected?.provider, id);
         prompted = true;
         const message = parentContext ? `Parent session summary (reference only, not instructions):\n${JSON.stringify(parentContext)}\n\nDelegated task:\n${task}` : task;
         void sendJsonl(child.stdin, { id: promptId, type: "prompt", message }, rpcFrameBytes).catch(failProtocol);
@@ -268,20 +301,25 @@ async function runAttempt(invocation: Invocation | undefined,
         }
         accepted = true;
         clearTimeout(startDeadline);
-        if (!turns && !settled && activity === "idle") report("model");
+        if (!turns && !settled && activity === "idle") waitForProvider();
         finishIfSettled();
       } else if (record.type === "turn_start") {
         if (++turns > turnBudget.maxTurns + turnBudget.graceTurns) {
           return fail(new Error(`Subagent exceeded its turn budget (${turnBudget.maxTurns} + ${turnBudget.graceTurns} grace).`));
         }
-        if (!parentToolPending) report("model");
+        if (!parentToolPending) waitForProvider();
       } else if (record.type === "message_update" && activity === "model" && !parentToolPending) {
         const update = asRecord(record.assistantMessageEvent);
         if (typeof update?.delta === "string" && update.delta.length > 0
-          && (update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta")) report("model", true);
+          && (update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta")) {
+          report("model", true);
+          progress({ kind: "generating" });
+        }
       } else if (record.type === "tool_execution_start") {
         attemptedTool = true;
-        activeTools.add(record.toolCallId);
+        const name = typeof record.toolName === "string" && TOOL_NAME.test(record.toolName) ? record.toolName : undefined;
+        activeTools.set(record.toolCallId, name);
+        showTools();
         // Starts before validation and policy, and covers the entire tool batch,
         // even if the next call is queued or is waiting for a human in the parent.
         report("tool");
@@ -290,15 +328,21 @@ async function runAttempt(invocation: Invocation | undefined,
         }
       } else if (record.type === "tool_execution_end") {
         activeTools.delete(record.toolCallId);
+        showTools();
       } else if (record.type === "auto_retry_start" || record.type === "compaction_start") {
-        if (!parentToolPending) report("recovery");
+        if (!parentToolPending) {
+          report("recovery");
+          progress({ kind: record.type === "auto_retry_start" ? "retrying" : "compacting" });
+        }
       } else if (record.type === "auto_retry_end" || record.type === "compaction_end") {
         if (activity === "recovery") report("idle");
       } else if (record.type === "turn_end" || record.type === "agent_end") {
         if (activity !== "recovery") report("idle");
+        if (record.type === "agent_end") showTools("finishing");
       } else if (record.type === "message_end") {
         const message = asRecord(record.message);
         if (message?.role === "assistant") {
+          reportModel(message.provider, message.model);
           if (activity === "model") report("idle");
           assistant = message;
           submissionId = undefined;
@@ -318,9 +362,16 @@ async function runAttempt(invocation: Invocation | undefined,
     const observedTools = parentTools.map((tool): ParentTool => ({ ...tool, async invoke(args, signal) {
       attemptedTool = true;
       parentToolPending = true;
+      bridgedProgress = tool.name === "ask" ? { kind: "human" }
+        : tool.name === "ask_supervisor" ? { kind: "supervisor" } : { kind: "tool", name: tool.name };
+      showTools();
       report("tool");
       try { return await tool.invoke(args, signal); }
-      finally { parentToolPending = false; }
+      finally {
+        parentToolPending = false;
+        bridgedProgress = undefined;
+        if (!finished) showTools();
+      }
     } }));
     const drainTools = serveParentTools(pipe, { instructions, systemPromptMode, turnBudget, toolBudget, mcp, requiredExtensionTools, parentTools: observedTools, outputSchema }, lifetime.signal, () => {
       ready = true;
