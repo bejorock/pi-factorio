@@ -16,10 +16,11 @@ function handle(data, res) {
   const messages = data.messages ?? [];
   const afterAsk = messages.at(-1)?.role === "tool";
   if (afterAsk) assert.match(JSON.stringify(messages.at(-1)), /Color: Blue/);
-  const ask = { questions: [{ question: "Choose one color", header: "Color", options: [{ label: "Red" }, { label: "Blue" }] }] };
+  assert.deepEqual(data.tools.map(({ function: { name } }) => name), ["questionnaire"]);
+  const input = { questions: [{ id: "color", label: "Color", prompt: "Choose one color", options: [{ label: "Red" }, { label: "Blue" }] }] };
   const frames = afterAsk
     ? [[{ role: "assistant", content: "AGENT CONTINUED WITH BLUE" }, "stop"]]
-    : [[{ role: "assistant", tool_calls: [{ index: 0, id: "ask-fixture", type: "function", function: { name: "ask", arguments: JSON.stringify(ask) } }] }, null], [{}, "tool_calls"]];
+    : [[{ role: "assistant", tool_calls: [{ index: 0, id: "ask-fixture", type: "function", function: { name: "questionnaire", arguments: JSON.stringify(input) } }] }, null], [{}, "tool_calls"]];
   res.writeHead(200, { "Content-Type": "text/event-stream" });
   for (const [delta, finish_reason] of frames) res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
   res.end("data: [DONE]\n\n");
@@ -65,7 +66,7 @@ test("real Pi RPC closes the correlated picker, ignores a late native reply, and
   function launch() {
     const child = spawn(process.execPath, [repo("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
       "--mode", "rpc", "--session", sessionFile, "--offline", "--no-approve", "--no-extensions", "--no-mcp", "--no-context-files",
-      "--no-skills", "--no-prompt-templates", "--no-themes", "--no-tools", "--tools", "ask", "--model", "adapterfixture/fixture",
+      "--no-skills", "--no-prompt-templates", "--no-themes", "--no-tools", "--tools", "questionnaire", "--model", "adapterfixture/fixture",
       "-e", repo("src/index.ts"), "-e", adapter], {
       cwd: tmp, env: { ...process.env, PI_CODING_AGENT_DIR: config, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
       stdio: ["pipe", "pipe", "pipe"],

@@ -9,13 +9,13 @@ import { registerAsk } from "../src/features/ask/index.ts";
 import { registerAskIntegration } from "../src/features/ask/integration.ts";
 
 const questions = [
-  { question: "Which color?", header: "Color", options: [{ label: "Red", preview: "Private preview" }, { label: "Blue" }] },
-  { question: "Keep a copy?", header: "Copy", options: [{ label: "Yes" }, { label: "No" }] },
+  { id: "color", label: "Color", prompt: "Which color?", options: [{ label: "Red", description: "Warm color", preview: "Private preview" }, { label: "Blue" }] },
+  { id: "copy", label: "Copy", prompt: "Keep a copy?", options: [{ label: "Yes" }, { label: "No" }] },
 ];
 const prefix = "factorio:ask:adapter:fixture:";
 const receipt = (requestId, submissionId) => ({ version: 1, requestId, submissionId });
 const decision = (choices) => ({ cancelled: false, answers: choices.map((answer, questionIndex) => ({ questionIndex, kind: "option", answer })) });
-const theme = { fg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
+const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
 
 async function harness(t, file, { mode = "tui", enabled = true, loaded = true, duplicate = false, sessionId = "fixture" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "factorio-ask-config-"));
@@ -86,7 +86,10 @@ test("opt-in adapter accepts a full batch once, recovers the receipt, and doesn'
   const run = h.ask(questions, turn.signal);
   const id = h.requestId(), nonce = randomUUID();
   assert.deepEqual(h.records[0], ["opened", { version: 1, requestId: id }]);
-  assert.equal(h.records[1][1].questions[0].options[0].preview, undefined);
+  assert.deepEqual(h.records[1], ["adapter:opened", { version: 1, requestId: id, questions: [
+    { header: "Color", question: "Which color?", options: [{ label: "Red", description: "Warm color" }, { label: "Blue", description: undefined }] },
+    { header: "Copy", question: "Keep a copy?", options: [{ label: "Yes", description: undefined }, { label: "No", description: undefined }] },
+  ] }]);
   assert.equal(h.submit(id, nonce, ["Blue", "No"], "not-configured"), undefined);
   assert.equal(h.submit(id, nonce, ["Blue"]).status, "invalid");
   assert.equal(h.submit(id, nonce, ["Purple", "No"]).status, "invalid");

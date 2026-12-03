@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerAsk } from "../src/features/ask/index.ts";
 import { registerSubagents } from "../src/features/subagents/index.ts";
 import { createRunner } from "../src/features/subagents/runner.ts";
 import { registerWorkflows } from "../src/features/workflow/index.ts";
@@ -722,6 +723,77 @@ return [review.content[0].text, ...failures].join("\\n");`);
   assert.match(result.content[0].text, /Delegation policy refused/);
   assert.deepEqual(launched, ["CHECK_OK"]);
   assert.deepEqual(seen, Array.from({ length: 3 }, () => ["workflow_call", true]));
+  assert.deepEqual(errors, []);
+});
+
+test("both workflow delegation paths use the caller's questionnaire and reject unavailable grants", { timeout: 10_000 }, async (t) => {
+  const launches = [];
+  const calls = [];
+  const dialogs = [];
+  const args = { name: "choices", args: { agent: "ready" } };
+  const run = async ({ task, parentTools, signal }) => {
+    launches.push(task);
+    assert.deepEqual(parentTools.map(({ name }) => name), ["questionnaire"]);
+    const reply = await parentTools[0].invoke({ questions: [{ id: "choice", label: "Choice", prompt: task,
+      options: [{ label: "Red" }, { label: "Blue" }] }] }, signal);
+    assert.equal(reply.isError, false);
+    assert.deepEqual(reply.result.details, { answers: [{ questionIndex: 0, kind: "option", answer: "Blue" }], cancelled: false });
+    return { status: "completed", text: `${task}: Blue` };
+  };
+  const { session, errors } = await startSession(t, (pi) => {
+    registerAsk(pi);
+    registerSubagents(pi, run);
+    registerWorkflows(pi, run);
+    pi.on("tool_call", ({ toolName, input, parentToolCallId }) => {
+      if (toolName === "questionnaire") calls.push([input.questions[0].prompt, parentToolCallId]);
+    });
+  }, {
+    call: { name: "workflow_run", arguments: args },
+    tools: ["workflow_run", "subagent", "questionnaire"],
+    async prepare(cwd) {
+      const root = join(cwd, ".pi", "extensions", "pi-factorio");
+      for (const dir of ["agents", "workflows"]) await mkdir(join(root, dir), { recursive: true });
+      for (const [agent, tool] of [["ready", "questionnaire"], ["old", "ask"]]) {
+        await writeFile(join(root, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Ask fixture\ntools: [${tool}]\ndefaultContext: fresh\nextensions: []\n---\nAsk the caller.\n`);
+      }
+      await writeFile(join(root, "workflows", "choices.js"), `export const meta = { name: "choices", description: "Ask through delegated agents", tools: ["agent", "subagent"] };
+let outcomes = [];
+for (const [tool, task] of [["agent", "Workflow agent choice?"], ["subagent", "Standalone child choice?"]]) {
+  try {
+    const result = await activity(tool, { agent: args.agent, task, ...(tool === "agent" ? { key: "choose" } : {}) });
+    outcomes.push(result.value ?? result.content?.[0]?.text ?? result.message);
+  } catch (error) { outcomes.push(error.message); }
+}
+return outcomes.join("\\n");`);
+    },
+    uiContext: {
+      setWidget() {}, async select() { return "Run workflow"; },
+      custom(factory) {
+        return new Promise((resolve) => {
+          const theme = { fg: (_color, text) => text, bold: (text) => text };
+          const form = factory({ requestRender() {} }, theme, {}, resolve);
+          dialogs.push(form.render(80).join("\n"));
+          form.handleInput("\u001b[B");
+          form.handleInput("\r");
+        });
+      },
+    },
+  });
+  const latest = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await session.prompt("Run both delegation paths");
+  assert.match(latest().content[0].text, /Workflow agent choice\?: Blue\s+Standalone child choice\?: Blue/);
+  assert.deepEqual(launches, ["Workflow agent choice?", "Standalone child choice?"]);
+  assert.deepEqual(calls.map(([prompt]) => prompt), launches);
+  assert.equal(calls[0][1], "workflow_call");
+  assert.ok(calls[1][1] && calls[1][1] !== "workflow_call", "the standalone child retains its own nested caller ID");
+  assert.equal(dialogs.length, 2);
+  assert.ok(dialogs.every((text) => text.includes("↑↓ navigate • Enter select • Esc cancel")));
+
+  args.args.agent = "old";
+  await session.prompt("Try a profile without an available tool");
+  assert.equal((latest().content[0].text.match(/Tool ask is not available for subagent old\./g) ?? []).length, 2);
+  assert.equal(launches.length, 2, "no child starts with the unavailable grant");
+  assert.equal(dialogs.length, 2);
   assert.deepEqual(errors, []);
 });
 

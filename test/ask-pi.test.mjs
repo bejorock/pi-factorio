@@ -58,11 +58,12 @@ test("another Pi extension observes answer, dismissal, and reload of a pending a
     let call = 0;
     const requestIds = new Set();
     assert.equal(session.extensionRunner.getToolDefinition("factorio_ask"), undefined);
+    assert.equal(session.extensionRunner.getToolDefinition("ask"), undefined);
     const ask = () => {
-      const tool = session.extensionRunner.getToolDefinition("ask");
-      assert.ok(tool, "Pi loaded the tool from the package manifest");
+      const tool = session.extensionRunner.getToolDefinition("questionnaire");
+      assert.ok(tool, "Pi loaded questionnaire from the package manifest");
       const id = `test-call-${++call}`;
-      return tool.execute(id, { questions: [{ header: "Tests", question, options: options.map((label) => ({ label })) }] },
+      return tool.execute(id, { questions: [{ id: "tests", label: "Tests", prompt: question, options: options.map((label) => ({ label })) }] },
         undefined, undefined, session.extensionRunner.createToolContext(id, undefined));
     };
     const assertEvents = (status) => {

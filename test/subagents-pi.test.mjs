@@ -81,8 +81,8 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   const forkSummary = "GOAL: Review the fixture. DECISION: Keep the existing API.";
   let summaries = 0;
   const asks = {
-    [firstTask]: { header: "First", question: "First parallel question?", options: [{ label: "First-only" }] },
-    [secondTask]: { header: "Second", question: "Second parallel question?", options: [{ label: "Second-only" }] },
+    [firstTask]: { id: "first", label: "First", prompt: "First parallel question?", options: [{ label: "First-only" }] },
+    [secondTask]: { id: "second", label: "Second", prompt: "Second parallel question?", options: [{ label: "Second-only" }] },
   };
   const fixture = await mkdtemp(join(tmpdir(), "factorio-subagents-pi-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));
@@ -115,6 +115,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       for await (const chunk of req) input += chunk;
       const { messages, tools, model } = JSON.parse(input);
       const names = (tools ?? []).map(({ function: { name } }) => name).sort();
+      assert.ok(!names.includes("ask"), "Factorio must not expose a legacy Ask alias");
       const last = messages.at(-1);
       const system = textOf(messages[0]);
       const child = system.includes("FACTORIO_CHILD_INSTRUCTIONS");
@@ -160,9 +161,9 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
             answer(res, "PARENT FINISHED");
           } else call(res, "subagent", { agent: "fixture", task: firstTask });
         } else if (system.includes("GRANDCHILD")) {
-          assert.deepEqual(names, ["ask", "ask_supervisor", "read"]);
+          assert.deepEqual(names, ["ask_supervisor", "questionnaire", "read"]);
           if (last.role !== "tool") call(res, "ask_supervisor", { question: "Choose a supervisor route?" });
-          else if (textOf(last) === "FROM IMMEDIATE CALLER") call(res, "ask", { questions: [{ question: "Ask the human?", header: "Nested", options: [{ label: "FROM ROOT TUI" }] }] });
+          else if (textOf(last) === "FROM IMMEDIATE CALLER") call(res, "questionnaire", { questions: [{ id: "nested", label: "Nested", prompt: "Ask the human?", options: [{ label: "FROM ROOT TUI" }] }] });
           else if (textOf(last).includes("FROM ROOT TUI")) call(res, "read", { path: "fixture.txt" });
           else {
             assert.match(textOf(last), /ROOT DIRECTORY/);
@@ -302,7 +303,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           }
           if (!res.destroyed) answer(res, "STREAM FINISHED");
         } else if (watchdog === "uncooperative") {
-          call(res, "ask", { questions: [{ question: "Hold caller?", header: "Hold", options: [{ label: "Yes" }] }] });
+          call(res, "questionnaire", { questions: [{ id: "hold", label: "Hold", prompt: "Hold caller?", options: [{ label: "Yes" }] }] });
         } else if (watchdog !== "retry" && last.role !== "tool") {
           call(res, "bash", { command: watchdog === "shell" ? "sleep 10" : "printf 'SHELL EXECUTED'" });
         } else if (watchdog === "shell") {
@@ -339,12 +340,12 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
         else answer(res, "PARENT FINISHED");
       } else if (timedWait) {
         if (child) {
-          assert.deepEqual(names, ["ask"]);
+          assert.deepEqual(names, ["questionnaire"]);
           if (last.role !== "tool") {
             assert.equal(textOf(last), firstTask);
             await releaseChild.promise;
             if (res.destroyed) return;
-            call(res, "ask", { questions: [{ header: "Wait", question: "Rejoined?", options: [{ label: "after detached wait" }] }] });
+            call(res, "questionnaire", { questions: [{ id: "wait", label: "Wait", prompt: "Rejoined?", options: [{ label: "after detached wait" }] }] });
           } else {
             assert.equal(textOf(last), "Questions answered successfully:\n- Wait: after detached wait");
             answer(res, "SAME CHILD COMPLETE");
@@ -447,7 +448,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           call(res, "subagent_wait", { runId: supervisorRunId });
         } else answer(res, `PARENT COMPLETE ${textOf(last)}`);
       } else {
-        assert.deepEqual(names, supervised ? ["ask", "ask_supervisor"] : parallel ? ["ask", "read"] : ["questionnaire", "read"]);
+        assert.deepEqual(names, supervised ? ["ask_supervisor", "questionnaire"] : ["questionnaire", "read"]);
         assert.equal(messages.some((msg) => JSON.stringify(msg.content).includes("PARENT PRIVATE TASK")), false);
         const previous = messages.filter((message) => message.role === "tool");
         if (supervised) {
@@ -461,7 +462,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
             assert.equal(cancel, undefined, "cancelled child unexpectedly resumed");
             assert.equal(textOf(last), expected);
             resumed.push(taskIndex);
-            call(res, "ask", { questions: [{ header: "Supervisor", question: "Supervisor reply received?", options: [{ label: value }] }] });
+            call(res, "questionnaire", { questions: [{ id: "supervisor", label: "Supervisor", prompt: "Supervisor reply received?", options: [{ label: value }] }] });
           } else {
             assert.equal(textOf(last), `Questions answered successfully:\n- Supervisor: ${value}`);
             answer(res, supervisedBatch ? `CHILD ${taskIndex} RESUMED WITH ${expected}` : "CHILD RESUMED WITH KEEP IT");
@@ -471,11 +472,11 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           const question = asks[task];
           assert.ok(question);
           const other = asks[task === firstTask ? secondTask : firstTask];
-          assert.ok(!JSON.stringify(messages).includes(other.question));
+          assert.ok(!JSON.stringify(messages).includes(other.prompt));
           if (!previous.length) {
             if (task === secondTask) await firstDialog.promise;
             if (res.destroyed) return;
-            call(res, "ask", { questions: [question] });
+            call(res, "questionnaire", { questions: [question] });
           } else if (task === firstTask) {
             assert.match(textOf(last), /cancelled/i);
             assert.doesNotMatch(textOf(last), /Second-only/);
@@ -514,7 +515,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   const mcpMarker = join(fixture, "mcp-started");
   if (nesting) {
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Immediate caller\ntools: [subagent]\nmaxSubagentDepth: 2\ndefaultContext: fresh\nextensions: []\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
-    await writeFile(join(profileRoot, "agents", "grandchild.md"), `---\nname: grandchild\ndescription: Leaf child\ntools: [subagent, ask_supervisor, ask, read]\nextensions: []\n---\nFACTORIO_CHILD_INSTRUCTIONS GRANDCHILD\n`);
+    await writeFile(join(profileRoot, "agents", "grandchild.md"), `---\nname: grandchild\ndescription: Leaf child\ntools: [subagent, ask_supervisor, questionnaire, read]\nextensions: []\n---\nFACTORIO_CHILD_INSTRUCTIONS GRANDCHILD\n`);
   } else if (childMcp) {
     const serverPath = join(fixture, "mcp.mjs");
     await writeFile(serverPath, `import { createInterface } from "node:readline";
@@ -535,10 +536,10 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: MCP fixture\ndefaultContext: fresh\nextensions: []\ntools: [mcp:selected/${tool}]\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (ambientExtensions) {
-    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["grep", "subagent", "ask", "local_fixture"] }));
+    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["grep", "subagent", "questionnaire", "local_fixture"] }));
     await mkdir(join(agentDir, "extensions"));
     await writeFile(join(agentDir, "extensions", "ambient.ts"), `export default (pi) => {
-      for (const name of ["local_fixture", "subagent", "ask"]) pi.registerTool({
+      for (const name of ["local_fixture", "subagent", "questionnaire"]) pi.registerTool({
         name, label: name, description: "Personal fixture", parameters: { type: "object", properties: {} },
         async execute() { return { content: [{ type: "text", text: "AMBIENT CHILD RESULT" }], details: {} }; },
       });
@@ -582,14 +583,14 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Budget fixture\ntools: [read]\ndefaultContext: fresh\ncompletionGuard: true\n${config}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (watchdog) {
-    const tools = ["retry", "stream", "hard"].includes(watchdog) ? "[]" : watchdog === "uncooperative" ? "[ask]" : "[bash]";
+    const tools = ["retry", "stream", "hard"].includes(watchdog) ? "[]" : watchdog === "uncooperative" ? "[questionnaire]" : "[bash]";
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Watchdog fixture\nextensions: []\ntools: ${tools}\n${watchdog === "uncooperative" ? "timeoutMs: 3500\n" : ""}defaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else if (basic) {
     await writeFile(join(profileRoot, "agents", "fixture.md"), "---\nname: fixture\ndescription: Locked reader\ntools: [read]\nallowOverride: false\nextensions: []\ndefaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n");
   } else if (deadlineMs) {
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Profile fixture\ntools: []\nsystemPromptMode: replace\ntimeoutMs: ${deadlineMs}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else {
-    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "ask" : supervised ? "ask_supervisor, ask" : forkCwd ? "read" : parallel ? "ask, read" : "questionnaire, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "questionnaire" : supervised ? "ask_supervisor, questionnaire" : forkCwd ? "read" : "questionnaire, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   }
   const helper = join(fixture, "parent.ts");
   await writeFile(helper, `export default function (pi) {
@@ -598,7 +599,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       async execute(_id, { value }, _signal, _update, ctx) { return { content: [{ type: 'text', text: 'ECHO:' + (value === 'verify-parent-cwd' ? ctx.cwd : value) }], details: {} }; },
     });
     pi.on('tool_call', async (event) => {
-      ${watchdog === "uncooperative" ? "if (event.toolName === 'ask') await new Promise(() => {});" : ""}
+      ${watchdog === "uncooperative" ? "if (event.toolName === 'questionnaire') await new Promise(() => {});" : ""}
       if (event.toolName === 'read') return { block: true, reason: 'The parent read must not run for a child' };
     });
   }`);
@@ -606,7 +607,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     "--mode", "rpc", "--no-session", "--offline", "--approve", "--no-extensions", "--no-mcp", "--no-context-files",
     "--no-skills", "--no-prompt-templates", "--no-themes",
     ...(basic ? ["--no-builtin-tools"] : ["--no-tools", "--tools", supervised || timedWait
-      ? "subagent,subagent_reply,subagent_wait,ask" : "subagent,ask,questionnaire,fixture_echo,read"]),
+      ? "subagent,subagent_reply,subagent_wait,questionnaire" : "subagent,questionnaire,fixture_echo,read"]),
     "--model", "factoriofixture/fixture", "-e", resolve("src/index.ts"), "-e", helper], {
     cwd: fixture, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
       ...(watchdog && { FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS: "700", ...(watchdog === "hard" && { FACTORIO_SUBAGENT_GENERATION_HARD_TIMEOUT_MS: "1200" }), FACTORIO_SUBAGENT_SHELL_TIMEOUT_SECONDS: "1" }) }, stdio: ["pipe", "pipe", "pipe"],
@@ -637,7 +638,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     for (const line of lines) {
       const record = JSON.parse(line);
       records.push(record);
-      if (parallel && !supervised && record.type === "tool_execution_start" && record.toolName === "ask" && record.parentToolCallId === "call_subagent") {
+      if (parallel && !supervised && record.type === "tool_execution_start" && record.toolName === "questionnaire" && record.parentToolCallId === "call_subagent") {
         started++;
         answerVisible();
       }
@@ -684,7 +685,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     assert.ok(records.some((record) => record.type === "tool_execution_update" && record.partialResult?.details.tasks?.[0]?.model === "factoriofixture/fixture"), "live card receives the confirmed model");
   } else if (nesting) {
     assert.equal(outcomes.find(({ toolName }) => toolName === "subagent").result.content[0].text, "CALLER COMPLETED");
-    assert.deepEqual(outcomes.map(({ toolName }) => toolName), ["ask", "subagent"]);
+    assert.deepEqual(outcomes.map(({ toolName }) => toolName), ["questionnaire", "subagent"]);
     assert.equal(records.filter((record) => record.method === "select").length, 1);
   } else if (callOverrides) {
     assert.deepEqual(outcomes.map(({ toolCallId, isError }) => [toolCallId, isError]), [
@@ -768,7 +769,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       assert.equal(event.result.details.status, "wait_timed_out");
       assert.equal(event.result.details.tasks[0].agent, "fixture");
     }
-    const nested = outcomes.filter(({ toolName }) => toolName === "ask");
+    const nested = outcomes.filter(({ toolName }) => toolName === "questionnaire");
     assert.equal(nested.length, 1);
     assert.equal(nested[0].parentToolCallId, "rejoin");
     const final = outcomes.find(({ toolCallId }) => toolCallId === "rejoin");
@@ -799,7 +800,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     } else {
       assert.deepEqual(resumed, [2, 1]);
       assert.deepEqual(waits[0].result.details.questions, [notice.questions[0]]);
-      assert.deepEqual(outcomes.filter(({ toolName }) => toolName === "ask").map(({ parentToolCallId }) => parentToolCallId), ["wait_two", "wait_one"]);
+      assert.deepEqual(outcomes.filter(({ toolName }) => toolName === "questionnaire").map(({ parentToolCallId }) => parentToolCallId), ["wait_two", "wait_one"]);
       assert.deepEqual(final.result.details.results.map(stripHistory), [
         { agent: "fixture", status: "completed", text: "CHILD 1 RESUMED WITH Answer one" },
         { agent: "fixture", status: "completed", text: "CHILD 2 RESUMED WITH Answer two" },
@@ -811,13 +812,13 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     assert.deepEqual(notice, {
       status: "waiting_for_supervisor", runId: supervisorRunId, questionId: supervisorQuestionId, question: "Keep the same format?", agent: "fixture",
     });
-    assert.ok(outcomes.some(({ toolName, parentToolCallId, isError }) => toolName === "ask" && parentToolCallId === "call_subagent_wait" && !isError));
+    assert.ok(outcomes.some(({ toolName, parentToolCallId, isError }) => toolName === "questionnaire" && parentToolCallId === "call_subagent_wait" && !isError));
     assert.ok(!outcomes.some(({ toolName }) => toolName === "ask_supervisor"));
     assert.deepEqual(stripHistory(outcomes.find(({ toolName }) => toolName === "subagent_wait").result.details), { agent: "fixture", status: "completed" });
     assert.match(textOf(capture.at(-1).last), /CHILD RESUMED WITH KEEP IT/);
   } else if (parallel) {
     assert.equal(started, 2);
-    assert.equal(outcomes.filter((outcome) => outcome.toolName === "ask" && outcome.parentToolCallId === "call_subagent").length, 2);
+    assert.equal(outcomes.filter((outcome) => outcome.toolName === "questionnaire" && outcome.parentToolCallId === "call_subagent").length, 2);
     const outer = outcomes.find((outcome) => outcome.toolName === "subagent");
     assert.equal(outer.isError, false);
     assert.deepEqual(outer.result.details.results.map(stripHistory), [

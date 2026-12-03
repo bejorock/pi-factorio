@@ -5,10 +5,10 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import piFactorio from "../src/index.ts";
 
 const questions = [
-  { question: "Run the tests?", header: "Tests", options: [
-    { label: "Run", description: "Check the change" }, { label: "Skip" },
+  { id: "tests", label: "Tests", prompt: "Run the tests?", options: [
+    { label: "Run", description: "Check the change", preview: "**Pi-only preview**" }, { label: "Skip" },
   ] },
-  { question: "Write a note?", header: "Note", options: [{ label: "Yes" }, { label: "No" }] },
+  { id: "note", label: "Note", prompt: "Write a note?", options: [{ label: "Yes" }, { label: "No" }] },
 ];
 const keys = { down: "\x1b[B", tab: "\t", enter: "\r", esc: "\x1b", pageUp: "\x1b[5~", pageDown: "\x1b[6~" };
 const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
@@ -33,16 +33,15 @@ function harness({ mode = "tui", hasUI = true } = {}) {
     },
   };
   let call = 0;
-  const run = (name, params, signal) => {
-    const tool = tools.get(name);
-    assert.ok(tool, `${name} is registered`);
-    return tool.execute(`tool-${++call}`, params, signal, undefined, {
+  const ask = (q = questions, signal) => {
+    const tool = tools.get("questionnaire");
+    return tool.execute(`tool-${++call}`, { questions: q }, signal, undefined, {
       mode, hasUI, ui, cwd: "/workspace/project", model: { id: "fictional-model" },
       sessionManager: { getSessionId: () => "test-session", getSessionFile: () => "/test/transcript.jsonl" },
     });
   };
   return {
-    run, ask: (q = questions, signal) => run("ask", { questions: q }, signal), ui, history, events, tools,
+    ask, ui, history, events, tools,
     reload: async () => {
       for (const handler of hooks.get("session_shutdown")) await handler({ type: "session_shutdown", reason: "reload" });
     },
@@ -53,25 +52,23 @@ function harness({ mode = "tui", hasUI = true } = {}) {
 
 const answer = (questionIndex, label) => ({ questionIndex, kind: "option", answer: label });
 
-test("Ask numbers its explicit choices and only submits a complete batch", async () => {
+test("questionnaire keeps Moshi's terminal grammar and only submits a complete batch", async () => {
   const { ask, press, render, history } = harness();
   const result = ask();
+  assert.match(render(), /←.*□ Tests.*□ Note.*✓ Submit.*→/);
   assert.match(render(), /> 1\. Run\n {5}Check the change\n {2}2\. Skip/);
-  assert.match(render(), /Ask · 0\/2 answered/);
-  assert.match(render(), /\[1 Tests\].*2 Note.*Submit/);
+  assert.match(render(), /Pi-only preview/);
+  assert.match(render(), /Tab\/←→ navigate • ↑↓ select • Enter confirm • Esc cancel/);
   press("tab", "tab", "enter");
-  assert.match(render(), /Review answers/);
   assert.match(render(), /Answer every question/);
-  assert.doesNotMatch(render(), /Enter Submit/);
+  assert.doesNotMatch(render(), /Press Enter to submit/);
   assert.equal(history.length, 1);
   press("tab", "down", "enter");
-  assert.match(render(), /Ask · 1\/2 answered/);
-  assert.match(render(), /1 Tests ✓.*\[2 Note\]/);
+  assert.match(render(), /■ Tests.*□ Note/);
   press("enter");
-  assert.match(render(), /Ask · 2\/2 answered/);
+  assert.match(render(), /Ready to submit/);
   assert.match(render(), /Tests: Skip.*\n.*Note: Yes/);
-  assert.match(render(), /Enter Submit/);
-  assert.doesNotMatch(render(), /↑\/↓ Move/);
+  assert.match(render(), /Press Enter to submit/);
   press("enter");
   assert.deepEqual((await result).details, { answers: [answer(0, "Skip"), answer(1, "Yes")], cancelled: false });
   const [{ requestId }] = history.map(([, event]) => event);
@@ -81,7 +78,7 @@ test("Ask numbers its explicit choices and only submits a complete batch", async
 test("Ask captures viewport keys for its scrollable Markdown preview", async () => {
   const { ask, ui, press, render } = harness();
   const result = ask([{
-    question: "Read the preview?", header: "Preview", options: [{
+    id: "preview", label: "Preview", prompt: "Read the preview?", options: [{
       label: "Read", preview: Array.from({ length: 20 }, (_, i) => `- Line ${i + 1}`).join("\n"),
     }],
   }]);
@@ -98,14 +95,14 @@ test("Ask captures viewport keys for its scrollable Markdown preview", async () 
 test("Ask presentation keeps option rows and fits narrow terminals with wide text", async () => {
   const { ask, ui, press, render } = harness();
   const result = ask([{
-    question: "哪個選項？", header: "選項", options: [
+    id: "wide", label: "選項", prompt: "哪個選項？", options: [
       { label: "Run ✅", description: "Read the complete description on narrow terminals", preview: "Short preview" },
       { label: "Skip" },
     ],
   }]);
-  assert.match(render(), /Ask · Choose one/);
+  assert.match(render(), /↑↓ navigate • Enter select • Esc cancel/);
   assert.match(render(), /Preview \(1–1\/1\)/);
-  assert.doesNotMatch(render(), /PgUp\/PgDn|Switch step/);
+  assert.doesNotMatch(render(), /PgUp\/PgDn|Tab\/←→/);
   const narrow = ui.form.render(22);
   assert.ok(narrow.every((line) => visibleWidth(line) <= 22), narrow.join("\n"));
   assert.ok(narrow.includes("> 1. Run ✅"), narrow.join("\n"));
@@ -117,19 +114,19 @@ test("Ask presentation keeps option rows and fits narrow terminals with wide tex
 
 test("Ask counts Unicode code points, rejects overflowing fields and never truncates routing labels", async () => {
   const { ask, press, history } = harness();
-  const exact = { question: "❓".repeat(240), header: "😀".repeat(12), options: [{ label: "😀".repeat(60), description: "😀".repeat(160) }] };
+  const exact = { id: "limit", label: "😀".repeat(12), prompt: "❓".repeat(240), options: [{ label: "😀".repeat(60), description: "😀".repeat(160) }] };
   const result = ask([exact]);
   press("enter");
   assert.deepEqual((await result).details.answers, [answer(0, exact.options[0].label)]);
   history.length = 0;
-  for (const [field, max] of [["question", 240], ["header", 12], ["label", 60], ["description", 160]]) {
+  for (const [field, max, option] of [["prompt", 240], ["label", 12], ["label", 60, true], ["description", 160, true]]) {
     const item = structuredClone(exact);
-    (field in item ? item : item.options[0])[field] += "😀";
+    (option ? item.options[0] : item)[field] += "😀";
     const result = await ask([item]);
     assert.equal(result.isError, true);
     assert.match(result.details.error, new RegExp(`${field} exceeds ${max} characters`));
   }
-  for (const invalid of [[], Array(5).fill(exact), [questions[0], questions[0]], [{ ...questions[0], options: [{ label: "Yes" }, { label: "yes" }] }], [{ ...questions[0], options: [] }]]) {
+  for (const invalid of [[], Array(5).fill(exact), [questions[0], { ...questions[0], id: "duplicate-prompt" }], [{ ...questions[0], options: [{ label: "Yes" }, { label: "yes" }] }], [{ ...questions[0], options: [] }]]) {
     const result = await ask(invalid);
     assert.equal(result.isError, true);
     assert.deepEqual(result.details.answers, []);
@@ -199,29 +196,18 @@ test("Ask supports RPC choices and does not invent answers without UI", async ()
   assert.deepEqual(headless.history, []);
 });
 
-test("questionnaire exposes the stock hook contract and accepts the terminal batch sequence", async () => {
-  const { run, render, press, tools } = harness();
-  assert.equal(tools.get("ask").exposure, "codemode");
+test("Ask registers one tool with the stock hook schema and accepts four questions", async () => {
+  const { ask, press, tools, history } = harness();
   const tool = tools.get("questionnaire");
+  assert.deepEqual([...tools.values()].filter(({ label }) => label === "Ask").map(({ name }) => name), ["questionnaire"]);
+  assert.equal(tools.has("ask"), false);
   assert.equal(tool.executionMode, "sequential");
   assert.deepEqual(tool.parameters.properties.questions.items.required, ["id", "label", "prompt", "options"]);
-  const input = { questions: questions.map(({ header, question, options }, i) => ({ id: `q${i + 1}`, label: header, prompt: question, options })) };
-  const invalid = await run("questionnaire", { questions: [input.questions[0], { ...input.questions[1], id: "q1" }] });
+  const invalid = await ask([questions[0], { ...questions[1], id: questions[0].id }]);
   assert.equal(invalid.details.error, "duplicate_id");
-  input.questions[0].options = [{ ...input.questions[0].options[0], preview: "**Pi-only preview**" }, input.questions[0].options[1]];
-  const pending = run("questionnaire", input);
-  assert.match(render(), /←.*□ Tests.*□ Note.*✓ Submit.*→/);
-  assert.match(render(), /> 1\. Run\n {5}Check the change\n {2}2\. Skip/);
-  assert.match(render(), /Pi-only preview/);
-  assert.match(render(), /Tab\/←→ navigate • ↑↓ select • Enter confirm • Esc cancel/);
-  press("down", "enter");
-  assert.match(render(), /■ Tests.*□ Note/);
-  press("enter");
-  assert.match(render(), /Ready to submit/);
-  press("enter");
-  assert.deepEqual((await pending).details, { answers: [answer(0, "Skip"), answer(1, "Yes")], cancelled: false });
-  const single = run("questionnaire", { questions: [input.questions[0]] });
-  assert.match(render(), /↑↓ navigate • Enter select • Esc cancel/);
-  press("enter");
-  assert.deepEqual((await single).details, { answers: [answer(0, "Run")], cancelled: false });
+  assert.deepEqual(history, []);
+  const pending = ask([...questions, { id: "color", label: "Color", prompt: "Pick a color?", options: [{ label: "Blue" }] },
+    { id: "size", label: "Size", prompt: "Pick a size?", options: [{ label: "Small" }] }]);
+  press("enter", "enter", "enter", "enter", "enter");
+  assert.deepEqual((await pending).details, { answers: [answer(0, "Run"), answer(1, "Yes"), answer(2, "Blue"), answer(3, "Small")], cancelled: false });
 });

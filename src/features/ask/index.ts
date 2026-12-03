@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { HUMAN_QUESTION_TOOL } from "../../core/tool-bridge.ts";
 import { showForm } from "./form.ts";
 import { registerAskIntegration } from "./integration.ts";
-import { nativeQuestionnaire, questionnaire, validationError, type Answer, type Question } from "./questions.ts";
+import { questionnaireSchema, validationError, type Answer, type Question, type QuestionnaireInput } from "./questions.ts";
 
 type ClosedStatus = "answered" | "cancelled" | "failed";
 type DialogResult<T> = { status: "answered"; value: T } | { status: "cancelled" | "unavailable" | "storage_error" };
@@ -99,15 +100,16 @@ export function registerAsk(pi: ExtensionAPI, integration = registerAskIntegrati
     return result.promise;
   }
 
-  async function ask({ questions }: { questions: Question[] }, ctx: ExtensionContext, callerSignal?: AbortSignal, native = false) {
+  async function ask({ questions: entries }: QuestionnaireInput, ctx: ExtensionContext, callerSignal?: AbortSignal) {
     const failure = (error: string) => {
       const text = error === "no_ui" ? "No interactive UI is available."
         : error === "answer_storage" ? "The Ask answer could not be durably confirmed. No answer was returned."
-          : `Validation failed: ${error}`;
+          : `Validation failed: ${error === "duplicate_id" ? "question IDs must be unique within a questionnaire." : error}`;
       return { isError: true, content: [{ type: "text" as const, text }], details: { answers: [], cancelled: false, error } };
     };
-    const invalid = validationError(questions);
+    const invalid = validationError(entries);
     if (invalid) return failure(invalid);
+    const questions: Question[] = entries.map(({ label, prompt, options }) => ({ header: label, question: prompt, options }));
     const result = await withDialog(ctx, callerSignal, async (signal, requestId) => {
       const dismiss = new AbortController();
       let request: ReturnType<NonNullable<typeof integration>["begin"]>;
@@ -118,7 +120,7 @@ export function registerAsk(pi: ExtensionAPI, integration = registerAskIntegrati
       try {
         let answers: Answer[] | undefined;
         if (ctx.mode === "tui") {
-          const form = showForm(ctx.ui, questions, uiSignal, request?.local, native);
+          const form = showForm(ctx.ui, questions, uiSignal, request?.local);
           request?.publish();
           answers = await form;
         } else {
@@ -157,29 +159,15 @@ export function registerAsk(pi: ExtensionAPI, integration = registerAskIntegrati
     return { content: [{ type: "text" as const, text }], details: { answers, cancelled } };
   }
 
-  const description = "Ask one to four single-choice questions together. Only supplied options are shown; include alternatives where useful. Use chat for open-ended questions. Answers do not authorize tools or bind future actions.";
   pi.registerTool({
-    name: "ask",
+    name: HUMAN_QUESTION_TOOL,
     label: "Ask",
-    exposure: "codemode",
-    description,
-    parameters: questionnaire,
+    description: "Ask one to four single-choice questions together. Only supplied options are shown; include alternatives where useful. Use chat for open-ended questions. Answers do not authorize tools or bind future actions. Give each question a unique id, a short tab label, a prompt, and explicit options.",
+    promptSnippet: "Ask the user focused single-choice questions via questionnaire, with optional Markdown context in Pi",
+    parameters: questionnaireSchema,
+    executionMode: "sequential",
     execute(_toolCallId, input, signal, _onUpdate, ctx) {
       return ask(input, ctx, signal);
-    },
-  });
-  pi.registerTool({
-    name: "questionnaire",
-    label: "Ask",
-    description: `${description} Give each question a unique id, a short tab label, a prompt, and explicit options.`,
-    promptSnippet: "Ask the user focused single-choice questions via questionnaire, with optional Markdown context in Pi",
-    parameters: nativeQuestionnaire,
-    executionMode: "sequential",
-    execute(_toolCallId, { questions }, signal, _onUpdate, ctx) {
-      if (new Set(questions.map(({ id }) => id)).size !== questions.length) {
-        return Promise.resolve({ isError: true, content: [{ type: "text" as const, text: "Validation failed: question IDs must be unique within a questionnaire." }], details: { answers: [], cancelled: false, error: "duplicate_id" } });
-      }
-      return ask({ questions: questions.map(({ label, prompt, options }) => ({ header: label, question: prompt, options })) }, ctx, signal, true);
     },
   });
   return ask;

@@ -11,7 +11,7 @@ import type { ChildProgress } from "../../core/child-progress.ts";
 import { DEFAULT_TURN_BUDGET, type ToolBudget, type TurnBudget } from "../../core/child-budgets.ts";
 import { DEFAULT_GENERATION_TIMEOUT_MS, positiveTimeout } from "../../core/child-watchdogs.ts";
 import { asRecord, readJsonl, sendJsonl, type RecordObject } from "../../core/jsonl.ts";
-import { humanQuestionTools, MissingChildToolError, reservedChildTools, serveParentTools, TOOL_NAME, type ParentTool } from "../../core/tool-bridge.ts";
+import { HUMAN_QUESTION_TOOL, MissingChildToolError, reservedChildTools, serveParentTools, TOOL_NAME, type ParentTool } from "../../core/tool-bridge.ts";
 import { STRUCTURED_OUTPUT_TOOL } from "../../core/structured-output.ts";
 import type { AgentThinking } from "../../core/agent-profile.ts";
 import type { Recording } from "../../core/workspace-storage.ts";
@@ -155,7 +155,7 @@ async function runAttempt(invocation: Invocation | undefined,
     for (const key of Object.keys(env)) if (/^(?:HERDR_|MOSHI_)/.test(key)) delete env[key];
     const bridged = new Set(parentTools.map((tool) => tool.name));
     const excluded = [...reservedChildTools.filter((name) => name === STRUCTURED_OUTPUT_TOOL ? !outputSchema : !bridged.has(name)),
-      ...[...humanQuestionTools, "ask_supervisor"].filter((name) => !toolNames.includes(name))];
+      ...[HUMAN_QUESTION_TOOL, "ask_supervisor"].filter((name) => !toolNames.includes(name))];
     let child;
     try {
       if (!recording) throw new Error("Child transcript storage is unavailable.");
@@ -354,7 +354,7 @@ async function runAttempt(invocation: Invocation | undefined,
         settled = record;
         finishIfSettled();
       } else if (record.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(String(record.method))) {
-        fail(new Error("A child attempted a direct UI request; grant ask to reach the caller's UI."));
+        fail(new Error(`A child attempted a direct UI request; grant ${HUMAN_QUESTION_TOOL} to reach the caller's UI.`));
       }
     }, failProtocol);
     // The RPC event and bridged invocation travel on different pipes. Label
@@ -362,7 +362,7 @@ async function runAttempt(invocation: Invocation | undefined,
     const observedTools = parentTools.map((tool): ParentTool => ({ ...tool, async invoke(args, signal) {
       attemptedTool = true;
       parentToolPending = true;
-      bridgedProgress = humanQuestionTools.has(tool.name) ? { kind: "human" }
+      bridgedProgress = tool.name === HUMAN_QUESTION_TOOL ? { kind: "human" }
         : tool.name === "ask_supervisor" ? { kind: "supervisor" } : { kind: "tool", name: tool.name };
       showTools();
       report("tool");

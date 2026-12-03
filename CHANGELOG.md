@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking — Ask:** `questionnaire` is now the only tool for human questions in Pi and Moshi. Replace `ask` in grants and calls; see the [migration guide](src/features/ask/README.md#migrate-from-ask). `ask_supervisor` and the Ask adapter API are unchanged.
+
 ## [0.2.1]
 
 - Re-release of the Herdr integration without code changes.

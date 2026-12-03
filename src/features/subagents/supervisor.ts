@@ -124,7 +124,7 @@ class SubagentBatch {
     }));
     if (child.supervised) tools.push({
       name: SUPERVISOR_ASK,
-      description: "Ask the parent agent for a necessary decision or clarification and wait for its reply. For ordinary questions to the human, use ask if granted.",
+      description: "Ask the parent agent for a necessary decision or clarification and wait for its reply. For ordinary questions to the human, use questionnaire if granted.",
       parameters: questionSchema,
       invoke: (args, signal) => this.ask(child, args, signal),
     });

@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const questions = [
-  { question: "Run the tests?", header: "Tests", options: [{ label: "Run" }, { label: "Skip" }] },
-  { question: "Write a note?", header: "Notes", options: [{ label: "Yes" }, { label: "No" }] },
+  { id: "tests", label: "Tests", prompt: "Run the tests?", options: [{ label: "Run" }, { label: "Skip" }] },
+  { id: "notes", label: "Notes", prompt: "Write a note?", options: [{ label: "Yes" }, { label: "No" }] },
 ];
 
 test("Pi loads the migrated Ask tool from the package and handles RPC replies in order", { timeout: 10000 }, async () => {
@@ -29,11 +29,13 @@ test("Pi loads the migrated Ask tool from the package and handles RPC replies in
       mode: "rpc",
       uiContext: { select: async (title, choices) => {
         titles.push(title);
-        return dismissSecond && title.startsWith(questions[1].question) ? undefined : choices[1];
+        return dismissSecond && title.startsWith(questions[1].prompt) ? undefined : choices[1];
       } },
     });
-    const tool = session.extensionRunner.getToolDefinition("ask");
-    assert.ok(tool, "Pi loaded ask from the manifest");
+    const tool = session.extensionRunner.getToolDefinition("questionnaire");
+    assert.ok(tool, "Pi loaded questionnaire from the manifest");
+    assert.ok(session.getActiveToolNames().includes("questionnaire"));
+    assert.equal(session.extensionRunner.getToolDefinition("ask"), undefined);
     const execute = (id) => tool.execute(id, { questions }, undefined, undefined, session.extensionRunner.createToolContext(id, undefined));
     assert.deepEqual((await execute("choose")).details, { answers: [
       { questionIndex: 0, kind: "option", answer: "Skip" }, { questionIndex: 1, kind: "option", answer: "No" },

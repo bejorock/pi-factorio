@@ -70,7 +70,7 @@ export async function forwardAttachedAsk(child: ChildProcessWithoutNullStreams, 
         const { id, title, options } = record;
         // The demo is intentionally limited to the fixture, not every child UI request.
         const [question] = demonstration.questions;
-        if (typeof id !== "string" || !id || title !== `${question.question} (1/1)` || !Array.isArray(options)
+        if (typeof id !== "string" || !id || title !== `${question.prompt} (1/1)` || !Array.isArray(options)
           || options.length !== question.options.length
           || !question.options.every(({ label }, i) => label === options[i])) {
           throw new Error("Unexpected question from Pi child.");

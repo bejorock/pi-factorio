@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import piFactorio from "../src/index.ts";
 
-const question = { header: "Tests", question: "Run the tests?", options: [{ label: "Run" }, { label: "Skip" }] };
+const question = { id: "tests", label: "Tests", prompt: "Run the tests?", options: [{ label: "Run" }, { label: "Skip" }] };
 const input = { questions: [question] };
 const answered = (answer) => ({ answers: [{ questionIndex: 0, kind: "option", answer }], cancelled: false });
 const cancelled = { answers: [], cancelled: true };
@@ -24,12 +24,12 @@ function harness(observe = true) {
     registerCommand() {},
     registerTool: (tool) => tools.set(tool.name, tool),
   });
-  const tool = tools.get("ask");
-  assert.ok(tool, "ask is registered");
+  const tool = tools.get("questionnaire");
+  assert.ok(tool, "questionnaire is registered");
   return {
     ask: (select, params = input, options = {}) =>
       tool.execute("tool-call-1", params, options.signal, undefined, {
-        hasUI: options.hasUI ?? true,
+        mode: "rpc", hasUI: options.hasUI ?? true,
         ui: { select },
       }),
     reload: async () => {
@@ -54,7 +54,7 @@ function assertLifecycle(history, status) {
 test("returns the answer privately and publishes matching minimal events", async () => {
   const { ask, history } = harness();
   const select = async (title, options, { signal }) => {
-    assert.equal(title, `${question.question} (1/1)`);
+    assert.equal(title, `${question.prompt} (1/1)`);
     assert.deepEqual(options, question.options.map(({ label }) => label));
     assert.equal(signal.aborted, false);
     assert.equal(history.length, 1, "already open when the dialog starts");
@@ -82,7 +82,7 @@ test("a question can be answered with no event subscribers", async () => {
 });
 
 for (const [name, params] of [
-  ["blank title", { question: "   " }],
+  ["blank title", { prompt: "   " }],
   ["empty options", { options: [] }],
   ["blank option", { options: [{ label: "Run" }, { label: " " }] }],
   ["duplicate option", { options: [{ label: "Run" }, { label: "run" }] }],

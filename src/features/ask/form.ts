@@ -1,7 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { Key, Markdown, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from "@earendil-works/pi-tui";
-import { inlineRail, panelKeys } from "../../core/panel-style.ts";
+import { Key, Markdown, matchesKey, truncateToWidth, wrapTextWithAnsi, type MarkdownTheme } from "@earendil-works/pi-tui";
 import type { Answer, Question } from "./questions.ts";
 
 /** Undefined means cancellation; partial answers never leave the form. */
@@ -10,7 +9,6 @@ export async function showForm(
   questions: Question[],
   signal: AbortSignal,
   onFinish?: (answers: Answer[] | undefined) => void,
-  native = false,
 ): Promise<Answer[] | undefined> {
   if (signal.aborted) return;
   let cancel: (() => void) | undefined;
@@ -81,11 +79,9 @@ export async function showForm(
           const w = Math.max(1, width);
           const multi = questions.length > 1;
           const question = questions[tab];
-          const caption = multi ? `Ask · ${selected.size}/${questions.length} answered` : "Ask · Choose one";
-          const progress = multi ? questions.map((_, i) => selected.has(i) ? "●" : i === tab ? "◉" : "○").join(" ") : "";
-          const lines = [native ? theme.fg("accent", "─".repeat(w)) : inlineRail(theme, w, caption.length + 4 <= w ? caption : "Ask", progress)];
+          const lines = [theme.fg("accent", "─".repeat(w))];
           const row = (text: string) => lines.push(...wrapTextWithAnsi(text, w));
-          if (multi && native) {
+          if (multi) {
             // Moshi verifies the stock questionnaire's untouched tabs before typing.
             const tabs = questions.map((q, i) => {
               const text = ` ${selected.has(i) ? "■" : "□"} ${q.header} `;
@@ -94,22 +90,15 @@ export async function showForm(
             const submit = tab === questions.length ? theme.bg("selectedBg", theme.fg("text", " ✓ Submit ")) : theme.fg(canSubmit() ? "success" : "dim", " ✓ Submit ");
             row(` ← ${tabs.join(" ")} ${submit} →`);
             lines.push("");
-          } else if (multi) {
-            const tabs = [...questions.map((q, i) => ({ label: `${i + 1} ${q.header}${selected.has(i) ? " ✓" : ""}`, ready: selected.has(i) })),
-              { label: "Submit", ready: canSubmit() }];
-            row(` ${tabs.map(({ label, ready }, i) => i === tab
-              ? theme.fg("accent", theme.bold(`[${label}]`))
-              : theme.fg(ready ? "success" : "muted", label)).join("   ")}`);
-            lines.push("");
           }
           if (!question) {
-            row(theme.fg("accent", theme.bold(native ? " Ready to submit" : " Review answers")));
+            row(theme.fg("accent", theme.bold(" Ready to submit")));
             questions.forEach((q, i) => {
               const answer = selected.get(i);
               row(` ${theme.fg("muted", `${q.header}:`)} ${answer?.answer ?? theme.fg("warning", "(unanswered)")}`);
             });
             if (!canSubmit()) row(theme.fg("warning", " Answer every question before submitting."));
-            else if (native) row(theme.fg("success", " Press Enter to submit"));
+            else row(theme.fg("success", " Press Enter to submit"));
           } else {
             row(theme.bold(` ${question.question}`));
             lines.push("");
@@ -142,23 +131,8 @@ export async function showForm(
             }
           }
           lines.push("");
-          const hints = question
-            ? ["↑/↓ Move", multi ? "Enter Confirm" : "Enter Select"]
-            : canSubmit() ? ["Enter Submit"] : [];
-          if (multi) hints.push(w < 58 ? "Tab Switch" : "Tab/←/→ Switch step");
-          hints.push("Esc Cancel");
-          let hintLine = "";
-          if (native) {
-            row(theme.fg("dim", multi ? " Tab/←→ navigate • ↑↓ select • Enter confirm • Esc cancel" : " ↑↓ navigate • Enter select • Esc cancel"));
-          } else for (const hint of hints) {
-            const joined = hintLine ? `${hintLine} · ${hint}` : hint;
-            if (hintLine && visibleWidth(joined) + 1 > w) {
-              row(" " + panelKeys(theme, hintLine));
-              hintLine = hint;
-            } else hintLine = joined;
-          }
-          if (!native) row(" " + panelKeys(theme, hintLine));
-          lines.push(native ? theme.fg("accent", "─".repeat(w)) : inlineRail(theme, w));
+          row(theme.fg("dim", multi ? " Tab/←→ navigate • ↑↓ select • Enter confirm • Esc cancel" : " ↑↓ navigate • Enter select • Esc cancel"));
+          lines.push(theme.fg("accent", "─".repeat(w)));
           return lines.map((line) => truncateToWidth(line, w));
         },
         invalidate() { markdown?.invalidate(); },

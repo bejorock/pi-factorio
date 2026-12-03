@@ -23,7 +23,7 @@ const definition = (name, description, tools = "[]") => `---\nname: ${name}\ndes
 test("discovery requires project trust and rejects ambiguous or broad grants", async (t) => {
   const { cwd, agentDir, define } = await project(t);
   await define("user", "reader", definition("reader", "Global reader"));
-  await define("project", "reader", definition("reader", "Local reader", "[read, ask]"));
+  await define("project", "reader", definition("reader", "Local reader", "[read, questionnaire]"));
   await define("project", "wild", definition("wild", "Too broad", "'read*'"));
   await define("project", "modifier", definition("modifier", "A CLI modifier", "'-bash'"));
   await define("project", "a", definition("dup", "A"));
@@ -32,7 +32,7 @@ test("discovery requires project trust and rejects ambiguous or broad grants", a
   assert.deepEqual(untrusted.agents, []);
   assert.deepEqual(untrusted.errors, []);
   const trusted = await discoverAgents(cwd, true, agentDir);
-  assert.deepEqual(trusted.agents.map(({ description, tools }) => [description, tools]), [["Local reader", ["read", "ask"]]]);
+  assert.deepEqual(trusted.agents.map(({ description, tools }) => [description, tools]), [["Local reader", ["read", "questionnaire"]]]);
   assert.match(trusted.errors.join("\n"), /exact names/);
   assert.match(trusted.errors.join("\n"), /Duplicate agent name/);
 });
@@ -78,7 +78,8 @@ test("basic delegation exposes only two required fields and runs a locked profil
 test("direct command runs fresh without a model-issued parent call and cancels via Escape", async (t) => {
   const { cwd, define } = await project(t);
   await define("project", "reader", definition("reader", "Read only"));
-  await define("project", "interactive", definition("interactive", "Needs a caller", "[ask]"));
+  await define("project", "interactive", definition("interactive", "Needs a caller", "[questionnaire]"));
+  await define("project", "supervised", definition("supervised", "Needs a supervisor", "[ask_supervisor]"));
   const started = Promise.withResolvers();
   const h = harness(cwd, async ({ task, parentTools, parentContext, signal }) => {
     assert.deepEqual(parentTools, []);
@@ -300,22 +301,39 @@ test("a locked agent rejects overrides before any child in the batch starts", as
 
 test("only supported caller tools use the caller dispatcher", async (t) => {
   const { cwd, define } = await project(t);
-  await define("project", "unit", definition("factorio-test-map", "Unit test", "[read, ask]"));
+  await define("project", "unit", definition("factorio-test-map", "Unit test", "[read, questionnaire]"));
   await define("project", "custom", definition("custom-tool", "Not a caller endpoint", "[echo_local]").replace("tools:", "extensions: []\ntools:"));
   const h = harness(cwd, async ({ parentTools, localTools, signal }) => {
     assert.deepEqual(localTools, ["read"]);
-    assert.deepEqual(parentTools.map(({ name }) => name), ["ask"]);
+    assert.deepEqual(parentTools.map(({ name }) => name), ["questionnaire"]);
     assert.equal((await parentTools[0].invoke({ value: "hi" }, signal)).result.details.normal, true);
     return { status: "completed", text: "done" };
-  }, ["ask", "echo_local"]);
+  }, ["questionnaire", "echo_local"]);
   assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "list_subagent_instances", "subagent", "subagent_history", "subagent_reply", "subagent_run", "subagent_wait"]);
   const { historyId, ...mapResult } = (await h.call("factorio-test-map")).details;
   assert.match(historyId, /^[a-f0-9-]{36}$/);
   assert.deepEqual(mapResult, { agent: "factorio-test-map", status: "completed" });
   assert.match((await h.call("custom-tool")).content[0].text, /Tool echo_local is not available/);
   assert.equal(h.nested.length, 1);
-  assert.deepEqual(h.nested[0].slice(0, 2), ["ask", { value: "hi" }]);
+  assert.deepEqual(h.nested[0].slice(0, 2), ["questionnaire", { value: "hi" }]);
   assert.equal(h.nested[0][2].signal.aborted, false);
+});
+
+test("legacy Ask grants follow normal tool availability checks", async (t) => {
+  const { cwd, define } = await project(t);
+  await define("project", "old", definition("old", "Legacy human grant", "[ask]").replace("tools:", "extensions: []\ntools:"));
+  await define("project", "plain", definition("plain", "No grant").replace("tools:", "extensions: []\ntools:"));
+  let starts = 0;
+  const h = harness(cwd, async () => { starts++; return { status: "completed", text: "done" }; }, ["ask", "questionnaire"]);
+  for (const task of [{ agent: "old", task: "old profile" }, { agent: "plain", task: "old override", overrides: { tools: ["ask"] } }]) {
+    const result = await h.submit({ tasks: [{ agent: "plain", task: "Good sibling" }, task] });
+    assert.equal(result.isError, true);
+    assert.ok(result.content[0].text.includes(`Tool ask is not available for subagent ${task.agent}.`));
+  }
+  assert.deepEqual(h.nested, []);
+  assert.equal(starts, 0);
+  assert.equal((await h.submit({ agent: "old", task: "Migrate the grant", overrides: { tools: ["questionnaire"] } })).isError, false);
+  assert.equal(starts, 1);
 });
 
 test("single and parallel tasks resolve working directories without changing parent tool dispatch or discovery", async (t) => {
@@ -445,20 +463,20 @@ test("batch validates all tasks before launch and cancelling an active batch rea
 test("ask_supervisor is an explicit child grant and a reply resumes under the current parent call", { timeout: 2000 }, async (t) => {
   const { cwd, define } = await project(t);
   await define("project", "plain", definition("plain", "No grant"));
-  await define("project", "supervised", definition("supervised", "Explicit grant", "[ask_supervisor, ask]"));
+  await define("project", "supervised", definition("supervised", "Explicit grant", "[ask_supervisor, questionnaire]"));
   const h = harness(cwd, async ({ parentTools, task, signal }) => {
     if (task === "plain task") {
       assert.deepEqual(parentTools, []);
       return { status: "completed", text: "plain" };
     }
-    assert.deepEqual(parentTools.map(({ name }) => name), ["ask", "ask_supervisor"]);
+    assert.deepEqual(parentTools.map(({ name }) => name), ["questionnaire", "ask_supervisor"]);
     const [echo, askSupervisor] = parentTools;
     const reply = await askSupervisor.invoke({ question: "Keep the old format?" }, signal);
     if (reply.isError) return { status: "cancelled", text: "cancelled" };
     assert.deepEqual(reply.result.details, { answer: "Keep it" });
     const next = await echo.invoke({ value: "after reply" }, signal);
     return { status: "completed", text: next.result.content[0].text };
-  }, ["ask"]);
+  }, ["questionnaire"]);
   assert.equal(h.tools.has("ask_supervisor"), false);
   assert.equal((await h.submit({ agent: "plain", task: "plain task" })).details.status, "completed");
   const starter = new AbortController();
@@ -477,15 +495,15 @@ test("ask_supervisor is an explicit child grant and a reply resumes under the cu
   const { historyId, ...supervisedResult } = final.details;
   assert.match(historyId, /^[a-f0-9-]{36}$/);
   assert.deepEqual(supervisedResult, { agent: "supervised", status: "completed" });
-  assert.equal(final.content[0].text, "ask: after reply");
+  assert.equal(final.content[0].text, "questionnaire: after reply");
   assert.deepEqual(h.nested, []);
   assert.equal((await h.control("subagent_wait", { runId })).isError, true);
 });
 
 test("parallel supervisor handoff keeps siblings working and routes reverse-order replies by question ID", { timeout: 2000 }, async (t) => {
   const { cwd, define } = await project(t);
-  await define("project", "supervised", definition("supervised", "Explicit grant", "[ask_supervisor, ask]"));
-  await define("project", "plain", definition("plain", "No supervisor grant", "[ask]"));
+  await define("project", "supervised", definition("supervised", "Explicit grant", "[ask_supervisor, questionnaire]"));
+  await define("project", "plain", definition("plain", "No supervisor grant", "[questionnaire]"));
   const firstAsked = Promise.withResolvers();
   const releasePlain = Promise.withResolvers();
   const plainStarted = Promise.withResolvers();
@@ -508,7 +526,7 @@ test("parallel supervisor handoff keeps siblings working and routes reverse-orde
     received.set(task, reply.result.details.answer);
     const ordinary = await echo.invoke({ value: task }, signal);
     return { status: "completed", text: `${ordinary.result.content[0].text}: ${reply.result.details.answer}` };
-  }, ["ask"]);
+  }, ["questionnaire"]);
   const tasks = [{ agent: "supervised", task: "A" }, { agent: "plain", task: "plain" }, { agent: "supervised", task: "B" }];
   let detached = false;
   const start = h.submit({ tasks }).then((value) => { detached = true; return value; });
@@ -664,7 +682,7 @@ test("wait limits leave the same child alive and retain detached results until c
 test("a wait limit does not interrupt a parent tool that is already running", { timeout: 5_000 }, async (t) => {
   const { cwd, define } = await project(t);
   const agent = "long-tool-agent";
-  await define("project", agent, definition(agent, "Uses a caller tool", "[ask]"));
+  await define("project", agent, definition(agent, "Uses a caller tool", "[questionnaire]"));
   const started = Promise.withResolvers();
   const toolDone = Promise.withResolvers();
   const childDone = Promise.withResolvers();
@@ -674,7 +692,7 @@ test("a wait limit does not interrupt a parent tool that is already running", { 
     assert.equal(reply.result.details.retained, true);
     await childDone.promise;
     return { status: "completed", text: "finished later" };
-  }, ["ask"]);
+  }, ["questionnaire"]);
   let nestedSignal;
   h.ctx.executeTool = async (_, _args, { signal }) => {
     nestedSignal = signal;
@@ -752,7 +770,7 @@ test("invalid wait limits and unavailable rejoin controls fail before launch", a
 test("detached parent-tool requests are cancelled on explicit cancel or shutdown", { timeout: 5_000 }, async (t) => {
   const { cwd, define } = await project(t);
   const agent = "detached-tool-agent";
-  await define("project", agent, definition(agent, "Uses a caller tool", "[ask]"));
+  await define("project", agent, definition(agent, "Uses a caller tool", "[questionnaire]"));
   for (const shutdown of [false, true]) {
     const request = Promise.withResolvers();
     const toolQueued = Promise.withResolvers();
@@ -764,7 +782,7 @@ test("detached parent-tool requests are cancelled on explicit cancel or shutdown
       assert.equal(reply.isError, true);
       assert.equal(signal.aborted, true);
       return { status: "cancelled", text: "cancelled" };
-    }, ["ask"]);
+    }, ["questionnaire"]);
     const { details: { runId } } = await h.submit({ agent, task: "Pause at tool call", timeoutMs: 5 });
     request.resolve();
     await toolQueued.promise;
@@ -778,7 +796,7 @@ test("detached parent-tool requests are cancelled on explicit cancel or shutdown
 
 test("unavailable and arbitrary dispatch grants fail before launch; shutdown owns the active run", async (t) => {
   const { cwd, define } = await project(t);
-  for (const [agent, tool] of [["test-missing", "ask"], ["test-meta", "dispatch_other"]]) {
+  for (const [agent, tool] of [["test-missing", "questionnaire"], ["test-meta", "dispatch_other"]]) {
     await define("project", agent, definition(agent, "Denied", `[${tool}]`).replace("tools:", "extensions: []\ntools:"));
   }
   await define("project", "wait", definition("factorio-test-wait", "Wait"));

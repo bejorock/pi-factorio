@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { Value } from "typebox/value";
 import piFactorio from "../src/index.ts";
-import { nativeQuestionnaire, validationError } from "../src/features/ask/questions.ts";
+import { questionnaireSchema, validationError } from "../src/features/ask/questions.ts";
 import { discoverAgents } from "../src/features/subagents/agents.ts";
 import { compileIsolatedWorkflow } from "../src/features/workflow/isolated.ts";
 
@@ -77,8 +77,8 @@ test("local links resolve within the packaged skills and every reference is disc
 test("the Ask reference example passes the tool schema and questionnaire validation", () => {
   const [source] = codeExamples(reference("ask", "contract"), "js");
   const example = runInNewContext(source, { questionnaire: (args) => args });
-  assert.ok(Value.Check(nativeQuestionnaire, example));
-  assert.equal(validationError(example.questions.map(({ label, prompt, options }) => ({ header: label, question: prompt, options }))), undefined);
+  assert.ok(Value.Check(questionnaireSchema, example));
+  assert.equal(validationError(example.questions), undefined);
 });
 
 test("the profile reference lists each supported YAML key and its example is discoverable by Pi Factorio", async () => {

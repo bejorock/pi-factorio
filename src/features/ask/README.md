@@ -29,7 +29,9 @@ Use `questionnaire` for Factorio Ask in Pi and Moshi:
 
 The text limits count Unicode code points. Short fields are rejected if over the limit, not truncated. Use one line for each short field. In the terminal, use ↑/↓ to move through choices, Enter to select, Tab or ←/→ to switch questions, and PgUp/PgDn to scroll a preview. For a batch, choose one option per question, then confirm on **Submit**. Esc discards the whole batch. There is no default answer, free-text field, or multi-select. The tool returns `{ answers: [{ questionIndex, kind: "option", answer }], cancelled }` with zero-based indices. RPC mode falls back to one selection dialog per question; it does not render Markdown or publish Moshi cards. Without UI, no answer is invented.
 
-Existing profiles and codemode scripts can still call `ask` with `header` and `question` for Pi-only answers. For Moshi, grant `questionnaire` to the child instead. Load only one provider of each tool name.
+## Migrate from `ask`
+
+Factorio no longer registers `ask`. Replace it with `questionnaire` in agent `tools` lists, overrides, and Pi tool selections. For old calls (including `tools.ask(…)` in codemode), use `questionnaire` with `label` instead of `header`, `prompt` instead of `question`, and a unique `id` on every question. Keep `questionnaire` active in the calling session. The answer shape, Ask events, and adapter protocol have not changed. Load only one provider of `questionnaire`.
 
 ## Moshi
 
