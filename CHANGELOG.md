@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.1]
+
+- Re-release of the Herdr integration without code changes.
+
 ## [0.2.0]
 
 - **Herdr:** See Pi's current activity, Factorio workflow and subagent progress, and human-input blockers on Herdr’s existing Pi row. Optional sidebar tokens show activity and Todo counts. The official Herdr Pi integration still owns lifecycle and session restore; Factorio reports no prompts or results.
