@@ -19,7 +19,7 @@ function harness(observe = true) {
   const hooks = new Map();
   const tools = new Map();
   piFactorio({
-    events,
+    events: { emit: events.emit.bind(events), on(name, handler) { events.on(name, handler); return () => events.off(name, handler); } },
     on: (name, handler) => hooks.set(name, [...(hooks.get(name) ?? []), handler]),
     registerCommand() {},
     registerTool: (tool) => tools.set(tool.name, tool),

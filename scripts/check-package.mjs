@@ -13,6 +13,7 @@ const manifest = json(join(root, "package.json"));
 const skillReferences = {
   "factorio-ask": ["contract"],
   "factorio-subagents": ["frontmatter", "calls"],
+  "factorio-todos": ["events"],
   "factorio-workflows": ["authoring", "calls", "recovery"],
 };
 const skills = Object.keys(skillReferences);
@@ -78,7 +79,7 @@ try {
   const messages = output.trim().split("\n").map((line) => JSON.parse(line));
   const response = messages.find(({ id }) => id === "commands");
   assert.equal(response?.success, true, "Pi did not return its command catalog");
-  for (const name of ["factorio-status", "factorio-config", "subagents", "subagent-instances", "subagent-runs", "workflows", "workflow-runs"]) {
+  for (const name of ["factorio-status", "factorio-config", "subagents", "subagent-instances", "subagent-runs", "todos", "workflows", "workflow-runs"]) {
     assert.ok(response.data.commands.some((command) => command.name === name && command.source === "extension"),
       `Installed package did not provide /${name}`);
   }
@@ -93,7 +94,7 @@ try {
   assert.ok(messages.some((message) => message.type === "extension_ui_request" && message.method === "notify"
     && message.message === "Pi Factorio is loaded."), "Installed /factorio-status did not run");
   console.log(`${pack.filename}: ${paths.size} files, ${pack.size} bytes, ${pack.integrity}`);
-  console.log("Tarball installed with no host peers; clean Pi ran /factorio-status and discovered all three bundled skills with their reference files intact.");
+  console.log("Tarball installed with no host peers; clean Pi ran /factorio-status and discovered all bundled skills with their reference files intact.");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

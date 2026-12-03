@@ -28,7 +28,7 @@ function call(res, name, args, id = `call_${name}`) {
 
 const scenarios = [
   { name: "real Pi declares only the two-field chat launcher and runs a locked profile", basic: true },
-  { name: "real parent and child Pi: native read and multi-question caller Ask", parallel: false },
+  { name: "real parent and child Pi: native read and caller questionnaire", parallel: false },
   { name: "real parallel Pi children queue Ask and get only their own reply in input order", parallel: true },
   { name: "real Pi exposes ask_supervisor only to the granted child and resumes it under wait", supervised: true },
   { name: "real parallel Pi children receive supervisor replies in reverse order without crossing answers", supervised: true, parallel: true },
@@ -447,7 +447,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           call(res, "subagent_wait", { runId: supervisorRunId });
         } else answer(res, `PARENT COMPLETE ${textOf(last)}`);
       } else {
-        assert.deepEqual(names, supervised ? ["ask", "ask_supervisor"] : ["ask", "read"]);
+        assert.deepEqual(names, supervised ? ["ask", "ask_supervisor"] : parallel ? ["ask", "read"] : ["questionnaire", "read"]);
         assert.equal(messages.some((msg) => JSON.stringify(msg.content).includes("PARENT PRIVATE TASK")), false);
         const previous = messages.filter((message) => message.role === "tool");
         if (supervised) {
@@ -490,9 +490,9 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           call(res, "read", { path: "fixture.txt" });
         } else if (previous.length === 1) {
           assert.match(textOf(last), /ROOT DIRECTORY/);
-          call(res, "ask", { questions: [
-            { header: "First", question: "First child question?", options: [{ label: "Alpha" }, { label: "Beta" }] },
-            { header: "Second", question: "Second child question?", options: [{ label: "Gamma" }, { label: "Delta" }] },
+          call(res, "questionnaire", { questions: [
+            { id: "q1", label: "First", prompt: "First child question?", options: [{ label: "Alpha" }, { label: "Beta" }] },
+            { id: "q2", label: "Second", prompt: "Second child question?", options: [{ label: "Gamma" }, { label: "Delta" }] },
           ] });
         } else {
           assert.match(textOf(last), /Beta/);
@@ -589,7 +589,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   } else if (deadlineMs) {
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Profile fixture\ntools: []\nsystemPromptMode: replace\ntimeoutMs: ${deadlineMs}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   } else {
-    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "ask" : supervised ? "ask_supervisor, ask" : forkCwd ? "read" : "ask, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "ask" : supervised ? "ask_supervisor, ask" : forkCwd ? "read" : parallel ? "ask, read" : "questionnaire, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   }
   const helper = join(fixture, "parent.ts");
   await writeFile(helper, `export default function (pi) {
@@ -606,7 +606,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     "--mode", "rpc", "--no-session", "--offline", "--approve", "--no-extensions", "--no-mcp", "--no-context-files",
     "--no-skills", "--no-prompt-templates", "--no-themes",
     ...(basic ? ["--no-builtin-tools"] : ["--no-tools", "--tools", supervised || timedWait
-      ? "subagent,subagent_reply,subagent_wait,ask" : "subagent,ask,fixture_echo,read"]),
+      ? "subagent,subagent_reply,subagent_wait,ask" : "subagent,ask,questionnaire,fixture_echo,read"]),
     "--model", "factoriofixture/fixture", "-e", resolve("src/index.ts"), "-e", helper], {
     cwd: fixture, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
       ...(watchdog && { FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS: "700", ...(watchdog === "hard" && { FACTORIO_SUBAGENT_GENERATION_HARD_TIMEOUT_MS: "1200" }), FACTORIO_SUBAGENT_SHELL_TIMEOUT_SECONDS: "1" }) }, stdio: ["pipe", "pipe", "pipe"],
@@ -826,7 +826,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     ]);
     assert.match(textOf(capture.at(-1).last), /FIRST DISMISSED[\s\S]*SECOND ANSWERED/);
   } else {
-    assert.deepEqual(outcomes.filter(({ parentToolCallId }) => parentToolCallId === "call_subagent").map(({ toolName }) => toolName), ["ask"]);
+    assert.deepEqual(outcomes.filter(({ parentToolCallId }) => parentToolCallId === "call_subagent").map(({ toolName }) => toolName), ["questionnaire"]);
     assert.ok(outcomes.some((outcome) => outcome.toolName === "subagent" && !outcome.isError && outcome.result.details.status === "completed"));
     assert.match(textOf(capture.at(-1).last), /CHILD COMPLETE Beta Gamma/);
   }

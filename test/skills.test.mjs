@@ -7,13 +7,13 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { Value } from "typebox/value";
 import piFactorio from "../src/index.ts";
-import { questionnaire, validationError } from "../src/features/ask/questions.ts";
+import { nativeQuestionnaire, validationError } from "../src/features/ask/questions.ts";
 import { discoverAgents } from "../src/features/subagents/agents.ts";
 import { compileIsolatedWorkflow } from "../src/features/workflow/isolated.ts";
 
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const skillsRoot = new URL("../skills/", import.meta.url);
-const skills = Object.fromEntries(["ask", "subagents", "workflows"].map((feature) => {
+const skills = Object.fromEntries(["ask", "subagents", "todos", "workflows"].map((feature) => {
   const directory = new URL(`factorio-${feature}/`, skillsRoot);
   const url = new URL("SKILL.md", directory);
   return [feature, { url, text: readFileSync(url, "utf8") }];
@@ -32,10 +32,10 @@ function headingId(heading) {
   return heading.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, "").replace(/ /g, "-");
 }
 
-test("every registered Factorio tool and command is named in the bundled skills", () => {
+test("every registered Factorio tool and command is named in the bundled skills", async () => {
   const commands = [];
   const tools = [];
-  piFactorio({
+  await piFactorio({
     registerCommand: (name) => commands.push(`/${name}`),
     registerTool: ({ name }) => tools.push(name),
     on() {},
@@ -43,7 +43,7 @@ test("every registered Factorio tool and command is named in the bundled skills"
   assert.ok(commands.length > 0 && tools.length > 0, "Factorio registration did not run");
   assert.deepEqual(manifest.pi.skills, ["./skills"]);
   const guidance = [...documents.values()].join("\n");
-  for (const name of [...commands, ...tools, "ask_supervisor", "structured_output"]) {
+  for (const name of [...commands, ...tools, "ask_supervisor", "structured_output", "task_update"]) {
     // Match an entire code token or a call, not a substring of a different tool.
     assert.ok(guidance.includes(`\`${name}\``) || guidance.includes(`\`${name}(`), `No skill documents ${name}`);
   }
@@ -76,9 +76,9 @@ test("local links resolve within the packaged skills and every reference is disc
 
 test("the Ask reference example passes the tool schema and questionnaire validation", () => {
   const [source] = codeExamples(reference("ask", "contract"), "js");
-  const example = runInNewContext(source, { ask: (args) => args });
-  assert.ok(Value.Check(questionnaire, example));
-  assert.equal(validationError(example.questions), undefined);
+  const example = runInNewContext(source, { questionnaire: (args) => args });
+  assert.ok(Value.Check(nativeQuestionnaire, example));
+  assert.equal(validationError(example.questions.map(({ label, prompt, options }) => ({ header: label, question: prompt, options }))), undefined);
 });
 
 test("the profile reference lists each supported YAML key and its example is discoverable by Pi Factorio", async () => {
@@ -120,7 +120,7 @@ test("the profile reference lists each supported YAML key and its example is dis
 
 test("the inline validation example sends only source even though the script declares a name", async () => {
   let validator;
-  piFactorio({
+  await piFactorio({
     registerCommand() {},
     registerTool(tool) { if (tool.name === "workflow_validate") validator = tool; },
     on() {},

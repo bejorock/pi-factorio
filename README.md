@@ -11,7 +11,7 @@ npm ci
 npm run dev
 ```
 
-In Pi, run `/factorio-status`. It should show **Pi Factorio is loaded.** To try the first feature, prompt Pi with **Use `ask` to ask whether I want to run or skip the tests. Don't run anything.** Pick an option or press Esc to cancel.
+In Pi, run `/factorio-status`. It should show **Pi Factorio is loaded.** To try the first feature, prompt Pi with **Use `questionnaire` to ask whether I want to run or skip the tests. Don't run anything.** Pick an option or press Esc to cancel.
 
 Factorio also styles your messages as right-aligned `You` cards on Pi 1.6.1 and 1.7.0. This is included and enabled by default in the terminal; no extra extension or theme selection is needed. Cards use your current Pi theme’s colors. Assistant messages, tools, and saved prompts are unchanged. Other Pi versions keep their native layout.
 
@@ -33,9 +33,13 @@ In the terminal, subagent and workflow results show compact status cards. Expand
 
 [Workflow run state](src/features/workflow/README.md#store-progress-in-workflow-run-state) lets an opted-in script and explicitly granted workflow agents save incremental progress in the same private key-value store. A new run starts empty; resuming an interrupted run reopens its store and checks what happened using the workflow journal.
 
+## Todo
+
+Ask Pi to track a checklist with `todo`, then open `/todos` to browse the current session branch. The widget above the editor shows active work; **Ctrl+Shift+T** collapses or expands it. [Todo setup and the switch from RPIV](src/features/todos/README.md) explain how to disable RPIV before loading Factorio's identically named tool and command. Factorio does not change your Pi configuration or import old RPIV tasks.
+
 ## Extension events
 
-Other extensions in the same Pi session can subscribe with `pi.events.on` to [`factorio:ask:opened` and `factorio:ask:closed`](src/features/ask/README.md). Those events contain request metadata, not question text or answers. Use Pi's standard `tool_execution_start` and `tool_execution_end` hooks to observe Factorio tool calls; subagents and workflows do not publish their own lifecycle events, and a parent hook does not see tools executed locally in child Pi processes.
+Other extensions in the same Pi session can subscribe with `pi.events.on` to [`factorio:ask:opened` and `factorio:ask:closed`](src/features/ask/README.md). Those events contain request metadata, not question text or answers. [Todo change, reset, and snapshot events](skills/factorio-todos/references/events.md) let same-process extensions observe the active task list. Use Pi's standard `tool_execution_start` and `tool_execution_end` hooks to observe Factorio tool calls; subagents and workflows do not publish their own lifecycle events, and a parent hook does not see tools executed locally in child Pi processes.
 
 ## Bundled skills
 
@@ -43,6 +47,7 @@ Pi discovers these skills whenever it loads the **package**, for example with `n
 
 - [`/skill:factorio-ask`](skills/factorio-ask/SKILL.md) — ask for a concrete choice or put several decisions in one questionnaire.
 - [`/skill:factorio-subagents`](skills/factorio-subagents/SKILL.md) — delegate bounded tasks and handle replies, waits, and results.
+- [`/skill:factorio-todos`](skills/factorio-todos/SKILL.md) — create, update, and inspect concrete tasks and their dependencies.
 - [`/skill:factorio-workflows`](skills/factorio-workflows/SKILL.md) — draft, validate, run, and recover script-based workflows.
 
 These are usage guides, not agent profiles or new permissions. They ship in the same package as the extension; there is nothing else to install.
@@ -65,9 +70,9 @@ skills/          Agent-facing usage guides bundled with the package
 test/            Tests using Node's built-in test runner
 ```
 
-Notes, todos, permissions, and teams are layout placeholders. Child-local calls do not go through the caller's tool hooks; Factorio does not add a separate permission system.
+Notes, permissions, and teams are layout placeholders. Child-local calls do not go through the caller's tool hooks; Factorio does not add a separate permission system.
 
-[Ask](src/features/ask/README.md) shows single questions or short questionnaires, with optional Markdown previews and opt-in Moshi cards. [Standalone subagents](src/features/subagents/README.md) use `list_agents` and `subagent_run` to run one configured agent. The advanced `subagent` tool runs batches of up to eight tasks, with at most four children running at once. Granted Pi built-ins run in the child’s directory. Agents granted `ask` use the caller's questionnaire, one dialog at a time. The separate, opt-in `ask_supervisor` tool is child-only: individual children can pause for a parent agent decision without opening a human questionnaire or stopping their siblings. Long-running children have no fixed runtime limit after startup; `subagent_wait` can show status, rejoin, or cancel an open run. Optional wait limits return control without killing the child. [Workflows](src/features/workflow/README.md) run trusted JavaScript from `.pi/extensions/pi-factorio/workflows/<name>.js` with top-level `await` and optional progress phases. Use `/workflows` to pick a script or ask Pi to run it by name. Factorio does not ask for a separate approval. The terminal shows phase progress. Scripts can declare Pi tool grants, including Bash and attached standalone delegation. `/workflow-runs` opens a workflow-only panel with recent runs, individual agent status, and live controls to pause or stop the attached run or stop or restart a running workflow agent. Opt-in recoverable scripts can resume an interrupted run from recorded activity results in the same saved Pi session. A separate opt-in lets you replay one agent or an agent-only phase without rerunning the script or its downstream work. See the [architecture and porting guide](docs/architecture.md) for how the pieces fit together and the [foundation completion gates](docs/foundation.md) for what's verified and what's still missing.
+[Ask](src/features/ask/README.md) shows single questions or short questionnaires, with optional Markdown previews and native answering through the stock Moshi Pi hook. [Standalone subagents](src/features/subagents/README.md) use `list_agents` and `subagent_run` to run one configured agent. The advanced `subagent` tool runs batches of up to eight tasks, with at most four children running at once. Granted Pi built-ins run in the child’s directory. Agents granted `questionnaire` use the caller’s questionnaire, one dialog at a time; `ask` remains Pi-only. The separate, opt-in `ask_supervisor` tool is child-only: individual children can pause for a parent agent decision without opening a human questionnaire or stopping their siblings. Long-running children have no fixed runtime limit after startup; `subagent_wait` can show status, rejoin, or cancel an open run. Optional wait limits return control without killing the child. [Workflows](src/features/workflow/README.md) run trusted JavaScript from `.pi/extensions/pi-factorio/workflows/<name>.js` with top-level `await` and optional progress phases. Use `/workflows` to pick a script or ask Pi to run it by name. Factorio does not ask for a separate approval. The terminal shows phase progress. Scripts can declare Pi tool grants, including Bash and attached standalone delegation. `/workflow-runs` opens a workflow-only panel with recent runs, individual agent status, and live controls to pause or stop the attached run or stop or restart a running workflow agent. Opt-in recoverable scripts can resume an interrupted run from recorded activity results in the same saved Pi session. A separate opt-in lets you replay one agent or an agent-only phase without rerunning the script or its downstream work. See the [architecture and porting guide](docs/architecture.md) for how the pieces fit together and the [foundation completion gates](docs/foundation.md) for what's verified and what's still missing.
 
 For one-off work, ask Pi to run an [isolated inline workflow](src/features/workflow/README.md#run-an-inline-draft-then-optionally-save-it). Inline drafts can use Pi’s `read` tool or fan out to configured agents and join their results without saving a file first. Saving is separate and never overwrites a file.
 

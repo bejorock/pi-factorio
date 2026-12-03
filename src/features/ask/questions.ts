@@ -4,7 +4,7 @@ const limits = { question: 240, header: 12, label: 60, description: 160 } as con
 const option = Type.Object({
   label: Type.String({ minLength: 1, maxLength: limits.label, description: "Short, distinct choice label" }),
   description: Type.Optional(Type.String({ maxLength: limits.description, description: "One-line summary of the trade-off" })),
-  preview: Type.Optional(Type.String({ description: "Markdown shown below the choices; up to 8 KiB is sent to an opted-in Moshi card" })),
+  preview: Type.Optional(Type.String({ description: "Markdown shown below the choices in Pi; not included in the Moshi card" })),
 }, { additionalProperties: false });
 
 const question = Type.Object({
@@ -15,6 +15,15 @@ const question = Type.Object({
 
 export const questionnaire = Type.Object({
   questions: Type.Array(question, { minItems: 1, maxItems: 4 }),
+}, { additionalProperties: false });
+
+export const nativeQuestionnaire = Type.Object({
+  questions: Type.Array(Type.Object({
+    id: Type.String({ pattern: "^[A-Za-z0-9_-]{1,32}$", description: "Unique ID within this batch, e.g. q1" }),
+    label: question.properties.header,
+    prompt: question.properties.question,
+    options: question.properties.options,
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 4 }),
 }, { additionalProperties: false });
 
 export type Question = Static<typeof question>;

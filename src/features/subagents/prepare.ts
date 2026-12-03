@@ -6,7 +6,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { SettingsManager, type ExtensionAPI, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { MCP_SELECTOR } from "../../core/child-mcp.ts";
 import { readChildOverrides } from "../../core/child-overrides.ts";
-import { reservedChildTools, type ParentTool } from "../../core/tool-bridge.ts";
+import { humanQuestionTools, reservedChildTools, type ParentTool } from "../../core/tool-bridge.ts";
 import { selectorThinking, type AgentSettings, type AgentThinking } from "../../core/agent-profile.ts";
 import { readModelCategories, type ModelCategories } from "../../core/settings.ts";
 import { discoverAgents, type AgentDefinition } from "./agents.ts";
@@ -29,7 +29,6 @@ export interface ChildTask {
 
 // The caller channel is not a fallback for unknown tool names. Only
 // capabilities that need the caller's session are routed across it.
-const callerTools = new Set(["ask"]);
 const localBuiltins = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
 
 async function resolveChildCwd(parent: string, requested: string | undefined) {
@@ -177,12 +176,12 @@ export async function loadChildPreparation(
         localTools.push(name);
         continue;
       }
-      if ((extensions.length || inheritExtensions) && !callerTools.has(name) && !reservedChildTools.includes(name)) {
+      if ((extensions.length || inheritExtensions) && !humanQuestionTools.has(name) && !reservedChildTools.includes(name)) {
         localTools.push(name);
         requiredExtensionTools.push(name);
         continue;
       }
-      const tool = callerTools.has(name) ? available.get(name) : undefined;
+      const tool = humanQuestionTools.has(name) ? available.get(name) : undefined;
       if (!tool || !callable.has(name) || tool.reachesTools) {
         throw new Error(`Tool ${name} is not available for subagent ${agent}.`);
       }

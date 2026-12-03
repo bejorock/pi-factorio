@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { getKeybindings } from "@earendil-works/pi-tui";
 import piFactorio from "../src/index.ts";
-import { readModelCategories } from "../src/core/settings.ts";
+import { readModelCategories, readTodoDisplay, readTodoGuidance } from "../src/core/settings.ts";
 import { readChildOverrides } from "../src/core/child-overrides.ts";
 import { discoverAgents } from "../src/features/subagents/agents.ts";
 import { loadChildPreparation } from "../src/features/subagents/prepare.ts";
@@ -101,13 +101,26 @@ test("a changed category mapping invalidates a workflow checkpoint instead of re
   await assert.rejects(resumed.dispatch(request, signal), /changed since checkpoint/);
 });
 
+test("Todo settings accept a larger line budget and validated Pi keys, with independent guidance defaults", async (t) => {
+  const { settings } = await setup(t);
+  const set = (todoDisplay, todoGuidance) => writeFile(settings, JSON.stringify({ todoDisplay, todoGuidance }));
+  await set({ rows: 40, shortcut: " Alt+] " }, { promptSnippet: "Track this work", promptGuidelines: ["One task per change."] });
+  assert.deepEqual(await readTodoDisplay(settings), { rows: 40, shortcut: "alt+]" });
+  assert.deepEqual(await readTodoGuidance(settings), { promptSnippet: "Track this work", promptGuidelines: ["One task per change."] });
+  for (const shortcut of ["ctr+]", "alt+alt+t", "ctrl++t", "ctrl+f13", "\u001b"]) {
+    await set({ rows: -1, shortcut }, { promptSnippet: "Still valid", promptGuidelines: [" "] });
+    assert.deepEqual(await readTodoDisplay(settings), { rows: 12, shortcut: "ctrl+shift+t" });
+    assert.deepEqual(await readTodoGuidance(settings), { promptSnippet: "Still valid" });
+  }
+});
+
 test("/factorio-config saves, clears and cancels without touching Pi settings", async (t) => {
   const { cwd, agentDir, settings } = await setup(t);
   const piSettings = join(agentDir, "settings.json");
   await writeFile(piSettings, '{"defaultModel":"unchanged"}');
   const commands = new Map();
   let adapterLoaded = false;
-  piFactorio({
+  await piFactorio({
     registerCommand: (name, options) => commands.set(name, options), registerTool() {}, on() {},
     events: { emit(name, data) {
       if (name === "factorio:ask:adapters:discover" && adapterLoaded) data.reply({ id: "fixture", label: "Desk Answers" });
@@ -191,6 +204,34 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
     keys(esc);
   });
   assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { modelCategories: { medium: "fixture/fast" } });
+  await open(async ({ keys, screen, save }) => {
+    assert.match(screen(), /Todo integrations[^\n]*\n[^\n]*Moshi checklists[^\n]*Off/);
+    keys(down, down, down, down, down, down, enter);
+    assert.match(screen(), /Store task names and statuses/);
+    await save("on", "Moshi checklists");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { modelCategories: { medium: "fixture/fast" }, moshiTodoCompatibility: true });
+  await open(async ({ keys, screen, save }) => {
+    assert.match(screen(), /Todo integrations[^\n]*\n[^\n]*Moshi checklists[^\n]*On/);
+    keys(down, down, down, down, down, down, enter);
+    await save("off", "Moshi checklists");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { modelCategories: { medium: "fixture/fast" } });
+  await open(async ({ keys, screen, save }) => {
+    assert.match(screen(), /Todo display[\s\S]*Widget rows[^\n]*12[\s\S]*Widget shortcut[^\n]*Ctrl\+Shift\+T/);
+    keys(down, down, down, down, enter);
+    await save("off", "Widget rows");
+    keys(down, enter);
+    await save("Ctrl+Shift+Y", "Widget shortcut");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { modelCategories: { medium: "fixture/fast" }, todoDisplay: { rows: 0, shortcut: "ctrl+shift+y" } });
+  await open(async ({ keys, screen }) => {
+    assert.match(screen(), /Widget rows[^\n]*Off[\s\S]*Widget shortcut[^\n]*Ctrl\+Shift\+Y/);
+    keys(esc);
+  });
   await open(undefined, "rpc");
   assert.match(notices.at(-1), /terminal UI/);
   assert.equal(await readFile(piSettings, "utf8"), '{"defaultModel":"unchanged"}');

@@ -20,7 +20,7 @@ turnBudget:
 Review the requirements supplied in the task. Return a short verdict and cite the evidence. Do not invent missing context.
 ```
 
-This example has no tools or ambient extensions. If it needs to read files, change `tools` to `[read]`. If it needs a human decision, add `ask` and ensure Ask is callable in the main Pi session. Don't set access-related fields to guess at a permission policy; tool lists and working directories are not an OS sandbox.
+This example has no tools or ambient extensions. If it needs to read files, change `tools` to `[read]`. If it needs a human decision, add `questionnaire` and ensure it is callable in the main Pi session. Don't set access-related fields to guess at a permission policy; tool lists and working directories are not an OS sandbox.
 
 ## Every recognized YAML property
 
@@ -59,7 +59,7 @@ Ordinary list fields in this table accept at most 16 items unless a narrower or 
 ## Select capabilities deliberately
 
 - **Native Pi tools:** `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, `ls` are child-local when granted. Caller hooks do not govern these calls. `cwd` sets the starting directory rather than limiting what can be accessed.
-- **Caller communication:** `ask` goes to the human's main UI and needs a callable caller tool. `ask_supervisor` goes to the immediate calling agent, never to the human. `subagent` enables bounded nesting with child-local `subagent_reply` and `subagent_wait`; don't list those controls as arbitrary forwarded tools.
+- **Caller communication:** `questionnaire` goes to the human's main UI and supports the stock Moshi hook; `ask` remains Pi-only. Each needs a callable tool in the caller. `ask_supervisor` goes to the immediate calling agent, never to the human. `subagent` enables bounded nesting with child-local `subagent_reply` and `subagent_wait`; don't list those controls as arbitrary forwarded tools.
 - **Custom extensions:** Explicit paths identify existing local `.js` or `.ts` files up to 1 MiB. Relative paths are anchored in the workspace’s `.pi/extensions/pi-factorio/` and cannot escape it; avoid untrusted extension code. List the exact granted custom tool name in `tools`. The child checks it before the task starts. Explicitly loading an extension prevents classifying the child as tool-free for recovery.
 - **MCP:** Use `mcp:server/tool` for one tool or `mcp:server` for the selected server's tools. The server must be enabled in personal `mcp.json` or, for a trusted caller project, `.pi/mcp.json`. The child connects only to selected servers. A missing selection fails closed. MCP tools are child-local; no caller proxy or resource tools are provided.
 - **Tool-free workflows:** Use `tools: []`, `extensions: []`, and no `subagentOnlyExtensions`, inherited skills or project context. Use `fresh`. Leaving `tools` out is not tool-free. See the [workflow recovery rules](../../factorio-workflows/references/recovery.md) before relying on checkpoint reuse or retry.

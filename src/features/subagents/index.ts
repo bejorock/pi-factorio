@@ -5,7 +5,7 @@ import { toolCard, toolCardRows } from "../../core/tool-cards.ts";
 import { asRecord } from "../../core/jsonl.ts";
 import { Type, type Static } from "typebox";
 import { childOverridesSchema, validateRawChildOverrides } from "../../core/child-overrides.ts";
-import { TOOL_NAME, toolError } from "../../core/tool-bridge.ts";
+import { humanQuestionTools, TOOL_NAME, toolError } from "../../core/tool-bridge.ts";
 import { discoverAgents } from "./agents.ts";
 import { createForkHandoff } from "./context.ts";
 import { workflowChildStorage } from "../../core/workspace-storage.ts";
@@ -264,7 +264,7 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
       }
       const { agents, errors } = await discoverAgents(ctx.cwd, ctx.isProjectTrusted());
       // Commands cannot dispatch caller tools through Pi's regular tool hooks.
-      const choices = agents.filter(({ tools }) => !tools?.some((tool) => tool === "ask" || tool === "ask_supervisor"));
+      const choices = agents.filter(({ tools }) => !tools?.some((tool) => humanQuestionTools.has(tool) || tool === "ask_supervisor"));
       if (!choices.length) {
         ctx.ui.notify(errors.join("\n") || "No profiles available for direct launch. Profiles using Ask or Ask Supervisor require chat delegation.", "warning");
         return;

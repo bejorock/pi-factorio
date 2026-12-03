@@ -1,13 +1,15 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { registerFactorioConfig } from "./core/settings.ts";
+import { defaultTodoDisplay, readMoshiTodoCompatibility, readTodoDisplay, readTodoGuidance, registerFactorioConfig } from "./core/settings.ts";
 import { registerStatusCommand } from "./core/status.ts";
 import { registerUserMessageStyle } from "./features/appearance/user-message.ts";
 import { registerAsk } from "./features/ask/index.ts";
 import { registerAskIntegration } from "./features/ask/integration.ts";
 import { registerSubagents } from "./features/subagents/index.ts";
+import { registerTodos } from "./features/todos/index.ts";
+import { registerTodoView } from "./features/todos/view.ts";
 import { registerWorkflows } from "./features/workflow/index.ts";
 
-export default function piFactorio(pi: ExtensionAPI): void {
+export default async function piFactorio(pi: ExtensionAPI): Promise<void> {
   if (process.env.FACTORIO_CHILD_SESSION === "1") return;
   registerStatusCommand(pi);
   registerUserMessageStyle(pi);
@@ -16,4 +18,9 @@ export default function piFactorio(pi: ExtensionAPI): void {
   registerAsk(pi, askIntegration);
   registerSubagents(pi);
   registerWorkflows(pi);
+  const [display, moshiTodo, todoGuidance] = await Promise.all([
+    readTodoDisplay().catch(() => defaultTodoDisplay), readMoshiTodoCompatibility().catch(() => false), readTodoGuidance().catch(() => ({})),
+  ]);
+  const observeTodos = registerTodoView(pi, display);
+  registerTodos(pi, observeTodos, moshiTodo, todoGuidance);
 }

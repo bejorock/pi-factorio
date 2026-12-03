@@ -4,19 +4,16 @@ import { Key, Markdown, matchesKey, truncateToWidth, visibleWidth, wrapTextWithA
 import { inlineRail, panelKeys } from "../../core/panel-style.ts";
 import type { Answer, Question } from "./questions.ts";
 
-type Card = { open(): void; close(): Promise<void> };
-
 /** Undefined means cancellation; partial answers never leave the form. */
 export async function showForm(
   ui: Pick<ExtensionUIContext, "custom">,
   questions: Question[],
   signal: AbortSignal,
-  card?: Card,
   onFinish?: (answers: Answer[] | undefined) => void,
+  native = false,
 ): Promise<Answer[] | undefined> {
   if (signal.aborted) return;
   let cancel: (() => void) | undefined;
-  let publish: ReturnType<typeof setTimeout> | undefined;
   try {
     return await ui.custom<Answer[] | undefined>((tui, theme, _kb, done) => {
       let tab = 0;
@@ -86,9 +83,18 @@ export async function showForm(
           const question = questions[tab];
           const caption = multi ? `Ask · ${selected.size}/${questions.length} answered` : "Ask · Choose one";
           const progress = multi ? questions.map((_, i) => selected.has(i) ? "●" : i === tab ? "◉" : "○").join(" ") : "";
-          const lines = [inlineRail(theme, w, caption.length + 4 <= w ? caption : "Ask", progress)];
+          const lines = [native ? theme.fg("accent", "─".repeat(w)) : inlineRail(theme, w, caption.length + 4 <= w ? caption : "Ask", progress)];
           const row = (text: string) => lines.push(...wrapTextWithAnsi(text, w));
-          if (multi) {
+          if (multi && native) {
+            // Moshi verifies the stock questionnaire's untouched tabs before typing.
+            const tabs = questions.map((q, i) => {
+              const text = ` ${selected.has(i) ? "■" : "□"} ${q.header} `;
+              return i === tab ? theme.bg("selectedBg", theme.fg("text", text)) : theme.fg(selected.has(i) ? "success" : "muted", text);
+            });
+            const submit = tab === questions.length ? theme.bg("selectedBg", theme.fg("text", " ✓ Submit ")) : theme.fg(canSubmit() ? "success" : "dim", " ✓ Submit ");
+            row(` ← ${tabs.join(" ")} ${submit} →`);
+            lines.push("");
+          } else if (multi) {
             const tabs = [...questions.map((q, i) => ({ label: `${i + 1} ${q.header}${selected.has(i) ? " ✓" : ""}`, ready: selected.has(i) })),
               { label: "Submit", ready: canSubmit() }];
             row(` ${tabs.map(({ label, ready }, i) => i === tab
@@ -97,12 +103,13 @@ export async function showForm(
             lines.push("");
           }
           if (!question) {
-            row(theme.fg("accent", theme.bold(" Review answers")));
+            row(theme.fg("accent", theme.bold(native ? " Ready to submit" : " Review answers")));
             questions.forEach((q, i) => {
               const answer = selected.get(i);
               row(` ${theme.fg("muted", `${q.header}:`)} ${answer?.answer ?? theme.fg("warning", "(unanswered)")}`);
             });
             if (!canSubmit()) row(theme.fg("warning", " Answer every question before submitting."));
+            else if (native) row(theme.fg("success", " Press Enter to submit"));
           } else {
             row(theme.bold(` ${question.question}`));
             lines.push("");
@@ -141,25 +148,23 @@ export async function showForm(
           if (multi) hints.push(w < 58 ? "Tab Switch" : "Tab/←/→ Switch step");
           hints.push("Esc Cancel");
           let hintLine = "";
-          for (const hint of hints) {
+          if (native) {
+            row(theme.fg("dim", multi ? " Tab/←→ navigate • ↑↓ select • Enter confirm • Esc cancel" : " ↑↓ navigate • Enter select • Esc cancel"));
+          } else for (const hint of hints) {
             const joined = hintLine ? `${hintLine} · ${hint}` : hint;
             if (hintLine && visibleWidth(joined) + 1 > w) {
               row(" " + panelKeys(theme, hintLine));
               hintLine = hint;
             } else hintLine = joined;
           }
-          row(" " + panelKeys(theme, hintLine));
-          lines.push(inlineRail(theme, w));
-          const rendered = lines.map((line) => truncateToWidth(line, w));
-          if (card && !publish && !finished) publish = setTimeout(() => { if (!finished) card.open(); }, 100);
-          return rendered;
+          if (!native) row(" " + panelKeys(theme, hintLine));
+          lines.push(native ? theme.fg("accent", "─".repeat(w)) : inlineRail(theme, w));
+          return lines.map((line) => truncateToWidth(line, w));
         },
         invalidate() { markdown?.invalidate(); },
       };
     }, { blocked: { kind: "question", message: "Pi has a question" } });
   } finally {
-    if (publish) clearTimeout(publish);
     if (cancel) signal.removeEventListener("abort", cancel);
-    await card?.close();
   }
 }

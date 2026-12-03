@@ -1,6 +1,6 @@
 # Foundation completion gates
 
-The goal is to prove the pieces Factorio features share without making them depend on one another. The reference journey now includes a standalone Pi child calling a granted tool in its parent. Ask still uses the same dialog and event lifecycle. A live phone test gates claiming Moshi support, not feature work.
+The goal is to prove the pieces Factorio features share without making them depend on one another. The reference journey now includes a standalone Pi child calling a granted tool in its parent. Ask still uses the same dialog and event lifecycle. The stock Moshi gateway has been tested locally; a paired handset was not part of that test.
 
 | Area | Verified today | What closes the gate |
 | --- | --- | --- |
@@ -11,11 +11,11 @@ The goal is to prove the pieces Factorio features share without making them depe
 | Long-running subagents | Real Pi verifies that a short wait leaves the same child alive, status finds it, and a queued parent-tool call runs under the rejoin dispatcher. Unit tests cover repeated waits, in-progress tools, retained results, and cancellation on shutdown. | Keep wait limits separate from child lifetime. No persistence or reconnect across parent sessions. |
 | Subagent context and directory | Real Pi fixtures verify one shared summary for a mixed batch of eight tasks, no summary for fresh siblings, fresh fallback on summary failure, and native reads resolving against each child's configured directory. Projection tests cover compaction, context edits, and branches. Only user/project agent definitions are used. | Keep recoverable workflow-agent context fresh, and use the caller dispatcher only for caller-session requests. |
 | Workflow engine | Trusted JavaScript bodies support top-level `await` and `return`, literal metadata, and per-run phase progress snapshots. Engine tests cover branches, concurrency, failures and cleanup. A real Pi session verifies promptless launch, normal tool validation and policy blocks, and cancellation through Pi's existing dispatcher. | The launcher supports a picker, progress, attached subagents, and opt-in checkpoint recovery; see the workflow guide for limits. |
-| Moshi | Opt-in native `QuestionAsked`/`QuestionResolved` envelopes follow the `pi-workflow` format and are tested with a local socket. The card needs question content; it carries no reply. Public Factorio events are still metadata-only. | Verify the card appears and clears on a paired phone. Verify native answering and stale-card rejection before claiming phone input support. |
+| Moshi | With the stock 0.4.71 hook, the real Pi terminal accepted single and batched `questionnaire` answers through the gateway, rejected a partially answered batch, and cleared the prompt. The transcript gateway also projected Factorio Todo checklists. | Exercise the same flows on a paired handset when available. |
 
 ## Order of work
 
-- When testing on a paired phone, use the opt-in instructions in the [Ask guide](../src/features/ask/README.md). Verify a visible card closes after both terminal submission and Esc. If testing phone input, confirm a stale card cannot answer the next dialog.
+- When testing on a paired phone, use the stock hook setup in the [Ask guide](../src/features/ask/README.md). Verify a visible card closes after both terminal submission and Esc. If testing phone input, confirm a stale card cannot answer the next dialog.
 - Keep launch, agent discovery, models, permissions, and workflow scheduling outside the attached channel. Build any future workflow on the standalone subagent runner, not the other way around.
 
 A workflow installed from the npm tarball was exercised in a real Pi terminal: Bash output passed to a standalone child, active and completed phase display, and Escape cancelling an active child. The model responses came from a local scripted fixture. A separate Pi SDK test reopens a saved session and resumes an interrupted checkpoint without repeating the recorded Bash call; tests also reject unknown effects, changed inputs, and competing recovery claims. A dedicated authorization policy, teams, and adoption of in-flight children across restart remain outside scope.

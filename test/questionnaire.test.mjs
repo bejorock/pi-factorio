@@ -1,9 +1,5 @@
 import assert from "node:assert/strict";
-import { EventEmitter, once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import piFactorio from "../src/index.ts";
@@ -15,7 +11,7 @@ const questions = [
   { question: "Write a note?", header: "Note", options: [{ label: "Yes" }, { label: "No" }] },
 ];
 const keys = { down: "\x1b[B", tab: "\t", enter: "\r", esc: "\x1b", pageUp: "\x1b[5~", pageDown: "\x1b[6~" };
-const theme = { fg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
+const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
 
 function harness({ mode = "tui", hasUI = true } = {}) {
   const hooks = new Map();
@@ -23,7 +19,11 @@ function harness({ mode = "tui", hasUI = true } = {}) {
   const events = new EventEmitter();
   const history = [];
   for (const suffix of ["opened", "closed"]) events.on(`factorio:ask:${suffix}`, (event) => history.push([suffix, event]));
-  piFactorio({ events, on: (event, fn) => hooks.set(event, [...(hooks.get(event) ?? []), fn]), registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {} });
+  piFactorio({
+    events: { emit: events.emit.bind(events), on(name, handler) { events.on(name, handler); return () => events.off(name, handler); } },
+    on: (event, fn) => hooks.set(event, [...(hooks.get(event) ?? []), fn]),
+    registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {},
+  });
   const ui = {
     select: () => assert.fail("select was not expected"),
     custom(factory) {
@@ -42,7 +42,7 @@ function harness({ mode = "tui", hasUI = true } = {}) {
     });
   };
   return {
-    run, ask: (q = questions, signal) => run("ask", { questions: q }, signal), ui, history, events,
+    run, ask: (q = questions, signal) => run("ask", { questions: q }, signal), ui, history, events, tools,
     reload: async () => {
       for (const handler of hooks.get("session_shutdown")) await handler({ type: "session_shutdown", reason: "reload" });
     },
@@ -199,95 +199,29 @@ test("Ask supports RPC choices and does not invent answers without UI", async ()
   assert.deepEqual(headless.history, []);
 });
 
-test("Moshi is opt-in and pairs the rendered native card with a close, without carrying answers", { timeout: 5000 }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "factorio-moshi-"));
-  const path = join(dir, "moshi.sock");
-  const messages = [];
-  const received = new EventEmitter();
-  const server = createServer((socket) => {
-    let reply = "";
-    socket.setEncoding("utf8").on("data", (data) => { reply += data; });
-    socket.on("end", () => { messages.push(JSON.parse(reply)); received.emit("message"); });
-  });
-  server.listen(path);
-  try {
-    await once(server, "listening");
-    const env = { ...process.env };
-    t.after(() => { for (const key of ["MOSHI_SOCKET_PATH", "FACTORIO_MOSHI_ASK", "TMUX", "TMUX_PANE", "HERDR_ENV", "PI_SUBAGENT_CHILD"]) {
-      if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
-    } });
-    process.env.MOSHI_SOCKET_PATH = path;
-    process.env.TMUX = "/tmp/test-tmux,123,0";
-    process.env.TMUX_PANE = "%1";
-    delete process.env.HERDR_ENV;
-    delete process.env.PI_SUBAGENT_CHILD;
-    delete process.env.FACTORIO_MOSHI_ASK;
-    const disabled = harness();
-    const silent = disabled.ask();
-    disabled.render();
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    disabled.press("esc");
-    await silent;
-    assert.deepEqual(messages, []);
-
-    process.env.FACTORIO_MOSHI_ASK = "1";
-    const neverRendered = harness();
-    const queued = neverRendered.ask();
-    neverRendered.press("esc");
-    await queued;
-    assert.deepEqual(messages, []);
-
-    const visible = harness();
-    const [question] = structuredClone(questions);
-    const preview = "😀".repeat(2500);
-    question.options[0].preview = preview;
-    const pending = visible.ask([question]);
-    assert.match(visible.render(), /Preview.*PgUp\/PgDn/);
-    await once(received, "message");
-    const [open] = messages;
-    assert.equal(open.type, "session.update");
-    assert.equal(open.source, "pi");
-    assert.equal(open.eventName, "QuestionAsked");
-    assert.equal(open.sessionId, "test-session");
-    assert.equal(open.toolName, "ask");
-    assert.equal(open.tmuxPane, "%1");
-    assert.equal(open.tmuxSocket, "/tmp/test-tmux");
-    const clipped = "😀".repeat(2047) + "…";
-    const { toolUseId } = open.interactivePrompt;
-    assert.equal(typeof toolUseId, "string");
-    assert.deepEqual(open.interactivePrompt, { kind: "question", toolUseId, questions: [{
-      ...question, multiSelect: false, options: [{ ...question.options[0], preview: clipped }, question.options[1]],
-    }] });
-    visible.press("down", "enter");
-    assert.deepEqual((await pending).details.answers, [answer(0, "Skip")]);
-    assert.equal(messages.length, 2);
-    assert.equal(messages[1].sessionId, open.sessionId);
-    assert.equal(messages[1].eventName, "QuestionResolved");
-    assert.deepEqual(messages[1].interactivePrompt, { kind: "question", toolUseId });
-    assert.equal(messages[1].message, undefined);
-
-    const reloading = harness();
-    const interrupted = reloading.ask();
-    reloading.render();
-    await once(received, "message");
-    reloading.press("enter");
-    await reloading.reload();
-    assert.deepEqual((await interrupted).details, { answers: [], cancelled: true });
-    assert.equal(messages.length, 4);
-    const nextId = messages[2].interactivePrompt.toolUseId;
-    assert.notEqual(nextId, toolUseId);
-    assert.equal(messages[3].eventName, "QuestionResolved");
-    assert.deepEqual(messages[3].interactivePrompt, { kind: "question", toolUseId: nextId });
-
-    process.env.MOSHI_SOCKET_PATH = join(dir, "missing.sock");
-    const offline = harness();
-    const noMoshi = offline.ask([questions[0]]);
-    offline.render();
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    offline.press("enter");
-    assert.deepEqual((await noMoshi).details.answers, [answer(0, "Run")]);
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-    await rm(dir, { recursive: true, force: true });
-  }
+test("questionnaire exposes the stock hook contract and accepts the terminal batch sequence", async () => {
+  const { run, render, press, tools } = harness();
+  assert.equal(tools.get("ask").exposure, "codemode");
+  const tool = tools.get("questionnaire");
+  assert.equal(tool.executionMode, "sequential");
+  assert.deepEqual(tool.parameters.properties.questions.items.required, ["id", "label", "prompt", "options"]);
+  const input = { questions: questions.map(({ header, question, options }, i) => ({ id: `q${i + 1}`, label: header, prompt: question, options })) };
+  const invalid = await run("questionnaire", { questions: [input.questions[0], { ...input.questions[1], id: "q1" }] });
+  assert.equal(invalid.details.error, "duplicate_id");
+  input.questions[0].options = [{ ...input.questions[0].options[0], preview: "**Pi-only preview**" }, input.questions[0].options[1]];
+  const pending = run("questionnaire", input);
+  assert.match(render(), /←.*□ Tests.*□ Note.*✓ Submit.*→/);
+  assert.match(render(), /> 1\. Run\n {5}Check the change\n {2}2\. Skip/);
+  assert.match(render(), /Pi-only preview/);
+  assert.match(render(), /Tab\/←→ navigate • ↑↓ select • Enter confirm • Esc cancel/);
+  press("down", "enter");
+  assert.match(render(), /■ Tests.*□ Note/);
+  press("enter");
+  assert.match(render(), /Ready to submit/);
+  press("enter");
+  assert.deepEqual((await pending).details, { answers: [answer(0, "Skip"), answer(1, "Yes")], cancelled: false });
+  const single = run("questionnaire", { questions: [input.questions[0]] });
+  assert.match(render(), /↑↓ navigate • Enter select • Esc cancel/);
+  press("enter");
+  assert.deepEqual((await single).details, { answers: [answer(0, "Run")], cancelled: false });
 });

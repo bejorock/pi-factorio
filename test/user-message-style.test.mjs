@@ -16,6 +16,7 @@ function loadFactorio() {
 
 const theme = { fg: (_role, text) => text };
 const clean = (lines) => lines.map(stripTerminalSequences);
+const sessionManager = { getSessionId: () => "appearance-test", getBranch: () => [] };
 
 test("Factorio automatically styles only terminal user messages and restores Pi's renderer on shutdown", () => {
   initTheme("dark");
@@ -26,7 +27,7 @@ test("Factorio automatically styles only terminal user messages and restores Pi'
   const narrow = message.render(20);
   const normal = message.render(80);
   const handlers = loadFactorio();
-  const start = (ctx) => { for (const handler of handlers.get("session_start")) handler({}, ctx); };
+  const start = (ctx) => { for (const handler of handlers.get("session_start")) handler({}, { ...ctx, sessionManager }); };
   let currentTheme = theme;
   const ui = { get theme() { return currentTheme; } };
   start({ mode: "rpc", ui });
@@ -71,7 +72,7 @@ test("preserves another renderer's trailing rows and does not overwrite a later 
   const stock = message.render(80);
   prototype.render = function(width) { return [...original.call(this, width), "Activity row"]; };
   const handlers = loadFactorio();
-  const ctx = { mode: "tui", ui: { theme } };
+  const ctx = { mode: "tui", ui: { theme }, sessionManager };
   try {
     for (const start of handlers.get("session_start")) start({}, ctx);
     const styled = prototype.render;
