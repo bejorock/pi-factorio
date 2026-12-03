@@ -138,17 +138,18 @@ test("workflow cards show active Pi tools and agent stages, then replace progres
   const run = h.run((update) => updates.push(update));
   const waitRow = async (label, progress, phase) => {
     for (let i = 0; i < 100; i++) {
-      if (updates.some(({ details: { card } }) => card.phase === phase && card.rows.some((row) => row.label === label && row.progress === progress))) return;
+      const card = updates.find(({ details: { card } }) => card.phase === phase && card.rows.some((row) => row.label === label && row.progress === progress))?.details.card;
+      if (card) return card;
       await sleep(20);
     }
     assert.fail(`Missing ${label} / ${progress}: ${JSON.stringify(updates)}`);
   };
-  await waitRow("read", "Running tool", "Gather");
+  assert.equal((await waitRow("read", "Running tool", "Gather")).runningChildren, undefined);
   read.resolve({ result: { content: [] }, isError: false });
   const report = await ready.promise;
   await waitRow("review", "Starting", "Review");
   report({ kind: "provider" });
-  await waitRow("review", "Waiting for provider", "Review");
+  assert.deepEqual((await waitRow("review", "Waiting for provider", "Review")).runningChildren, { count: 1, progress: "Waiting for provider" });
   report({ kind: "generating" });
   await waitRow("review", "Generating response", "Review");
   exit.resolve({ status: "completed", text: "PRIVATE REPORT" });
@@ -156,6 +157,7 @@ test("workflow cards show active Pi tools and agent stages, then replace progres
   assert.equal(result.details.status, "completed");
   assert.match(result.content[0].text, /PRIVATE REPORT/);
   assert.ok(result.details.card.rows.every((row) => !row.progress));
+  assert.equal(result.details.card.runningChildren, undefined);
   assert.doesNotMatch(JSON.stringify(updates), /PRIVATE PATH|PRIVATE TASK|PRIVATE REPORT/);
 });
 

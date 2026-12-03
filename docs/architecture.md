@@ -14,6 +14,12 @@ Pi Factorio extends Pi in one npm package. Pi still owns the agent loop and sess
 
 Factorio’s overlays share `src/core/panel-style.ts` for themed frames, context lines, selection marks, and key hints; Pi still owns placement, focus, and native pickers. Ask uses the same styling inline but keeps its raw numbered option rows for terminal integrations. Tool cards and transcript viewers use a quiet gutter to separate content from status and labels. These are presentation helpers: they don't change tool results, shortcuts, or what gets stored. The visual references were [Charm’s Gum](https://github.com/charmbracelet/gum/) for simple, keyboard-first lists and [Pi OMP’s gallery](https://github.com/QuangThai/pi-omp-theme#surface-gallery) for quiet gutters and status hierarchy.
 
+## Herdr companion
+
+The Herdr companion runs only in parent Pi terminal sessions with Herdr's pane and socket environment. It translates Pi lifecycle and tool hooks, live Factorio progress, and committed Todo counts into fixed labels on the existing Pi row. Socket updates are coalesced, time-limited, and cleared on shutdown. They never register an agent or report a session reference. The managed Herdr Pi hook continues to own lifecycle and session restore.
+
+Factorio claims one balanced `herdr:blocked` signal while a Factorio question is open or a standard Pi extension dialog needs input during a turn. Pi's generic `custom` UI event includes nonblocking overlays, so the companion uses Factorio's own Ask events for that form and ignores other custom UI. A child waiting for its parent agent to reply is not a human blocker. The companion sends neither interaction payloads nor results and is independent of Moshi.
+
 ## What to bring over from `pi-workflow`
 
 Use the sibling checkout (`../pi-workflow`) as reference, not as a runtime dependency. Port a behavior and its tests together; preserve deliberate compatibility, not the layout of the old entry point. Ask follows the stock Moshi-compatible `questionnaire` contract while keeping a Pi-only callable `ask`. Before copying code, identify the source revision, confirm redistribution terms, and preserve required notices. The reference manifest declares MIT, but the checked-out repository has no tracked license file; verify the terms for the files being ported.

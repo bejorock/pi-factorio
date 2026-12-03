@@ -706,7 +706,9 @@ return [review.content[0].text, ...failures].join("\\n");`);
   });
   const unsubscribe = session.subscribe((event) => {
     if (event.type === "tool_execution_update" && event.toolName === "workflow_run"
-      && event.partialResult?.details?.card?.rows.some((row) => row.label === "wf-reviewer" && row.progress === "Waiting for provider")) shown.resolve();
+      && event.partialResult?.details?.card?.rows.some((row) => row.label === "wf-reviewer" && row.progress === "Waiting for provider")
+      && event.partialResult.details.card.runningChildren?.count === 1
+      && event.partialResult.details.card.runningChildren.progress === "Waiting for provider") shown.resolve();
   });
   // Keep the process alive for the card's deliberately unreferenced refresh timer.
   let timedOut = false;

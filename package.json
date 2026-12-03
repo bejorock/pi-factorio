@@ -1,6 +1,6 @@
 {
   "name": "pi-factorio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Questionnaires, subagents, and scriptable workflows for the Pi coding agent",
   "type": "module",
   "license": "UNLICENSED",

@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import { matchesKey } from "@earendil-works/pi-tui";
-import { toolCard, toolCardRows } from "../../core/tool-cards.ts";
+import { toolCard, toolCardRows, type ToolCardRow } from "../../core/tool-cards.ts";
 import { asRecord } from "../../core/jsonl.ts";
 import { Type, type Static } from "typebox";
 import { childOverridesSchema, validateRawChildOverrides } from "../../core/child-overrides.ts";
@@ -61,7 +61,7 @@ function readBatch(input: Static<typeof parameters>): Batch | undefined {
   return { parallel, tasks: items };
 }
 
-export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRunner()): void {
+export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRunner(), directProgress?: (rows: readonly ToolCardRow[] | undefined) => void): void {
   const batches = registerSubagentBatches(pi);
   registerSubagentRuns(pi, batches.liveStandalone);
   registerSubagentInventory(pi);
@@ -280,15 +280,21 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
         return { consume: true };
       });
       const unavailable: CallerDispatch = async () => ({ result: toolError("Caller tools require chat delegation."), isError: true });
+      const progress = (rows: readonly ToolCardRow[] | undefined) => {
+        try { directProgress?.(rows); } catch { /* Presentation is advisory. */ }
+      };
       try {
         ctx.ui.setStatus("factorio-subagents", `Running ${agent} (Esc to cancel)`);
+        progress([]);
         const result = await launch({ agent, task, context: "fresh", attachedOnly: true }, abort.signal, (update) => {
+          if (directProgress) progress(toolCardRows(asRecord(update.details)?.tasks));
           const model = update?.details?.tasks?.[0]?.model;
           if (model) ctx.ui.setStatus("factorio-subagents", `Running ${agent} · ${model} (Esc to cancel)`);
         }, ctx, unavailable);
         const text = result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
         ctx.ui.notify(`${agent}: ${text}`, result.isError ? "error" : "info");
       } finally {
+        progress(undefined);
         unsubscribe();
         ctx.ui.setStatus("factorio-subagents", undefined);
       }

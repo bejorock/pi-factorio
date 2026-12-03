@@ -4,8 +4,8 @@ Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.exten
 
 ## Prepare without publishing
 
-1. Confirm the public npm name/scope and publishing account. `pi-factorio` is the current proposal; an npm `404` is not proof you can claim it. Confirm the distribution license and add its text if applicable. `UNLICENSED` is a placeholder, not an open-source license. Confirm the source repository before adding repository or issue-tracker links.
-2. Match `package.json`, the lockfile, and the top version heading in `CHANGELOG.md`.
+1. Confirm the publishing account can release the existing public `pi-factorio` package. Keep the existing `UNLICENSED` metadata unless the owner explicitly chooses a license.
+2. Choose an unpublished version. Match `package.json`, the lockfile, and the top version heading in `CHANGELOG.md`.
 3. From the project root, run:
 
    ```sh
@@ -21,23 +21,25 @@ Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.exten
 
    ```sh
    release_dir="$(mktemp -d)"
+   release_version="$(node -p 'require("./package.json").version')"
+   tarball="$release_dir/pi-factorio-$release_version.tgz"
    npm pack --pack-destination "$release_dir"
-   tar -tzf "$release_dir/pi-factorio-0.1.0.tgz"
+   tar -tzf "$tarball"
    ```
 
-   Adjust the filename to match npm’s output if you change the name or version. Confirm the tarball contains only the package manifest, README, changelog, source, skills and docs, plus the agreed license if applicable. Do not ship tests, prototypes, plans, session data, or credentials.
+   Confirm the tarball contains only the package manifest, README, changelog, source, skills and docs, plus the agreed license if applicable. Do not ship tests, prototypes, plans, session data, or credentials.
 
 ## Publish only after approval
 
 Pushing to GitHub does not publish to npm. After the owner has approved public distribution, ensure the publishing account has 2FA enabled. Sign in with `npm login --registry=https://registry.npmjs.org/` if needed and verify the account with `npm whoami --registry=https://registry.npmjs.org/`. From the source checkout, repeat the checks above and use the reviewed tarball, not a different build:
 
 ```sh
-npm publish "$release_dir/pi-factorio-0.1.0.tgz" --access public --registry=https://registry.npmjs.org/
+npm publish "$tarball" --access public --registry=https://registry.npmjs.org/
 ```
 
 Publishing a tarball does not run the checkout’s `prepublishOnly` hook; do not skip the explicit check and test commands above. Use npm’s 2FA prompt when required. An npm name/version cannot be republished, even after removal. See [npm’s publishing guide](https://docs.npmjs.com/creating-and-publishing-unscoped-public-packages/) and [Pi’s package documentation](https://docs.pi.dev/latest/packages).
 
-After publication, test the registry install in a disposable Pi configuration. Substitute the published name and version if they differ:
+After publication, test the exact registry version in a disposable Pi configuration:
 
 ```sh
 (
@@ -46,7 +48,7 @@ After publication, test the registry install in a disposable Pi configuration. S
   trap 'rm -rf "$smoke_dir"' EXIT
   cd "$smoke_dir"
   export PI_CODING_AGENT_DIR="$smoke_dir/config"
-  pi install npm:pi-factorio@0.1.0
+  pi install "npm:pi-factorio@$release_version"
   pi --no-session
 )
 ```

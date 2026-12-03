@@ -37,6 +37,12 @@ In the terminal, subagent and workflow results show compact status cards. Expand
 
 Ask Pi to track a checklist with `todo`, then open `/todos` to browse the current session branch. The widget above the editor shows active work; **Ctrl+Shift+T** collapses or expands it. [Todo setup and the switch from RPIV](src/features/todos/README.md) explain how to disable RPIV before loading Factorio's identically named tool and command. Factorio does not change your Pi configuration or import old RPIV tasks.
 
+## Herdr status
+
+In a Herdr pane with the [official Pi integration](https://herdr.dev/tui/docs/integrations/) installed, Factorio automatically adds activity to the existing Pi agent row: for example, **Working · Waiting for provider**, **Working · Running Bash**, or **Working · Workflow · 3 agents running**. Factorio questionnaires and standard Pi extension dialogs that need an answer during a turn show **Blocked · Waiting for your answer**. Browsing `/workflow-runs` or another read-only panel does not block the agent.
+
+Herdr's Pi integration still owns agent state, waits, and session restore. Factorio doesn't create rows for child agents or send prompt text, paths, or results. [Custom Herdr sidebar rows](https://herdr.dev/tui/docs/configuration/) can use `factorio_activity` and `factorio_todo` for the activity and Todo counts. No settings changes are needed for the status label. This is local status only, not remote answering; Moshi is separate.
+
 ## Extension events
 
 Other extensions in the same Pi session can subscribe with `pi.events.on` to [`factorio:ask:opened` and `factorio:ask:closed`](src/features/ask/README.md). Those events contain request metadata, not question text or answers. [Todo change, reset, and snapshot events](skills/factorio-todos/references/events.md) let same-process extensions observe the active task list. Use Pi's standard `tool_execution_start` and `tool_execution_end` hooks to observe Factorio tool calls; subagents and workflows do not publish their own lifecycle events, and a parent hook does not see tools executed locally in child Pi processes.
@@ -60,6 +66,7 @@ src/
   core/          Shared harness code and the status smoke command
   features/
     ask/         Ask users questions and validate answers
+    herdr/       Show Pi and Factorio activity in Herdr
     notes/       Capture and retrieve notes
     todos/       Track actionable tasks and their status
     permission/  Decide which actions require approval

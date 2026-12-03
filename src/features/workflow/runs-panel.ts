@@ -374,7 +374,7 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
       const started = performance.now();
       // Ephemeral card metadata only; never enters the run journal or inspector history.
       const agentProgress = new Map<string, string>();
-      const direct = new Map<number, readonly ToolCardRow[]>();
+      const direct = new Map<number, { rows: readonly ToolCardRow[]; delegated?: true }>();
       const refresh = () => { if (active === run) { scheduleRefresh(); update?.(); } };
       refresh();
       return {
@@ -403,13 +403,13 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
           refresh();
         },
         activityStarted(sequence: number, name: string) {
-          direct.set(sequence, [{ label: name, status: "running", progress: "Running tool" }]);
+          direct.set(sequence, { rows: [{ label: name, status: "running", progress: "Running tool" }] });
           refresh();
         },
         activityEnded(sequence: number) { if (direct.delete(sequence)) refresh(); },
         subagentProgress(sequence: number, rows: readonly ToolCardRow[]) {
           if (!direct.has(sequence) || !rows.length) return;
-          direct.set(sequence, rows);
+          direct.set(sequence, { rows, delegated: true });
           refresh();
         },
         agentActivity(key: string, attempt: number, kind: SubagentActivity) {
@@ -434,14 +434,17 @@ export function registerWorkflowRuns(pi: ExtensionAPI, replayPhase?: (ctx: Exten
         card(status?: string) {
           const agents = [...run.agents.values()];
           const phases = run.progress?.phases ?? [];
-          const rows: ToolCardRow[] = [
-            ...agents.filter((agent) => agent.status === "running").map(({ key }) => ({ label: key, status: "running", progress: agentProgress.get(key) ?? "Starting" })),
-            ...[...direct.values()].flat(),
+          const running = agents.filter((agent) => agent.status === "running").map(({ key }) => ({ label: key, status: "running", progress: agentProgress.get(key) ?? "Starting" }));
+          const activities = [...direct.values()];
+          const rows: ToolCardRow[] = [...running, ...activities.flatMap(({ rows }) => rows),
             ...agents.filter((agent) => agent.status !== "running").map(({ key, status }) => ({ label: key, status })),
           ];
+          // Direct Pi tools and phase rows are not child agents. Include only real delegated work in the live rollup.
+          const children = status === undefined ? [...running, ...activities.flatMap(({ delegated, rows }) => delegated ? rows.filter(({ status }) => status === "running") : [])] : [];
           return { title: run.name, runId: id, status: status ?? run.controls?.state() ?? "running", elapsedMs: performance.now() - started,
             phase: phases.find((phase) => phase.status === "active")?.title,
             counts: agents.length ? agentSummary(agents) : undefined,
+            ...(children.length && { runningChildren: { count: children.length, ...(children.length === 1 && { progress: children[0].progress }) } }),
             rows: rows.length ? rows : phases.map(({ title, status }) => ({ label: title, status })) };
         },
         refresh,
