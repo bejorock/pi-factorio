@@ -4,7 +4,7 @@ Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.exten
 
 ## Prepare without publishing
 
-1. Confirm the publishing account can release the existing public `pi-factorio` package. Keep the existing `UNLICENSED` metadata unless the owner explicitly chooses a license.
+1. Confirm the publishing account can release the existing public `pi-factorio` package. Keep the `MIT` metadata in sync with the root [LICENSE](../LICENSE) file.
 2. Choose an unpublished version. Match `package.json`, the lockfile, and the top version heading in `CHANGELOG.md`.
 3. From the project root, run:
 
@@ -27,7 +27,7 @@ Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.exten
    tar -tzf "$tarball"
    ```
 
-   Confirm the tarball contains only the package manifest, README, changelog, source, skills and docs, plus the agreed license if applicable. Do not ship tests, prototypes, plans, session data, or credentials.
+   Confirm the tarball contains only the package manifest, README, changelog, license, source, skills, and docs. Do not ship tests, prototypes, plans, session data, or credentials.
 
 ## Publish only after approval
 

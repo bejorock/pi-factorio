@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## [0.3.1]
+
+- **License:** Pi Factorio is now licensed under the [MIT License](LICENSE).
+
+## [0.3.0]
 
 - **Breaking — Ask:** `questionnaire` is now the only tool for human questions in Pi and Moshi. Replace `ask` in grants and calls; see the [migration guide](src/features/ask/README.md#migrate-from-ask). `ask_supervisor` and the Ask adapter API are unchanged.
 

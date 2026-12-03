@@ -58,7 +58,7 @@ try {
       `Unexpected tarball file: ${path}`,
     );
   }
-  for (const path of ["package.json", "README.md", "CHANGELOG.md", "src/features/workflow/isolated-worker.mjs", "src/features/workflow/state-worker.mjs", ...skillPaths,
+  for (const path of ["package.json", "README.md", "CHANGELOG.md", "LICENSE", "src/features/workflow/isolated-worker.mjs", "src/features/workflow/state-worker.mjs", ...skillPaths,
     ...manifest.pi.extensions.map((path) => path.replace(/^\.\//, ""))]) {
     assert.ok(paths.has(path), `Missing tarball file: ${path}`);
   }
@@ -70,7 +70,8 @@ try {
     assert.ok(!existsSync(join(installRoot, "node_modules", peer)), `Unexpected installed host peer: ${peer}`);
   }
   const installed = join(installRoot, "node_modules", manifest.name);
-  for (const path of skillPaths) {
+  assert.equal(json(join(installed, "package.json")).license, manifest.license);
+  for (const path of ["LICENSE", ...skillPaths]) {
     assert.deepEqual(readFileSync(join(installed, path)), readFileSync(join(root, path)), `Installed ${path} differs from the source`);
   }
   node([piCli, "install", installed], project);
