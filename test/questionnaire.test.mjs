@@ -22,7 +22,7 @@ function harness({ mode = "tui", hasUI = true } = {}) {
   piFactorio({
     events: { emit: events.emit.bind(events), on(name, handler) { events.on(name, handler); return () => events.off(name, handler); } },
     on: (event, fn) => hooks.set(event, [...(hooks.get(event) ?? []), fn]),
-    registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {},
+    registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, registerFlag() {}, getFlag() { return false; },
   });
   const ui = {
     select: () => assert.fail("select was not expected"),

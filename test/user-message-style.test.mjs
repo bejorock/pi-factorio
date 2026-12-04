@@ -8,7 +8,8 @@ function loadFactorio() {
   const handlers = new Map();
   piFactorio({
     registerTool() {},
-    registerCommand() {},
+    registerCommand() {}, registerFlag() {}, getFlag() { return false; },
+    events: { on: () => () => {} },
     on(event, handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
   });
   return handlers;
@@ -27,7 +28,7 @@ test("Factorio automatically styles only terminal user messages and restores Pi'
   const narrow = message.render(20);
   const normal = message.render(80);
   const handlers = loadFactorio();
-  const start = (ctx) => { for (const handler of handlers.get("session_start")) handler({}, { ...ctx, sessionManager }); };
+  const start = (ctx) => { for (const handler of handlers.get("session_start")) handler({}, { cwd: process.cwd(), isProjectTrusted: () => false, ...ctx, sessionManager }); };
   let currentTheme = theme;
   const ui = { get theme() { return currentTheme; } };
   start({ mode: "rpc", ui });
@@ -72,7 +73,7 @@ test("preserves another renderer's trailing rows and does not overwrite a later 
   const stock = message.render(80);
   prototype.render = function(width) { return [...original.call(this, width), "Activity row"]; };
   const handlers = loadFactorio();
-  const ctx = { mode: "tui", ui: { theme }, sessionManager };
+  const ctx = { cwd: process.cwd(), isProjectTrusted: () => false, mode: "tui", ui: { theme }, sessionManager };
   try {
     for (const start of handlers.get("session_start")) start({}, ctx);
     const styled = prototype.render;

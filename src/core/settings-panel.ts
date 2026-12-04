@@ -9,29 +9,34 @@ export interface SettingsSection {
   rows: readonly SettingsRow[];
 }
 
-export interface SettingsRow {
+export type SettingsRow = {
   label: string;
   value(): string;
   help: string | (() => string);
+} & ({ open(): Promise<void> } | {
   choices(): readonly { label: string; value: string; description?: string }[];
   save(value: string): Promise<void>;
-}
+});
 
-export function showSettingsPanel(ctx: ExtensionContext, path: string, sections: readonly SettingsSection[], installClose: (close: () => void) => void) {
-  return ctx.ui.custom<void>((tui, theme, keys, done) => {
+export async function showSettingsPanel(ctx: ExtensionContext, path: string, sections: readonly SettingsSection[], installClose: (close: () => void) => void,
+  options: { title?: string; scope?: string; notice?: string } = {}) {
+  let openNext: (() => Promise<void>) | undefined;
+  await ctx.ui.custom<void>((tui, theme, keys, done) => {
     const rows = sections.flatMap(({ rows }) => rows);
     let selected = 0;
     let editor: { input: Input; list: SelectList; filter: () => void } | undefined;
     let saving = false;
     let closed = false;
     let focused = false;
-    let notice = "Changes are saved immediately.";
+    const defaultNotice = options.notice ?? "Changes are saved immediately.";
+    let notice = defaultNotice;
     let error = false;
     const render = () => { if (!closed) tui.requestRender(); };
     const finish = () => { if (!closed) { closed = true; done(); } };
     installClose(finish);
     const back = () => { editor = undefined; render(); };
     function edit(row: SettingsRow) {
+      if ("open" in row) { openNext = row.open; finish(); return; }
       const items = [...row.choices()];
       if (!items.length) return;
       const input = new Input();
@@ -98,9 +103,9 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
           lines.push(...items.slice(start, start + page), theme.fg("muted", safeTerminalText(typeof row.help === "function" ? row.help() : row.help)));
         }
         const help = editor ? (inner < 48 ? "Enter Save · Esc Back" : "Type to filter · ↑↓ Move · Enter Save · Esc Back") : "↑↓ Move · Enter Edit · Esc Close";
-        return framedPanel(theme, width, "Factorio settings",
+        return framedPanel(theme, width, options.title ?? "Factorio settings",
           [...lines.slice(0, Math.max(0, capacity - 1)), theme.fg(error ? "error" : "dim", safeTerminalText(notice))], panelKeys(theme, help), {
-            context: `User settings · ${safeTerminalText(path)}`,
+            context: `${options.scope ?? "User settings"} · ${safeTerminalText(path)}`,
           });
       },
       invalidate() { editor?.input.invalidate(); editor?.list.invalidate(); },
@@ -111,7 +116,7 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
         const up = keys.matches(data, "tui.select.up");
         const down = keys.matches(data, "tui.select.down");
         if (editor) {
-          if (cancel) { notice = "Changes are saved immediately."; error = false; back(); return; }
+          if (cancel) { notice = defaultNotice; error = false; back(); return; }
           if (confirm) {
             const item = editor.list.getSelectedItem();
             if (item) editor.list.onSelect?.(item);
@@ -124,4 +129,5 @@ export function showSettingsPanel(ctx: ExtensionContext, path: string, sections:
       },
     } satisfies Focusable & import("@earendil-works/pi-tui").Component;
   }, panelOverlay);
+  await openNext?.();
 }

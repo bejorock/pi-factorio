@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Permissions:** Tool policy based on `@gotgenes/pi-permission-system` 46.1.1, off by default. Enable it in `/factorio-config` and reload. Manage User and trusted Project rules in `/factorio-permissions`, approve individual requests through Pi's native dialog or Moshi, and use the terminal's Advanced prompt for session grants. Factorio delegates inherit the caller's policy without gaining tools.
+
 ## [0.3.2]
 
 - **Documentation:** Rewrote the README with npm installation instructions, examples for questionnaires, Todo lists, subagents, and workflows, and optional Moshi and Herdr setup.

@@ -121,7 +121,7 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
   const commands = new Map();
   let adapterLoaded = false;
   await piFactorio({
-    registerCommand: (name, options) => commands.set(name, options), registerTool() {}, on() {},
+    registerCommand: (name, options) => commands.set(name, options), registerTool() {}, registerFlag() {}, on() {},
     events: { emit(name, data) {
       if (name === "factorio:ask:adapters:discover" && adapterLoaded) data.reply({ id: "fixture", label: "Desk Answers" });
     }, on() { return () => {}; } },
@@ -232,6 +232,32 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
     assert.match(screen(), /Widget rows[^\n]*Off[\s\S]*Widget shortcut[^\n]*Ctrl\+Shift\+Y/);
     keys(esc);
   });
+  const policy = '{"permission":{"write":"deny"}}\n';
+  const userPolicy = join(agentDir, "factorio-permissions.json");
+  const projectPolicyDir = join(cwd, ".pi", "extensions", "pi-factorio", "permissions");
+  const projectPolicy = join(projectPolicyDir, "config.json");
+  await mkdir(projectPolicyDir, { recursive: true });
+  await Promise.all([writeFile(userPolicy, policy), writeFile(projectPolicy, policy)]);
+  const previous = JSON.parse(await readFile(settings, "utf8"));
+  await open(async ({ keys, screen, save }) => {
+    keys(up, up);
+    assert.match(screen(), /Permissions[^\n]*\n[^\n]*Tool permissions[^\n]*Off[^\n]*\n[^\n]*Policy rules/);
+    assert.match(screen(), /Changes apply after \/reload/);
+    keys(enter);
+    await save("on", "Tool permissions");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { ...previous, permissionsEnabled: true });
+  await open(async ({ keys, screen, save }) => {
+    keys(up, up);
+    assert.match(screen(), /Tool permissions[^\n]*On/);
+    keys(enter);
+    await save("off", "Tool permissions");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), previous);
+  assert.equal(await readFile(userPolicy, "utf8"), policy);
+  assert.equal(await readFile(projectPolicy, "utf8"), policy);
   await open(undefined, "rpc");
   assert.match(notices.at(-1), /terminal UI/);
   assert.equal(await readFile(piSettings, "utf8"), '{"defaultModel":"unchanged"}');

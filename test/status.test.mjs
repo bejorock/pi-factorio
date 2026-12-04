@@ -6,8 +6,8 @@ test("registers /factorio-status and reports that the extension is loaded", asyn
   const commands = new Map();
   piFactorio({
     registerCommand: (name, options) => commands.set(name, options),
-    registerTool() {},
-    on() {},
+    registerTool() {}, registerFlag() {},
+    events: { on: () => () => {} }, on() {},
   });
 
   const command = commands.get("factorio-status");

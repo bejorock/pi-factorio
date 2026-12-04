@@ -15,6 +15,7 @@ import { HUMAN_QUESTION_TOOL, MissingChildToolError, reservedChildTools, servePa
 import { STRUCTURED_OUTPUT_TOOL } from "../../core/structured-output.ts";
 import type { AgentThinking } from "../../core/agent-profile.ts";
 import type { Recording } from "../../core/workspace-storage.ts";
+import type { ChildPermissionScope } from "../permission/child-policy.ts";
 
 /** Metadata-only progress from the child's Pi RPC events. No content is forwarded. */
 export type SubagentActivity = "model" | "tool" | "recovery" | "idle";
@@ -23,6 +24,8 @@ type ModelChoice = { model?: string; thinking?: AgentThinking };
 
 export type RunOptions = {
   cwd: string;
+  agentName?: string;
+  permissions?: ChildPermissionScope;
   task: string;
   parentContext?: string;
   instructions: string;
@@ -111,7 +114,7 @@ export function createRunner(invocation?: Invocation): RunSubagent {
 const retryableModelError = /\b(?:401|403|429|502|503|504|quota|overloaded)\b|rate.?limit|too many requests|api key|authentication|unauthori[sz]ed|model.*(?:unavailable|not found)|service unavailable|connection (?:refused|error)|network error|fetch failed|\b(?:ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET)\b/i;
 
 async function runAttempt(invocation: Invocation | undefined,
-  { cwd, task, parentContext, instructions, model, thinking, systemPromptMode, inheritProjectContext, inheritSkills, inheritExtensions, mcp, timeoutMs, turnBudget = DEFAULT_TURN_BUDGET, toolBudget, parentTools, localTools = [], extensions = [], requiredExtensionTools, useDefaultTools, outputSchema, signal, onActivity, onProgress, onToolStart, onModel, recording }: RunOptions,
+  { cwd, task, parentContext, instructions, model, thinking, systemPromptMode, inheritProjectContext, inheritSkills, inheritExtensions, mcp, timeoutMs, turnBudget = DEFAULT_TURN_BUDGET, toolBudget, parentTools, localTools = [], extensions = [], requiredExtensionTools, useDefaultTools, outputSchema, signal, onActivity, onProgress, onToolStart, onModel, recording, permissions }: RunOptions,
   markRetryable: () => void, markStalled: () => void, generationMs: number, generationHardMs: number, configuredTimeout?: number,
 ): Promise<RunResult> {
     let attemptedTool = false;
@@ -373,7 +376,7 @@ async function runAttempt(invocation: Invocation | undefined,
         if (!finished) showTools();
       }
     } }));
-    const drainTools = serveParentTools(pipe, { instructions, systemPromptMode, turnBudget, toolBudget, mcp, requiredExtensionTools, parentTools: observedTools, outputSchema }, lifetime.signal, () => {
+    const drainTools = serveParentTools(pipe, { instructions, systemPromptMode, turnBudget, toolBudget, mcp, requiredExtensionTools, parentTools: observedTools, outputSchema, permissions }, lifetime.signal, () => {
       ready = true;
       void sendJsonl(child.stdin, { id: stateId, type: "get_state" }, rpcFrameBytes).catch(failProtocol);
     }, (error) => {

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { HUMAN_QUESTION_TOOL } from "../../core/tool-bridge.ts";
+import type { AskDialogAdmission } from "../permission/upstream/authority/ask-dialog-queue.ts";
 import { showForm } from "./form.ts";
 import { registerAskIntegration } from "./integration.ts";
 import { questionnaireSchema, validationError, type Answer, type Question, type QuestionnaireInput } from "./questions.ts";
@@ -26,7 +27,7 @@ async function selectUntilAborted(
   }
 }
 
-export function registerAsk(pi: ExtensionAPI, integration = registerAskIntegration(pi)) {
+export function registerAsk(pi: ExtensionAPI, integration = registerAskIntegration(pi), dialogs?: AskDialogAdmission) {
   const session = new AbortController();
   const waiting = new Set<() => void>();
   let active: Promise<void> | undefined;
@@ -72,22 +73,25 @@ export function registerAsk(pi: ExtensionAPI, integration = registerAskIntegrati
       active = finished.promise;
       const event = { version: 1, requestId: randomUUID() } as const;
       void (async () => {
-        let status: ClosedStatus = "failed";
-        try {
+        const present = async () => {
+          if (signal.aborted) return undefined;
+          let status: ClosedStatus = "failed";
           emit("factorio:ask:opened", event);
-          const value = signal.aborted ? undefined : await display(signal, event.requestId);
-          if (value === undefined) {
-            status = "cancelled";
-            result.resolve({ status });
-          } else {
-            status = "answered";
-            result.resolve({ status, value });
+          try {
+            const value = signal.aborted ? undefined : await display(signal, event.requestId);
+            status = value === undefined ? "cancelled" : "answered";
+            return value;
+          } finally {
+            emit("factorio:ask:closed", { ...event, status });
           }
+        };
+        try {
+          const value = await (dialogs ? dialogs.run(present, () => undefined, { signal, presentImmediately: true }) : present());
+          result.resolve(value === undefined ? { status: "cancelled" } : { status: "answered", value });
         } catch (error) {
           if (error instanceof AnswerStorageError) result.resolve({ status: "storage_error" });
           else result.reject(error);
         } finally {
-          emit("factorio:ask:closed", { ...event, status });
           active = undefined;
           finished.resolve();
           showNext();

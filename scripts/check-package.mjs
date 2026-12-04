@@ -12,11 +12,13 @@ const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 const manifest = json(join(root, "package.json"));
 const skillReferences = {
   "factorio-ask": ["contract"],
+  "factorio-permissions": [],
   "factorio-subagents": ["frontmatter", "calls"],
   "factorio-todos": ["events"],
   "factorio-workflows": ["authoring", "calls", "recovery"],
 };
 const skills = Object.keys(skillReferences);
+const permissionLicense = "src/features/permission/upstream/LICENSE";
 const skillPaths = skills.flatMap((name) => [
   `skills/${name}/SKILL.md`,
   ...skillReferences[name].map((reference) => `skills/${name}/references/${reference}.md`),
@@ -58,7 +60,7 @@ try {
       `Unexpected tarball file: ${path}`,
     );
   }
-  for (const path of ["package.json", "README.md", "CHANGELOG.md", "LICENSE", "src/features/workflow/isolated-worker.mjs", "src/features/workflow/state-worker.mjs", ...skillPaths,
+  for (const path of ["package.json", "README.md", "CHANGELOG.md", "LICENSE", "src/features/workflow/isolated-worker.mjs", "src/features/workflow/state-worker.mjs", permissionLicense, ...skillPaths,
     ...manifest.pi.extensions.map((path) => path.replace(/^\.\//, ""))]) {
     assert.ok(paths.has(path), `Missing tarball file: ${path}`);
   }
@@ -71,7 +73,7 @@ try {
   }
   const installed = join(installRoot, "node_modules", manifest.name);
   assert.equal(json(join(installed, "package.json")).license, manifest.license);
-  for (const path of ["LICENSE", ...skillPaths]) {
+  for (const path of ["LICENSE", permissionLicense, ...skillPaths]) {
     assert.deepEqual(readFileSync(join(installed, path)), readFileSync(join(root, path)), `Installed ${path} differs from the source`);
   }
   node([piCli, "install", installed], project);
@@ -80,7 +82,7 @@ try {
   const messages = output.trim().split("\n").map((line) => JSON.parse(line));
   const response = messages.find(({ id }) => id === "commands");
   assert.equal(response?.success, true, "Pi did not return its command catalog");
-  for (const name of ["factorio-status", "factorio-config", "subagents", "subagent-instances", "subagent-runs", "todos", "workflows", "workflow-runs"]) {
+  for (const name of ["factorio-status", "factorio-config", "factorio-permissions", "factorio-permissions:advanced", "factorio-permissions:auto-approve", "subagents", "subagent-instances", "subagent-runs", "todos", "workflows", "workflow-runs"]) {
     assert.ok(response.data.commands.some((command) => command.name === name && command.source === "extension"),
       `Installed package did not provide /${name}`);
   }

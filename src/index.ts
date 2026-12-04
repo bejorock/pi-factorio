@@ -5,7 +5,9 @@ import { registerUserMessageStyle } from "./features/appearance/user-message.ts"
 import { registerAsk } from "./features/ask/index.ts";
 import { registerAskIntegration } from "./features/ask/integration.ts";
 import { registerHerdr } from "./features/herdr/index.ts";
+import { registerPermissions } from "./features/permission/index.ts";
 import { registerSubagents } from "./features/subagents/index.ts";
+import { createRunner } from "./features/subagents/runner.ts";
 import { countTodos } from "./features/todos/events.ts";
 import { registerTodos } from "./features/todos/index.ts";
 import { registerTodoView } from "./features/todos/view.ts";
@@ -16,11 +18,13 @@ export default async function piFactorio(pi: ExtensionAPI): Promise<void> {
   registerStatusCommand(pi);
   registerUserMessageStyle(pi);
   const askIntegration = registerAskIntegration(pi);
-  registerFactorioConfig(pi, askIntegration.settingsSection);
-  registerAsk(pi, askIntegration);
+  const permissions = registerPermissions(pi);
+  registerFactorioConfig(pi, askIntegration.settingsSection, permissions.policyRules);
+  registerAsk(pi, askIntegration, permissions.dialogs);
   const herdr = registerHerdr(pi);
-  registerSubagents(pi, undefined, herdr?.directSubagent);
-  registerWorkflows(pi);
+  const run = permissions.protectDelegates(createRunner());
+  registerSubagents(pi, run, herdr?.directSubagent);
+  registerWorkflows(pi, run);
   const [display, moshiTodo, todoGuidance] = await Promise.all([
     readTodoDisplay().catch(() => defaultTodoDisplay), readMoshiTodoCompatibility().catch(() => false), readTodoGuidance().catch(() => ({})),
   ]);

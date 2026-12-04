@@ -1,11 +1,11 @@
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { modelCategories, type ModelCategory } from "./agent-profile.ts";
-import { showSettingsPanel, type SettingsSection } from "./settings-panel.ts";
+import { showSettingsPanel, type SettingsRow, type SettingsSection } from "./settings-panel.ts";
 
 export type ModelCategories = Partial<Record<ModelCategory, string>>;
 export type AskAdapter = Readonly<{ id: string; label: string }>;
@@ -21,7 +21,14 @@ export const todoShortcutKeys = ["ctrl+shift+t", "ctrl+shift+y", "ctrl+shift+u",
 export type TodoDisplaySettings = { rows: number; shortcut: KeyId | "off" };
 export type TodoGuidance = { promptSnippet?: string; promptGuidelines?: string[] };
 export const defaultTodoDisplay: Readonly<TodoDisplaySettings> = Object.freeze({ rows: 12, shortcut: "ctrl+shift+t" });
-interface FactorioSettings { modelCategories?: ModelCategories; askAdapters?: AskAdapter[]; moshiTodoCompatibility?: boolean; todoDisplay?: Partial<TodoDisplaySettings>; todoGuidance?: TodoGuidance }
+interface FactorioSettings {
+  modelCategories?: ModelCategories;
+  askAdapters?: AskAdapter[];
+  moshiTodoCompatibility?: boolean;
+  todoDisplay?: Partial<TodoDisplaySettings>;
+  todoGuidance?: TodoGuidance;
+  permissionsEnabled?: boolean;
+}
 
 const todoRowOptions = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 export const todoShortcutLabel = (key: string) => key === "off" ? "Off" : key.split("+").map((part) => part.length === 1 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)).join("+");
@@ -67,10 +74,10 @@ async function readSettings(path: string): Promise<FactorioSettings> {
     }
     if (size > maxBytes) throw new Error("Expected a JSON file of at most 8 KiB.");
     const raw: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)));
-    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => !["modelCategories", "askAdapters", "moshiTodoCompatibility", "todoDisplay", "todoGuidance"].includes(key))) {
-      throw new Error('Expected a JSON object with optional "modelCategories", "askAdapters", "moshiTodoCompatibility", "todoDisplay", and "todoGuidance" settings.');
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => !["modelCategories", "askAdapters", "moshiTodoCompatibility", "todoDisplay", "todoGuidance", "permissionsEnabled"].includes(key))) {
+      throw new Error('Expected a JSON object with optional "modelCategories", "askAdapters", "moshiTodoCompatibility", "todoDisplay", "todoGuidance", and "permissionsEnabled" settings.');
     }
-    const { modelCategories: mapping, askAdapters, moshiTodoCompatibility, todoDisplay, todoGuidance } = raw as Record<string, unknown>;
+    const { modelCategories: mapping, askAdapters, moshiTodoCompatibility, todoDisplay, todoGuidance, permissionsEnabled } = raw as Record<string, unknown>;
     const settings: FactorioSettings = {};
     if (mapping !== undefined) {
       if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) throw new Error("Expected modelCategories to be an object.");
@@ -115,6 +122,10 @@ async function readSettings(path: string): Promise<FactorioSettings> {
         ...(Array.isArray(promptGuidelines) && promptGuidelines.length && promptGuidelines.every(nonempty) ? { promptGuidelines } : {}),
       };
     }
+    if (permissionsEnabled !== undefined) {
+      if (typeof permissionsEnabled !== "boolean") throw new Error("Expected permissionsEnabled to be a boolean.");
+      settings.permissionsEnabled = permissionsEnabled;
+    }
     return settings;
   } catch (error) {
     throw new Error(`Invalid Factorio settings at ${path}: ${error instanceof SyntaxError ? "invalid JSON." : error instanceof Error ? error.message : "cannot read settings."}`);
@@ -131,6 +142,10 @@ export async function readAskAdapters(path = factorioSettingsPath()): Promise<As
 
 export async function readMoshiTodoCompatibility(path = factorioSettingsPath()): Promise<boolean> {
   return (await readSettings(path)).moshiTodoCompatibility ?? false;
+}
+
+export async function readPermissionsEnabled(path = factorioSettingsPath()): Promise<boolean> {
+  return (await readSettings(path)).permissionsEnabled ?? false;
 }
 
 export async function readTodoDisplay(path = factorioSettingsPath()): Promise<TodoDisplaySettings> {
@@ -156,6 +171,14 @@ async function saveMoshiTodoCompatibility(path: string, next: boolean, previous:
   if ((settings.moshiTodoCompatibility ?? false) !== previous) throw new Error("Moshi compatibility changed while settings were open. Reopen /factorio-config.");
   if (next) settings.moshiTodoCompatibility = true;
   else delete settings.moshiTodoCompatibility;
+  await writeSettings(path, settings);
+}
+
+async function savePermissionsEnabled(path: string, next: boolean, previous: boolean) {
+  const settings = await readSettings(path);
+  if ((settings.permissionsEnabled ?? false) !== previous) throw new Error("Tool permissions changed while settings were open. Reopen /factorio-config.");
+  if (next) settings.permissionsEnabled = true;
+  else delete settings.permissionsEnabled;
   await writeSettings(path, settings);
 }
 
@@ -192,7 +215,8 @@ async function writeSettings(path: string, settings: FactorioSettings) {
   } finally { await rm(temporary, { force: true }); }
 }
 
-export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: string, canSave: () => boolean) => Promise<SettingsSection>): void {
+export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: string, canSave: () => boolean) => Promise<SettingsSection>,
+  permissionRules?: (ctx: ExtensionContext) => SettingsRow): void {
   let picking = false;
   let stopped = false;
   let close: (() => void) | undefined;
@@ -209,6 +233,7 @@ export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: s
         const settings = await readSettings(path);
         const current = settings.modelCategories ?? {};
         let moshi = settings.moshiTodoCompatibility ?? false;
+        let permissions = settings.permissionsEnabled ?? false;
         const display = { ...defaultTodoDisplay, ...settings.todoDisplay };
         if (stopped) return;
         const available = [...new Set(ctx.modelRegistry.getAvailable().map(({ provider, id }) => `${provider}/${id}`).filter(validModel))].sort();
@@ -271,6 +296,20 @@ export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: s
           },
         }] });
         if (extraSection) sections.unshift(await extraSection(path, () => !stopped && ctx.isIdle()));
+        if (permissionRules) sections.push({ title: "Permissions", rows: [{
+          label: "Tool permissions",
+          value: () => permissions ? "On" : "Off",
+          help: "Enable policy enforcement for this Pi profile. Changes apply after /reload; turning it off keeps all rules.",
+          choices: () => [{ value: "off", label: "Off" }, { value: "on", label: "On" }],
+          async save(choice) {
+            if (stopped || !ctx.isIdle()) throw new Error("Pi is busy or closing; no settings were changed.");
+            if (choice !== "on" && choice !== "off") return;
+            const next = choice === "on";
+            if (next === permissions) return;
+            await savePermissionsEnabled(path, next, permissions);
+            permissions = next;
+          },
+        }, permissionRules(ctx)] });
         if (!stopped) await showSettingsPanel(ctx, path, sections, (dismiss) => { close = dismiss; });
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : "Could not save Factorio settings.", "error");

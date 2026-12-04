@@ -21,7 +21,7 @@ function harness(observe = true) {
   piFactorio({
     events: { emit: events.emit.bind(events), on(name, handler) { events.on(name, handler); return () => events.off(name, handler); } },
     on: (name, handler) => hooks.set(name, [...(hooks.get(name) ?? []), handler]),
-    registerCommand() {},
+    registerCommand() {}, registerFlag() {}, getFlag() { return false; },
     registerTool: (tool) => tools.set(tool.name, tool),
   });
   const tool = tools.get("questionnaire");

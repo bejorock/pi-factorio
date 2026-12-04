@@ -13,7 +13,7 @@ async function fixture(t) {
   const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
   await mkdir(dir, { recursive: true });
   const tools = new Map();
-  activate({ registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, on() {} });
+  activate({ registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, registerFlag() {}, events: { on: () => () => {} }, on() {} });
   const tool = tools.get("workflow_run");
   assert.ok(tool, "Factorio exposes the saved workflow launcher");
   const calls = [];

@@ -4,6 +4,7 @@ import { asRecord, readJsonl, sendJsonl, type RecordObject } from "./jsonl.ts";
 import type { TSchema } from "typebox";
 import type { ChildMcp } from "./child-mcp.ts";
 import type { ToolBudget, TurnBudget } from "./child-budgets.ts";
+import type { ChildPermissionScope } from "../features/permission/child-policy.ts";
 
 export const BRIDGE_VERSION = 1;
 export const BRIDGE_FD = 3;
@@ -29,7 +30,7 @@ export function toolError(text: string) {
 
 export function serveParentTools(
   pipe: Duplex,
-  config: { instructions: string; turnBudget?: TurnBudget; toolBudget?: ToolBudget; mcp?: ChildMcp[]; systemPromptMode?: "replace"; requiredExtensionTools?: readonly string[]; parentTools: ParentTool[]; outputSchema?: Record<string, unknown> },
+  config: { instructions: string; turnBudget?: TurnBudget; toolBudget?: ToolBudget; mcp?: ChildMcp[]; systemPromptMode?: "replace"; requiredExtensionTools?: readonly string[]; parentTools: ParentTool[]; outputSchema?: Record<string, unknown>; permissions?: ChildPermissionScope },
   signal: AbortSignal,
   ready: () => void,
   fail: (error: Error) => void,
@@ -47,7 +48,13 @@ export function serveParentTools(
   readJsonl(pipe, BRIDGE_FRAME_BYTES, (record) => {
     if (signal.aborted) return;
     if (record.version !== BRIDGE_VERSION) throw new Error("Unsupported child tool protocol");
-    if (record.type === "ready" && !started) { started = true; ready(); return; }
+    if (record.type === "ready" && !started) {
+      if (config.permissions && record.permissionsReady !== true) { fail(new MissingChildToolError("Factorio permissions")); return; }
+      started = true; ready(); return;
+    }
+    if (record.type === "permissions_unavailable" && !started && config.permissions) {
+      fail(new MissingChildToolError("Factorio permissions")); return;
+    }
     if (record.type === "missing_mcp_tool" && !started && config.mcp?.some(({ entry, tools }) => (
       tools === null ? record.name === entry.name : tools.some((name) => record.name === `${entry.name}/${name}`)
     ))) {
@@ -99,6 +106,7 @@ export function serveParentTools(
   void send({
     version: BRIDGE_VERSION, type: "init", instructions: config.instructions, systemPromptMode: config.systemPromptMode, outputSchema: config.outputSchema,
     requiredExtensionTools: config.requiredExtensionTools, mcp: config.mcp, turnBudget: config.turnBudget, toolBudget: config.toolBudget,
+    permissions: config.permissions,
     tools: config.parentTools.map(({ name, description, parameters }) => ({ name, description, parameters })),
   }).catch(fail);
   return async () => { await Promise.allSettled(pending); };

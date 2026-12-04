@@ -13,7 +13,7 @@ import { compileIsolatedWorkflow } from "../src/features/workflow/isolated.ts";
 
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const skillsRoot = new URL("../skills/", import.meta.url);
-const skills = Object.fromEntries(["ask", "subagents", "todos", "workflows"].map((feature) => {
+const skills = Object.fromEntries(["ask", "permissions", "subagents", "todos", "workflows"].map((feature) => {
   const directory = new URL(`factorio-${feature}/`, skillsRoot);
   const url = new URL("SKILL.md", directory);
   return [feature, { url, text: readFileSync(url, "utf8") }];
@@ -37,8 +37,8 @@ test("every registered Factorio tool and command is named in the bundled skills"
   const tools = [];
   await piFactorio({
     registerCommand: (name) => commands.push(`/${name}`),
-    registerTool: ({ name }) => tools.push(name),
-    on() {},
+    registerTool: ({ name }) => tools.push(name), registerFlag() {},
+    events: { on: () => () => {} }, on() {},
   });
   assert.ok(commands.length > 0 && tools.length > 0, "Factorio registration did not run");
   assert.deepEqual(manifest.pi.skills, ["./skills"]);
@@ -121,9 +121,9 @@ test("the profile reference lists each supported YAML key and its example is dis
 test("the inline validation example sends only source even though the script declares a name", async () => {
   let validator;
   await piFactorio({
-    registerCommand() {},
+    registerCommand() {}, registerFlag() {},
     registerTool(tool) { if (tool.name === "workflow_validate") validator = tool; },
-    on() {},
+    events: { on: () => () => {} }, on() {},
   });
   const [json] = codeExamples(reference("workflows", "calls"), "json");
   const args = JSON.parse(json);

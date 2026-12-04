@@ -1,6 +1,6 @@
 # Pi Factorio
 
-Pi Factorio adds questionnaires, checklists, subagents, and reusable workflows to the [Pi coding agent](https://pi.dev/). Use it to make decisions with Pi, keep track of work, and delegate tasks without leaving your session.
+Pi Factorio adds tool permissions, questionnaires, checklists, subagents, and reusable workflows to the [Pi coding agent](https://pi.dev/). Use it to control what Pi can do, keep track of work, and delegate tasks without leaving your session.
 
 MIT licensed · [Changelog](https://github.com/bejorock/pi-factorio/blob/main/CHANGELOG.md)
 
@@ -8,6 +8,7 @@ MIT licensed · [Changelog](https://github.com/bejorock/pi-factorio/blob/main/CH
 
 | Feature | What you can do |
 | --- | --- |
+| [Tool permissions](https://github.com/bejorock/pi-factorio/blob/main/src/features/permission/README.md) | Allow, ask, or deny tools using User and trusted Project rules. Approve individual requests in Pi or Moshi. |
 | [Questionnaires](https://github.com/bejorock/pi-factorio/blob/main/src/features/ask/README.md) | Ask Pi to present up to four multiple-choice questions in a single form. |
 | [Todo lists](https://github.com/bejorock/pi-factorio/blob/main/src/features/todos/README.md) | Track tasks in the current session and browse them with `/todos`. |
 | [Subagents](https://github.com/bejorock/pi-factorio/blob/main/src/features/subagents/README.md) | Delegate to a project-defined agent with `/subagents` or from chat. View past runs with `/subagent-runs`. |
@@ -28,6 +29,10 @@ Run `pi` from your project's directory, or type `/reload` if Pi is already open.
 If you already use [RPIV Todo](https://github.com/bejorock/pi-factorio/blob/main/src/features/todos/README.md#switch-from-rpiv-todo), disable it first: both extensions provide `todo` and `/todos`.
 
 ## Examples
+
+### Require approval for a tool
+
+Tool permissions are off by default. Go to `/factorio-config` → **Permissions** → **Tool permissions**, choose **On**, and run `/reload`. Unmatched actions default to **Ask**. To customize the rules, open `/factorio-permissions` and choose **User** or **Project**; for example, set `read` to **Allow** and leave `write` on **Ask**. Matching rules in a trusted Project take precedence over User rules. See the [permission guide](https://github.com/bejorock/pi-factorio/blob/main/src/features/permission/README.md) for rule patterns, advanced prompts, and what the policy covers.
 
 ### Ask a question or track a checklist
 
@@ -76,5 +81,5 @@ Type `/workflows`, select `read-preview`, and leave the arguments blank or enter
 
 ### Use Moshi or Herdr (optional)
 
-- **Moshi:** Install the [Moshi Pi hook](https://getmoshi.app/docs/chat-view-pi) and restart Pi in a Moshi-connected terminal to answer questionnaires from your phone. For checklists in saved sessions, go to `/factorio-config` → **Todo integrations → Moshi checklists → On**, then `/reload`.
+- **Moshi:** Install the [Moshi Pi hook](https://getmoshi.app/docs/chat-view-pi) and restart Pi in a Moshi-connected terminal to answer questionnaires and respond to native tool approvals from your phone. For checklists in saved sessions, go to `/factorio-config` → **Todo integrations → Moshi checklists → On**, then `/reload`.
 - **Herdr:** With the [Herdr Pi integration](https://herdr.dev/tui/docs/integrations/) installed, Factorio adds activity details to Pi's existing status row automatically.

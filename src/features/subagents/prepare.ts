@@ -221,7 +221,7 @@ export async function loadChildPreparation(
     const memory = selected.memory && await loadAgentMemory(selected.memory, childCwd, projectTrusted ? await realpath(ctx.cwd) : undefined);
     signal.throwIfAborted();
     const options: Omit<RunOptions, "parentTools" | "signal"> = {
-      cwd: childCwd, task, instructions: `${selected.instructions}${memory ? `\n\n## Agent Memory\n\n${memory}` : ""}${selected.completionGuard ? "\n\n## Completion guard\nOnly declare completion when you have fully addressed the task. Do not stop prematurely." : ""}`, model,
+      cwd: childCwd, agentName: agent, task, instructions: `${selected.instructions}${memory ? `\n\n## Agent Memory\n\n${memory}` : ""}${selected.completionGuard ? "\n\n## Completion guard\nOnly declare completion when you have fully addressed the task. Do not stop prematurely." : ""}`, model,
       ...(selected.turnBudget && { turnBudget: selected.turnBudget }), ...(selected.toolBudget && { toolBudget: selected.toolBudget }),
       ...(selected.inheritSkills && { inheritSkills: true }),
       ...(thinking && { thinking }),
