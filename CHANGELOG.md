@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## [0.4.0]
 
-- **Permissions:** Tool policy based on `@gotgenes/pi-permission-system` 46.1.1, off by default. Enable it in `/factorio-config` and reload. Manage User and trusted Project rules in `/factorio-permissions`, approve individual requests through Pi's native dialog or Moshi, and use the terminal's Advanced prompt for session grants. Factorio delegates inherit the caller's policy without gaining tools.
+- **Tool permissions:** Off by default. Turn them on in `/factorio-config` → **Permissions** → **Tool permissions**, then run `/reload`. Use `/factorio-permissions` to set Allow, Ask, or Deny rules. Matching trusted Project rules take precedence over User rules. The engine is based on `@gotgenes/pi-permission-system` 46.1.1.
+- **Approvals in Pi and Moshi:** Approve individual requests in Pi or Moshi, or use the Advanced terminal prompt for session grants. Subagents and workflows follow the caller’s policy without gaining tools. Expired or cancelled forwarded requests clear their approval prompts and cannot be approved late.
+- **User-message card:** Restore the right-aligned card on Pi 1.8.0 without changing the selected color palette.
 
 ## [0.3.2]
 

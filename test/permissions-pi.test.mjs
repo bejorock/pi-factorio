@@ -26,7 +26,18 @@ const profileMarker = "NATIVE_PERMISSION_CHILD";
 async function start(t, { trusted = true, user = userRules, project = projectRules, userLocal, projectLocal, replies = [],
   settings = { permissionsEnabled: true }, autoApprove = false, reloadable = false } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "factorio-permissions-pi-"));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
+  let server;
+  let stopPi;
+  t.after(async () => {
+    // Pi's shutdown hooks can still write permission logs into this directory.
+    try {
+      await stopPi?.();
+    } finally {
+      server?.close();
+      server?.closeAllConnections();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
   const config = join(cwd, "config");
   const inner = join(cwd, "inner");
   await Promise.all([mkdir(config), mkdir(inner), mkdir(join(cwd, "sessions"))]);
@@ -54,7 +65,7 @@ const child = await activity("agent", { key: "leaf", agent: "worker", task: "CHI
 return [good.content[0].text, blocked, child.value ?? child.message].join(" | ");`);
   const requests = [];
   let failure;
-  const server = createServer(async (req, res) => {
+  server = createServer(async (req, res) => {
     if (req.method !== "POST") { res.writeHead(404).end(); return; }
     try {
       assert.equal(req.url, "/v1/chat/completions");
@@ -88,7 +99,6 @@ return [good.content[0].text, blocked, child.value ?? child.message].join(" | ")
       res.end("data: [DONE]\n\n");
     } catch (error) { failure = error; res.end(); }
   }).listen(0, "127.0.0.1");
-  t.after(() => { server.closeAllConnections(); server.close(); });
   await once(server, "listening");
   const provider = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }] };
   await put(join(config, "models.json"), JSON.stringify({ providers: { permissionfixture: provider } }));
@@ -107,7 +117,7 @@ return [good.content[0].text, blocked, child.value ?? child.message].join(" | ")
     "--model", "permissionfixture/fixture", "-e", resolve("src/index.ts"), "-e", fixtureExtension,
     ...(autoApprove ? ["--factorio-auto-approve"] : [])], { cwd, env: processEnv, stdio: ["pipe", "pipe", "pipe"] });
   const closed = once(parent, "close");
-  t.after(async () => { parent.stdin.end(); parent.kill(); await closed; });
+  stopPi = async () => { parent.stdin.end(); parent.kill(); await closed; };
   let stderr = "";
   let sequence = 0;
   let waiting;

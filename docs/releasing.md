@@ -1,6 +1,6 @@
 # Releasing Pi Factorio
 
-Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.extensions` manifest; there is no bundling step. The Node.js baseline is 22.19 or later. The clean tarball check uses Pi 1.6.1, and the extension has also been tested interactively on Pi 1.7.0. Native terminal UI is required for the workflow picker, editor, and run panel, not for launching workflows by tool call. Automatic journal lock recovery after a hard kill is verified on Linux with util-linux `flock` and a local filesystem that supports locking and hard links; see the [workflow guide](../src/features/workflow/README.md#inspect-and-recover-a-run) for the fallback.
+Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.extensions` manifest; there is no bundling step. The Node.js baseline is 22.19 or later. The clean tarball check uses Pi 1.6.1, and the extension has also been tested interactively on Pi 1.7.0 and 1.8.0. Native terminal UI is required for the workflow picker, editor, and run panel, not for launching workflows by tool call. Automatic journal lock recovery after a hard kill is verified on Linux with util-linux `flock` and a local filesystem that supports locking and hard links; see the [workflow guide](../src/features/workflow/README.md#inspect-and-recover-a-run) for the fallback.
 
 ## Prepare without publishing
 
@@ -28,6 +28,8 @@ Factorio ships as one npm package. Pi loads `src/index.ts` through the `pi.exten
    ```
 
    Confirm the tarball contains only the package manifest, README, changelog, license, source, skills, and docs. Do not ship tests, prototypes, plans, session data, or credentials.
+
+   When adding user-card support for a new Pi version, also install the tarball in a disposable profile on that version. Send a short prompt, run `/reload`, and send a long prompt. The right-aligned user cards should follow the active theme without changing assistant or tool rows. Untested Pi versions keep the stock user-message layout.
 
 ## Publish only after approval
 

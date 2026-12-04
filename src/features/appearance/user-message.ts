@@ -8,7 +8,7 @@ import { join } from "node:path";
 
 const zoneStart = "\x1b]133;A\x07";
 const zoneEnd = "\x1b]133;B\x07\x1b]133;C\x07";
-const supportedVersions = new Set(["1.6.1", "1.7.0"]);
+const supportedVersions = new Set(["1.6.1", "1.7.0", "1.8.0"]);
 
 type Theme = ExtensionContext["ui"]["theme"];
 type NativeMarkdown = Markdown & { constructor: typeof Markdown };
