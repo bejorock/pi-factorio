@@ -21,14 +21,17 @@ function textOf(message) {
 function answer(res, text) {
   chunk(res, { role: "assistant", content: text }, "stop");
 }
-function call(res, name, args, id = `call_${name}`) {
-  chunk(res, { role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+function toolDelta(name, args, id = `call_${name}`) {
+  return { role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] };
+}
+function call(res, name, args, id) {
+  chunk(res, toolDelta(name, args, id));
   chunk(res, {}, "tool_calls");
 }
 
 const scenarios = [
   { name: "real Pi declares only the two-field chat launcher and runs a locked profile", basic: true },
-  { name: "real parent and child Pi: native read and caller questionnaire", parallel: false },
+  { name: "real parent and child Pi: native read and caller questionnaire", checkProgress: true },
   { name: "real parallel Pi children queue Ask and get only their own reply in input order", parallel: true },
   { name: "real Pi exposes ask_supervisor only to the granted child and resumes it under wait", supervised: true },
   { name: "real parallel Pi children receive supervisor replies in reverse order without crossing answers", supervised: true, parallel: true },
@@ -61,6 +64,14 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   const closedDeadlineRequest = Promise.withResolvers();
   const toolCases = { fixture: ["grep", "ls"], empty: [], bare: [], listed: ["read"] };
   const releaseChild = Promise.withResolvers();
+  // The card snapshots the latest state, so adjacent child RPC events may
+  // appear as one update. Hold each short stage until the parent shows it.
+  const progressGates = scenario.checkProgress ? new Map([
+    ["Waiting for provider", Promise.withResolvers()],
+    ["Generating response", Promise.withResolvers()],
+    ["Running tool: read", Promise.withResolvers()],
+  ]) : undefined;
+  let readProgressRequests = 0;
   let statusChecks = 0;
   const supervisedBatch = supervised && parallel;
   let nestedIds;
@@ -106,6 +117,12 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   const firstDialog = Promise.withResolvers();
   let scriptError;
   const server = createServer(async (req, res) => {
+    if (progressGates && req.method === "GET" && req.url === "/fixture/read-progress") {
+      readProgressRequests++;
+      await progressGates.get("Running tool: read").promise;
+      if (!res.destroyed) res.writeHead(204).end();
+      return;
+    }
     if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
       res.writeHead(404).end();
       return;
@@ -488,7 +505,14 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
           }
         } else if (previous.length === 0) {
           assert.equal(textOf(last), firstTask);
-          call(res, "read", { path: "fixture.txt" });
+          if (progressGates) {
+            await progressGates.get("Waiting for provider").promise;
+            if (res.destroyed) return;
+            chunk(res, toolDelta("read", { path: "fixture.txt" }));
+            await progressGates.get("Generating response").promise;
+            if (res.destroyed) return;
+            chunk(res, {}, "tool_calls");
+          } else call(res, "read", { path: "fixture.txt" });
         } else if (previous.length === 1) {
           assert.match(textOf(last), /ROOT DIRECTORY/);
           call(res, "questionnaire", { questions: [
@@ -507,10 +531,17 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       res.destroy();
     }
   }).listen(0, "127.0.0.1");
-  t.after(() => { server.closeAllConnections(); server.close(); firstDialog.resolve(); releaseChild.resolve(); });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    firstDialog.resolve();
+    releaseChild.resolve();
+    if (progressGates) for (const gate of progressGates.values()) gate.resolve();
+  });
   await once(server, "listening");
+  const fixtureOrigin = `http://127.0.0.1:${server.address().port}`;
   await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { factoriofixture: {
-    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }, ...(fallbackModel ? [{ id: "primary" }] : []), ...(callOverrides ? [{ id: "override" }, { id: "missing" }] : []), ...(modelCategory ? [{ id: "tier" }, { id: "configured-default" }, { id: "pinned" }] : [])],
+    baseUrl: `${fixtureOrigin}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }, ...(fallbackModel ? [{ id: "primary" }] : []), ...(callOverrides ? [{ id: "override" }, { id: "missing" }] : []), ...(modelCategory ? [{ id: "tier" }, { id: "configured-default" }, { id: "pinned" }] : [])],
   } } }));
   const mcpMarker = join(fixture, "mcp-started");
   if (nesting) {
@@ -589,6 +620,16 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     await writeFile(join(profileRoot, "agents", "fixture.md"), "---\nname: fixture\ndescription: Locked reader\ntools: [read]\nallowOverride: false\nextensions: []\ndefaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n");
   } else if (deadlineMs) {
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Profile fixture\ntools: []\nsystemPromptMode: replace\ntimeoutMs: ${deadlineMs}\n---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+  } else if (progressGates) {
+    // Pause before executing the native tool, without replacing its implementation.
+    await writeFile(join(profileRoot, "progress-fixture.ts"), `export default function (pi) {
+      pi.on("tool_call", async ({ toolName }) => {
+        if (toolName !== "read") return;
+        const response = await fetch(${JSON.stringify(`${fixtureOrigin}/fixture/read-progress`)});
+        if (!response.ok) throw new Error("Could not observe the native read stage");
+      });
+    };`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), "---\nname: fixture\ndescription: Real Pi progress fixture\ntools: [questionnaire, read]\nextensions: []\nsubagentOnlyExtensions: [progress-fixture.ts]\ndefaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n");
   } else {
     await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "questionnaire" : supervised ? "ask_supervisor, questionnaire" : forkCwd ? "read" : "questionnaire, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   }
@@ -638,6 +679,9 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     for (const line of lines) {
       const record = JSON.parse(line);
       records.push(record);
+      if (progressGates && record.type === "tool_execution_update" && record.toolName === "subagent") {
+        progressGates.get(record.partialResult?.details?.tasks?.[0]?.progress)?.resolve();
+      }
       if (parallel && !supervised && record.type === "tool_execution_start" && record.toolName === "questionnaire" && record.parentToolCallId === "call_subagent") {
         started++;
         answerVisible();
@@ -662,7 +706,8 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   if (scriptError) throw scriptError;
   assert.equal(seen, basic || supervised || forkCwd || timedWait || truncated || toolDefaults || childExtensions || ambientExtensions || nesting || childMcp || fallbackModel || callOverrides || modelCategory || deadlineMs || budgets || watchdog ? 0 : 2, JSON.stringify({ stderr, capture, outcomes: records.filter((r) => r.type === "tool_execution_end") }));
   const outcomes = records.filter((record) => record.type === "tool_execution_end");
-  if (!parallel && !supervised && scenario.parallel === false) {
+  if (progressGates) {
+    assert.equal(readProgressRequests, 1, "the child held its native read open for a progress update");
     const updates = records.filter(({ type, toolName }) => type === "tool_execution_update" && toolName === "subagent");
     const labels = updates.flatMap(({ partialResult }) => partialResult?.details?.tasks?.map(({ progress }) => progress) ?? []);
     let previous = -1;
@@ -671,7 +716,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       assert.ok(index > previous, `Expected ${label} after ${previous} in ${JSON.stringify(labels)}`);
       previous = index;
     }
-    assert.doesNotMatch(JSON.stringify(updates.map(({ partialResult }) => partialResult)), /CHILD PRIVATE TASK|ROOT DIRECTORY|First parallel question/);
+    assert.doesNotMatch(JSON.stringify(updates.map(({ partialResult }) => partialResult)), /CHILD PRIVATE TASK|fixture\.txt|ROOT DIRECTORY|First child question|Second child question/);
     assert.equal(outcomes.find(({ toolName }) => toolName === "subagent").result.details.progress, undefined);
   }
   if (supervised && !parallel) {

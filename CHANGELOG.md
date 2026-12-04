@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2]
+
+- **Documentation:** Rewrote the README with npm installation instructions, examples for questionnaires, Todo lists, subagents, and workflows, and optional Moshi and Herdr setup.
+
 ## [0.3.1]
 
 - **License:** Pi Factorio is now licensed under the [MIT License](LICENSE).
