@@ -41,6 +41,7 @@ Optional `overrides` replaces supported profile settings for one call, including
 
 ## Configure agents and advanced behavior
 
+- **Main-agent mode:** `/factorio-mode` shows the current mode; add `default` or `ultracode` to change it. Child profiles and tool grants are independent of the mode.
 - **Profiles:** Read [the complete frontmatter reference](references/frontmatter.md) before creating or editing a Markdown profile. Put profiles in `.pi/extensions/pi-factorio/agents/` under the trusted launching workspace. Factorio does not discover personal profiles or the old `.pi/agents/` directory. `name`, `description`, and a nonblank Markdown body define the agent. `package` is a label, not an installer.
 - **Models and prompt:** The profile reference explains `model`, `fallbackModels`, `thinking`, `systemPromptMode`, and `allowOverride`; see [context and cwd](references/calls.md#main-session-calls) for `defaultContext`. Profile model fallback is not a general retry and does not repeat actions after tool use.
 - **Local capabilities and context:** The profile reference covers exact `tools`, `extensions` and `subagentOnlyExtensions`, explicit `mcp:server/tool` or `mcp:server` grants, `inheritProjectContext`, `inheritSkills`, `skill`/`skills`, and `memory`. Use only trusted child extensions; their startup code runs with OS privileges even with `tools: []`. `skillPath` and `defaultReads` are parsed but do not load files.

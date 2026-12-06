@@ -82,7 +82,7 @@ try {
   const messages = output.trim().split("\n").map((line) => JSON.parse(line));
   const response = messages.find(({ id }) => id === "commands");
   assert.equal(response?.success, true, "Pi did not return its command catalog");
-  for (const name of ["factorio-status", "factorio-config", "factorio-permissions", "factorio-permissions:advanced", "factorio-permissions:auto-approve", "subagents", "subagent-instances", "subagent-runs", "todos", "workflows", "workflow-runs"]) {
+  for (const name of ["factorio-status", "factorio-config", "factorio-mode", "factorio-permissions", "factorio-permissions:advanced", "factorio-permissions:auto-approve", "subagents", "subagent-instances", "subagent-runs", "todos", "workflows", "workflow-runs"]) {
     assert.ok(response.data.commands.some((command) => command.name === name && command.source === "extension"),
       `Installed package did not provide /${name}`);
   }

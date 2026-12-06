@@ -21,6 +21,18 @@ export const todoShortcutKeys = ["ctrl+shift+t", "ctrl+shift+y", "ctrl+shift+u",
 export type TodoDisplaySettings = { rows: number; shortcut: KeyId | "off" };
 export type TodoGuidance = { promptSnippet?: string; promptGuidelines?: string[] };
 export const defaultTodoDisplay: Readonly<TodoDisplaySettings> = Object.freeze({ rows: 12, shortcut: "ctrl+shift+t" });
+export const guidanceModes = ["default", "ultracode"] as const;
+export type GuidanceMode = typeof guidanceModes[number];
+const defaultGuidanceMode = "default";
+export const guidanceModeLabels = { default: "Default", ultracode: "UltraCode" } satisfies Record<GuidanceMode, string>;
+const guidanceModeDescriptions = {
+  default: "Use Pi's normal prompt with the usual tool tips",
+  ultracode: "Carry implementation through to verified completion; pause for consequential decisions",
+} satisfies Record<GuidanceMode, string>;
+export function isGuidanceMode(value: unknown): value is GuidanceMode {
+  return guidanceModes.some((mode) => mode === value);
+}
+
 interface FactorioSettings {
   modelCategories?: ModelCategories;
   askAdapters?: AskAdapter[];
@@ -28,8 +40,10 @@ interface FactorioSettings {
   todoDisplay?: Partial<TodoDisplaySettings>;
   todoGuidance?: TodoGuidance;
   permissionsEnabled?: boolean;
+  guidanceMode?: GuidanceMode;
 }
 
+const settingsKeys = ["modelCategories", "askAdapters", "moshiTodoCompatibility", "todoDisplay", "todoGuidance", "permissionsEnabled", "guidanceMode"] satisfies (keyof FactorioSettings)[];
 const todoRowOptions = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 export const todoShortcutLabel = (key: string) => key === "off" ? "Off" : key.split("+").map((part) => part.length === 1 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)).join("+");
 const modifiers = new Set(["ctrl", "shift", "alt", "super"]);
@@ -74,10 +88,10 @@ async function readSettings(path: string): Promise<FactorioSettings> {
     }
     if (size > maxBytes) throw new Error("Expected a JSON file of at most 8 KiB.");
     const raw: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)));
-    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => !["modelCategories", "askAdapters", "moshiTodoCompatibility", "todoDisplay", "todoGuidance", "permissionsEnabled"].includes(key))) {
-      throw new Error('Expected a JSON object with optional "modelCategories", "askAdapters", "moshiTodoCompatibility", "todoDisplay", "todoGuidance", and "permissionsEnabled" settings.');
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => !settingsKeys.some((setting) => setting === key))) {
+      throw new Error(`Expected a JSON object with only these optional settings: ${settingsKeys.join(", ")}.`);
     }
-    const { modelCategories: mapping, askAdapters, moshiTodoCompatibility, todoDisplay, todoGuidance, permissionsEnabled } = raw as Record<string, unknown>;
+    const { modelCategories: mapping, askAdapters, moshiTodoCompatibility, todoDisplay, todoGuidance, permissionsEnabled, guidanceMode } = raw as Record<string, unknown>;
     const settings: FactorioSettings = {};
     if (mapping !== undefined) {
       if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) throw new Error("Expected modelCategories to be an object.");
@@ -126,6 +140,11 @@ async function readSettings(path: string): Promise<FactorioSettings> {
       if (typeof permissionsEnabled !== "boolean") throw new Error("Expected permissionsEnabled to be a boolean.");
       settings.permissionsEnabled = permissionsEnabled;
     }
+    // Retired preview settings fall back to Default, never opt in to UltraCode.
+    if (isGuidanceMode(guidanceMode)) settings.guidanceMode = guidanceMode;
+    else if (guidanceMode !== undefined && guidanceMode !== "standard" && guidanceMode !== "drive" && guidanceMode !== "off") {
+      throw new Error("Expected guidanceMode to be default or ultracode.");
+    }
     return settings;
   } catch (error) {
     throw new Error(`Invalid Factorio settings at ${path}: ${error instanceof SyntaxError ? "invalid JSON." : error instanceof Error ? error.message : "cannot read settings."}`);
@@ -146,6 +165,20 @@ export async function readMoshiTodoCompatibility(path = factorioSettingsPath()):
 
 export async function readPermissionsEnabled(path = factorioSettingsPath()): Promise<boolean> {
   return (await readSettings(path)).permissionsEnabled ?? false;
+}
+
+export async function readGuidanceMode(path = factorioSettingsPath()): Promise<GuidanceMode> {
+  return (await readSettings(path)).guidanceMode ?? defaultGuidanceMode;
+}
+
+export async function saveGuidanceMode(path: string, next: GuidanceMode, previous?: GuidanceMode): Promise<void> {
+  const settings = await readSettings(path);
+  const current = settings.guidanceMode ?? defaultGuidanceMode;
+  if (previous !== undefined && current !== previous) throw new Error("Agent mode changed while settings were open. Reopen /factorio-config.");
+  if (current === next) return;
+  if (next === defaultGuidanceMode) delete settings.guidanceMode;
+  else settings.guidanceMode = next;
+  await writeSettings(path, settings);
 }
 
 export async function readTodoDisplay(path = factorioSettingsPath()): Promise<TodoDisplaySettings> {
@@ -216,7 +249,7 @@ async function writeSettings(path: string, settings: FactorioSettings) {
 }
 
 export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: string, canSave: () => boolean) => Promise<SettingsSection>,
-  permissionRules?: (ctx: ExtensionContext) => SettingsRow): void {
+  permissionRules?: (ctx: ExtensionContext) => SettingsRow, onModeChange?: (ctx: ExtensionContext, mode: GuidanceMode) => void): void {
   let picking = false;
   let stopped = false;
   let close: (() => void) | undefined;
@@ -234,6 +267,7 @@ export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: s
         const current = settings.modelCategories ?? {};
         let moshi = settings.moshiTodoCompatibility ?? false;
         let permissions = settings.permissionsEnabled ?? false;
+        let guidanceMode: GuidanceMode = settings.guidanceMode ?? defaultGuidanceMode;
         const display = { ...defaultTodoDisplay, ...settings.todoDisplay };
         if (stopped) return;
         const available = [...new Set(ctx.modelRegistry.getAvailable().map(({ provider, id }) => `${provider}/${id}`).filter(validModel))].sort();
@@ -293,6 +327,19 @@ export function registerFactorioConfig(pi: ExtensionAPI, extraSection?: (path: s
             }
             await saveMoshiTodoCompatibility(path, next, moshi);
             moshi = next;
+          },
+        }] });
+        sections.push({ title: "Agent", rows: [{
+          label: "Mode",
+          value: () => guidanceModeLabels[guidanceMode],
+          help: "Changes how Pi approaches work from the next turn. Does not change tool permissions.",
+          choices: () => guidanceModes.map((value) => ({ value, label: guidanceModeLabels[value], description: guidanceModeDescriptions[value] })),
+          async save(choice) {
+            if (stopped || !ctx.isIdle()) throw new Error("Pi is busy or closing; no settings were changed.");
+            if (!isGuidanceMode(choice) || choice === guidanceMode) return;
+            await saveGuidanceMode(path, choice, guidanceMode);
+            guidanceMode = choice;
+            onModeChange?.(ctx, choice);
           },
         }] });
         if (extraSection) sections.unshift(await extraSection(path, () => !stopped && ctx.isIdle()));

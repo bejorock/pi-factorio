@@ -10,6 +10,10 @@ Pi Factorio extends Pi in one npm package. Pi still owns the agent loop and sess
 - For a cross-feature call, pass a small dependency in from `src/index.ts` so the calling feature doesn't reach into another feature's implementation. For example, `workflow` asks `subagents` to run an agent and owns what happens with the result. `subagents` need not know there is a workflow.
 - Keep tests under `test/`, grouped by feature as they grow. Test behavior before wiring it into Pi. Use a real Pi smoke test for registration and offline test doubles for model/process boundaries.
 
+## Prompt guidance
+
+The main extension reads its profile's `guidanceMode` at `before_agent_start`. Only UltraCode adds the `factorio_working_guidance` section; Default removes only that section. The mode does not replace a custom or forced Pi prompt, alter registered tool tips or availability, or request automatic continuation. The `/factorio-mode` command and settings panel share the same profile setting. The UltraCode badge uses its own themed terminal status slot; Pi still owns the footer.
+
 ## Terminal surfaces
 
 Factorio’s overlays share `src/core/panel-style.ts` for themed frames, context lines, selection marks, and key hints; Pi still owns placement, focus, and native pickers. Ask keeps a separate numbered questionnaire layout for the stock Moshi hook. Tool cards and transcript viewers use a quiet gutter to separate content from status and labels. These are presentation helpers: they don't change tool results, shortcuts, or what gets stored. The visual references were [Charm’s Gum](https://github.com/charmbracelet/gum/) for simple, keyboard-first lists and [Pi OMP’s gallery](https://github.com/QuangThai/pi-omp-theme#surface-gallery) for quiet gutters and status hierarchy.

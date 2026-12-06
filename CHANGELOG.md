@@ -3,7 +3,7 @@
 ## [0.5.0]
 
 - **Breaking — Workflow launch:** Use `workflow_run` for new runs. Pass `name` for a saved script or `source` for an isolated inline script. `workflow_run_inline` was removed; update callers and name-based tool settings or permission rules. Recovery tools are unchanged.
-- **Agent guidance:** Pi's default system prompt now includes a short brief on goal-first execution and verification while retaining Pi's identity and documentation. Choose subagents and workflows when they help the task, give delegated work a clear goal, and check its results.
+- **Agent mode:** Use `/factorio-mode default|ultracode` or the settings panel. Default keeps Pi's normal prompt with Factorio's usual tool tips and skills, and shows no badge. Opt-in UltraCode guides Pi to carry approved implementation through to verification, delegate when helpful, apply SOLID, and pause for consequential decisions. It shows a colored terminal badge without changing permissions or thinking effort.
 
 ## [0.4.0]
 

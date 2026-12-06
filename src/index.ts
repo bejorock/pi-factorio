@@ -4,7 +4,7 @@ import { registerStatusCommand } from "./core/status.ts";
 import { registerUserMessageStyle } from "./features/appearance/user-message.ts";
 import { registerAsk } from "./features/ask/index.ts";
 import { registerAskIntegration } from "./features/ask/integration.ts";
-import { registerFactorioGuidance } from "./features/guidance/index.ts";
+import { registerFactorioGuidance, showFactorioMode } from "./features/guidance/index.ts";
 import { registerHerdr } from "./features/herdr/index.ts";
 import { registerPermissions } from "./features/permission/index.ts";
 import { registerSubagents } from "./features/subagents/index.ts";
@@ -21,7 +21,7 @@ export default async function piFactorio(pi: ExtensionAPI): Promise<void> {
   registerUserMessageStyle(pi);
   const askIntegration = registerAskIntegration(pi);
   const permissions = registerPermissions(pi);
-  registerFactorioConfig(pi, askIntegration.settingsSection, permissions.policyRules);
+  registerFactorioConfig(pi, askIntegration.settingsSection, permissions.policyRules, showFactorioMode);
   registerAsk(pi, askIntegration, permissions.dialogs);
   const herdr = registerHerdr(pi);
   const run = permissions.protectDelegates(createRunner());

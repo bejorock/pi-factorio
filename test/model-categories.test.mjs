@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { getKeybindings } from "@earendil-works/pi-tui";
 import piFactorio from "../src/index.ts";
-import { readModelCategories, readTodoDisplay, readTodoGuidance } from "../src/core/settings.ts";
+import { readGuidanceMode, readModelCategories, readPermissionsEnabled, readTodoDisplay, readTodoGuidance } from "../src/core/settings.ts";
 import { readChildOverrides } from "../src/core/child-overrides.ts";
 import { discoverAgents } from "../src/features/subagents/agents.ts";
 import { loadChildPreparation } from "../src/features/subagents/prepare.ts";
@@ -114,6 +114,15 @@ test("Todo settings accept a larger line budget and validated Pi keys, with inde
   }
 });
 
+test("preview mode values fall back to Default without changing permission settings", async (t) => {
+  const { settings } = await setup(t);
+  for (const guidanceMode of ["standard", "drive", "off"]) {
+    await writeFile(settings, JSON.stringify({ guidanceMode, permissionsEnabled: true }));
+    assert.equal(await readGuidanceMode(settings), "default");
+    assert.equal(await readPermissionsEnabled(settings), true);
+  }
+});
+
 test("/factorio-config saves, clears and cancels without touching Pi settings", async (t) => {
   const { cwd, agentDir, settings } = await setup(t);
   const piSettings = join(agentDir, "settings.json");
@@ -128,31 +137,41 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
   });
   const command = commands.get("factorio-config");
   assert.ok(command);
+  assert.ok(!commands.has("factorio-guidance"));
+  const completeMode = commands.get("factorio-mode").getArgumentCompletions;
+  assert.deepEqual(completeMode("").map(({ value }) => value), ["default", "ultracode"]);
+  assert.deepEqual(completeMode("ultra").map(({ value }) => value), ["ultracode"]);
+  assert.equal(completeMode("ultracode"), null, "Enter runs an exact mode instead of accepting autocomplete");
   const notices = [];
+  const modes = [];
+  const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
   const enter = "\r", esc = "\x1b", down = "\x1b[B", up = "\x1b[A";
   const open = async (interact, mode = "tui") => {
     let driving;
     await command.handler("", {
       cwd, hasUI: true, mode, isIdle: () => true, modelRegistry: registry,
-      ui: { notify: (message) => notices.push(message), custom: (factory, options) => new Promise((resolve, reject) => {
-        assert.equal(options.overlayOptions.anchor, "center");
-        let rendered;
-        const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
-        const terminal = { rows: 34 };
-        const panel = factory({ terminal, requestRender: () => { rendered?.(); rendered = undefined; } }, theme, getKeybindings(), resolve);
-        const screen = (rows = 34) => { terminal.rows = rows; return panel.render(100).join("\n"); };
-        const keys = (...keys) => keys.forEach((key) => panel.handleInput(key));
-        const save = async (search, label) => {
-          for (const char of search) keys(char);
-          const next = new Promise((resolve) => { rendered = resolve; });
-          panel.handleInput(enter);
-          await next;
-          if (screen().includes("Saving…")) await new Promise((resolve) => { rendered = resolve; });
-          assert.match(screen(), new RegExp(`${label} saved`));
-        };
-        driving = Promise.resolve().then(() => interact({ keys, screen, save }));
-        void driving.catch(reject);
-      }) },
+      ui: {
+        notify: (message) => notices.push(message), theme,
+        setStatus: (key, text) => { if (key === "factorio-mode") modes.push(text); },
+        custom: (factory, options) => new Promise((resolve, reject) => {
+          assert.equal(options.overlayOptions.anchor, "center");
+          let rendered;
+          const terminal = { rows: 34 };
+          const panel = factory({ terminal, requestRender: () => { rendered?.(); rendered = undefined; } }, theme, getKeybindings(), resolve);
+          const screen = (rows = 34) => { terminal.rows = rows; return panel.render(100).join("\n"); };
+          const keys = (...keys) => keys.forEach((key) => panel.handleInput(key));
+          const save = async (search, label) => {
+            for (const char of search) keys(char);
+            const next = new Promise((resolve) => { rendered = resolve; });
+            panel.handleInput(enter);
+            await next;
+            if (screen().includes("Saving…")) await new Promise((resolve) => { rendered = resolve; });
+            assert.match(screen(), new RegExp(`${label} saved`));
+          };
+          driving = Promise.resolve().then(() => interact({ keys, screen, save }));
+          void driving.catch(reject);
+        }),
+      },
     });
     await driving;
   };
@@ -258,6 +277,24 @@ test("/factorio-config saves, clears and cancels without touching Pi settings", 
   assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), previous);
   assert.equal(await readFile(userPolicy, "utf8"), policy);
   assert.equal(await readFile(projectPolicy, "utf8"), policy);
+  await open(async ({ keys, screen, save }) => {
+    keys(up, up, up);
+    assert.match(screen(), /Agent[^\n]*\n[^\n]*Mode[^\n]*Default/);
+    assert.match(screen(), /next turn/);
+    keys(enter);
+    await save("ultracode", "Mode");
+    keys(esc);
+  });
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { ...previous, guidanceMode: "ultracode" });
+  await open(async ({ keys, screen, save }) => {
+    keys(up, up, up);
+    assert.match(screen(), /Mode[^\n]*UltraCode/);
+    keys(enter);
+    await save("default", "Mode");
+    keys(esc);
+  });
+  assert.deepEqual(modes, ["⚡ UltraCode", undefined]);
+  assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), previous);
   await open(undefined, "rpc");
   assert.match(notices.at(-1), /terminal UI/);
   assert.equal(await readFile(piSettings, "utf8"), '{"defaultModel":"unchanged"}');

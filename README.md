@@ -2,8 +2,6 @@
 
 Pi Factorio adds tool permissions, questionnaires, checklists, subagents, and reusable workflows to the [Pi coding agent](https://pi.dev/). Use it to control what Pi can do, keep track of work, and delegate tasks without leaving your session.
 
-Factorio adds a short working brief to Pi's default prompt: focus on the goal, act within scope, and verify results. Pi still supplies its identity and extension documentation, and Factorio does not replace a custom system prompt.
-
 MIT licensed · [Changelog](https://github.com/bejorock/pi-factorio/blob/main/CHANGELOG.md)
 
 ## Features
@@ -29,6 +27,17 @@ pi install npm:pi-factorio
 Run `pi` from your project's directory, or type `/reload` if Pi is already open. In Pi, run `/factorio-status` to confirm Factorio loaded. For the examples below, select a model in Pi (use `/login` if you haven't set one up yet).
 
 If you already use [RPIV Todo](https://github.com/bejorock/pi-factorio/blob/main/src/features/todos/README.md#switch-from-rpiv-todo), disable it first: both extensions provide `todo` and `/todos`.
+
+## Choose how Pi works
+
+Run `/factorio-mode default` or `/factorio-mode ultracode`, or open `/factorio-config` → **Agent** → **Mode**. Run `/factorio-mode` by itself to see the current mode.
+
+| Mode | How Pi works |
+| --- | --- |
+| **Default** | Pi's normal prompt with Factorio's tool tips and skills. Pi decides when to use tools, workflows, or subagents. |
+| **UltraCode** | Carry approved work through to a verified result. Take routine dev steps without asking again, use workflows and subagents when they help, and apply SOLID and reuse without overengineering. Pause for your decisions on architecture, specs, libraries, business processes, or scope. A colored **⚡ UltraCode** badge appears in the terminal footer. |
+
+The setting is per Pi profile and applies from the next turn. Custom or forced Pi prompts are left alone. Neither mode changes approvals, tool access, or thinking effort. Document designated dev services and targets in your project instructions so Pi knows which ones are in scope.
 
 ## Examples
 

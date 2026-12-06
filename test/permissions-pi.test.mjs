@@ -78,7 +78,9 @@ return [good.content[0].text, blocked, child.value ?? child.message].join(" | ")
       const last = messages.at(-1);
       const names = tools?.map(({ function: { name } }) => name) ?? [];
       if (child) assert.deepEqual(names, job === "CHILD WRITE" ? ["write"] : ["read"]);
-      requests.push({ child, job, role: last.role, names, ...(last.role === "tool" && { result: text(last) }) });
+      const ultraCode = messages.some((message) => message.role === "system" && text(message)?.includes("<factorio_working_guidance>"));
+      if (child) assert.equal(ultraCode, false, "parent mode does not change the child profile's prompt");
+      requests.push({ child, job, role: last.role, names, ultraCode, ...(last.role === "tool" && { result: text(last) }) });
       let next;
       if (last.role !== "tool") {
         if (job === "ROOT WRITE" || job === "CHILD WRITE") next = tool("write", { path: target, content: allowed });
@@ -174,9 +176,11 @@ return [good.content[0].text, blocked, child.value ?? child.message].join(" | ")
   return { cwd, inner, prompts, transcript, requests, settingsPath, prompt, review, send, waitForRow, reload: () => prompt("/fixture-reload", true) };
 }
 
-test("native approval asks for one action; trusted Project wins in both directions", { timeout: 30_000 }, async (t) => {
+test("UltraCode preserves native approvals and trusted Project permission precedence", { timeout: 30_000 }, async (t) => {
   const pi = await start(t, { replies: [false, true] });
+  await pi.prompt("/factorio-mode ultracode", true);
   const denied = await pi.prompt("ROOT WRITE");
+  assert.equal(pi.requests[0]?.ultraCode, true);
   assert.match(denied[0].result, /denied/i);
   await assert.rejects(readFile(join(pi.cwd, target)), { code: "ENOENT" });
   const allowedTurn = await pi.prompt("ROOT WRITE");
@@ -256,8 +260,8 @@ test("enabled standalone local policies are loaded and only trusted Project over
   assert.deepEqual([...untrusted.prompts, ...trusted.prompts, ...projectOnly.prompts], []);
 });
 
-test("real child and workflow approvals use the root Project rules and child cwd", { timeout: 45_000 }, async (t) => {
-  const pi = await start(t, { replies: [false, true] });
+test("real child and workflow approvals use root Project rules and child cwd in UltraCode", { timeout: 45_000 }, async (t) => {
+  const pi = await start(t, { replies: [false, true], settings: { permissionsEnabled: true, guidanceMode: "ultracode" } });
   const [child, root] = await pi.prompt("DO CHILD");
   assert.equal(child.child, true);
   assert.match(child.result, /denied/i);
@@ -265,6 +269,7 @@ test("real child and workflow approvals use the root Project rules and child cwd
   await assert.rejects(readFile(join(pi.inner, target)), { code: "ENOENT" });
   const [leaf, summary] = await pi.prompt("WORKFLOW");
   assert.equal(leaf.child, true);
+  assert.ok(pi.requests.filter(({ child }) => !child).every(({ ultraCode }) => ultraCode));
   assert.match(leaf.result, /successfully wrote/i);
   assert.match(summary.result, /WORKFLOW READ OK/);
   assert.match(summary.result, /denied/i);
