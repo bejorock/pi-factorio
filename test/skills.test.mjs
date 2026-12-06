@@ -32,6 +32,32 @@ function headingId(heading) {
   return heading.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, "").replace(/ /g, "-");
 }
 
+test("Factorio delegation guidance describes tool use without a separate user-request gate", async () => {
+  const tools = [];
+  await piFactorio({
+    registerCommand() {}, registerFlag() {},
+    registerTool: (tool) => tools.push(tool),
+    events: { on: () => () => {} }, on() {},
+  });
+  const requestGates = [
+    /\b(?:on|at) (?:(?:the )?user(?:['’]s)? )?(?:explicit )?request\b/i,
+    /\b(?:only (?:delegate )?when|unless) the user (?:asks|asked|requests|requested|wants)\b/i,
+    /\b(?:if requested|only when asked|user-requested|explicit user request)\b/i,
+  ];
+  const checkGuidance = (text, location) => {
+    for (const gate of requestGates) assert.doesNotMatch(text, gate, location);
+  };
+  const delegationTools = tools.filter(({ name }) => name === "subagent" || name === "subagent_run" || name.startsWith("workflow_") || name === "list_factorio_workflows");
+  assert.ok(delegationTools.some(({ name }) => name === "subagent_run"));
+  assert.ok(delegationTools.some(({ name }) => name === "workflow_run"));
+  for (const { name, description, promptSnippet, promptGuidelines, parameters } of delegationTools) {
+    checkGuidance(JSON.stringify({ description, promptSnippet, promptGuidelines, parameters }), name);
+  }
+  for (const [path, text] of documents) {
+    if (/factorio-(?:subagents|workflows)\//.test(path)) checkGuidance(text, path);
+  }
+});
+
 test("every registered Factorio tool and command is named in the bundled skills", async () => {
   const commands = [];
   const tools = [];

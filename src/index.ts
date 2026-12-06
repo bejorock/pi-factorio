@@ -4,6 +4,7 @@ import { registerStatusCommand } from "./core/status.ts";
 import { registerUserMessageStyle } from "./features/appearance/user-message.ts";
 import { registerAsk } from "./features/ask/index.ts";
 import { registerAskIntegration } from "./features/ask/integration.ts";
+import { registerFactorioGuidance } from "./features/guidance/index.ts";
 import { registerHerdr } from "./features/herdr/index.ts";
 import { registerPermissions } from "./features/permission/index.ts";
 import { registerSubagents } from "./features/subagents/index.ts";
@@ -16,6 +17,7 @@ import { registerWorkflows } from "./features/workflow/index.ts";
 export default async function piFactorio(pi: ExtensionAPI): Promise<void> {
   if (process.env.FACTORIO_CHILD_SESSION === "1") return;
   registerStatusCommand(pi);
+  registerFactorioGuidance(pi);
   registerUserMessageStyle(pi);
   const askIntegration = registerAskIntegration(pi);
   const permissions = registerPermissions(pi);

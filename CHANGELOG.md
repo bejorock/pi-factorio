@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.0]
+
+- **Breaking — Workflow launch:** Use `workflow_run` for new runs. Pass `name` for a saved script or `source` for an isolated inline script. `workflow_run_inline` was removed; update callers and name-based tool settings or permission rules. Recovery tools are unchanged.
+- **Agent guidance:** Pi's default system prompt now includes a short brief on goal-first execution and verification while retaining Pi's identity and documentation. Choose subagents and workflows when they help the task, give delegated work a clear goal, and check its results.
+
 ## [0.4.0]
 
 - **Tool permissions:** Off by default. Turn them on in `/factorio-config` → **Permissions** → **Tool permissions**, then run `/reload`. Use `/factorio-permissions` to set Allow, Ask, or Deny rules. Matching trusted Project rules take precedence over User rules. The engine is based on `@gotgenes/pi-permission-system` 46.1.1.

@@ -167,7 +167,9 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
       if (relaunchFromId !== undefined && (savedName !== undefined || inlineSource !== undefined || args !== undefined || resumeId !== undefined || editFromId !== undefined || handoff || picking)) {
         return output("failed", "Parallel relaunch accepts only runId; the original source and args are kept.");
       }
-      if (editFromId === undefined && relaunchFromId === undefined && !inlineResume && (savedName === undefined) === (inlineSource === undefined)) return output("failed", "Use the exact saved name or the exact inline source with the corresponding launch tool.");
+      if (editFromId === undefined && relaunchFromId === undefined && !inlineResume && (savedName === undefined) === (inlineSource === undefined)) {
+        return output("failed", "Use workflow_run with exactly one of name (saved script) or source (isolated inline script).");
+      }
       if ((inlineResume && args !== undefined) || (inlineSource !== undefined && resumeId !== undefined)) {
         return output("failed", "Resume an inline workflow with only runId; source and args come from the recorded session snapshot.");
       }
@@ -318,9 +320,11 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
       } };
   }
 
-  function registerRun<P extends TObject>(name: string, label: string, description: string, parameters: P, input: (args: Static<P>) => RunInput, promptSnippet?: string) {
+  function registerRun<P extends TObject>(name: string, label: string, description: string, parameters: P, input: (args: Static<P>) => RunInput,
+    prompt?: Pick<ToolDefinition<P>, "promptSnippet" | "promptGuidelines">,
+  ) {
     const definition: ToolDefinition<P> = {
-      name, label, description, parameters, promptSnippet,
+      name, label, description, parameters, ...prompt,
       exposure: "model-only", executionMode: "sequential", reachesTools: () => "all",
       ...toolCard(label, ({ name }) => typeof name === "string" ? name : undefined),
       execute: (_id, args, signal, onUpdate, ctx) => Object.keys(args).some((key) => !Object.hasOwn(parameters.properties, key))
@@ -334,11 +338,15 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
   const args = Type.Optional(Type.Unknown({ description: "JSON workflow input. Omit if the script needs no arguments." }));
   const runId = Type.String({ pattern: "^[a-f0-9-]{36}$", description: WORKFLOW_RUN_ID_DESCRIPTION });
   const exact = { additionalProperties: false };
-  registerRun("workflow_run", "Run saved workflow", "Start a new run of an existing saved Factorio script, only on user request. Discover it with list_factorio_workflows. For a smoke test, use workflow_validate_saved first. Not for inline source, past runs, or retrying errors.", Type.Object({ name, args }, exact), ({ name, args }) => ({ name, args }), "Run a saved Factorio workflow by its catalog name");
-  registerRun("workflow_run_inline", "Run inline workflow", "Run a new one-off Factorio script, only on user request. Pass exact JavaScript with isolated: true in its exported meta. Check it first with workflow_validate. This does not save a file. Use tools: [] for a pure smoke test.", Type.Object({ source, args }, exact), ({ source, args }) => ({ source, args }), "Run exact isolated JavaScript as a one-off Factorio workflow");
-  registerRun("workflow_resume", "Resume workflow", "Resume an eligible interrupted Factorio workflow only at the user's request. For inline runs pass only runId. For saved runs pass runId, the original name, and the original args if any. Repeating an interrupted agent can repeat its effects.", Type.Object({ runId, name: Type.Optional(name), args }, exact), ({ runId, name, args }) => ({ resumeId: runId, name, args }));
-  registerRun("workflow_edit_rerun", "Edit and rerun workflow", "Edit and rerun an eligible finished sequential tool-free recoverable inline workflow on user request. Use runId and optional replacement source. Without source this opens Pi's terminal editor. Original args are kept.", Type.Object({ runId, source: Type.Optional(source) }, exact), ({ runId, source }) => ({ editFromId: runId, source }));
-  registerRun("workflow_relaunch", "Relaunch failed workflow group", "On user request relaunch an eligible failed parallelRelaunch inline workflow by runId. Reuses recorded source and args, preserves confirmed sibling results, and recomputes downstream groups.", Type.Object({ runId }, exact), ({ runId }) => ({ relaunchFromId: runId }));
+  registerRun("workflow_run", "Run workflow", "Start a new Factorio workflow. Pass exactly one of name (a saved script from list_factorio_workflows) or source (inline JavaScript with isolated: true in its exported meta). Use workflow_resume to continue a recorded run.", Type.Object({ name: Type.Optional(name), source: Type.Optional(source), args }, exact), (input) => input, {
+    promptSnippet: "Run a saved Factorio workflow by name or an isolated workflow from inline source",
+    promptGuidelines: [
+      "Use workflow_run when a script helps coordinate work or combine results. Validate a saved script with workflow_validate_saved or inline source with workflow_validate, then check the run's status and results.",
+    ],
+  });
+  registerRun("workflow_resume", "Resume workflow", "Continue an eligible interrupted Factorio workflow using its recorded checkpoints. For inline runs pass only runId. For saved runs pass runId, the original name, and the original args if any. Retrying an interrupted agent can repeat its effects.", Type.Object({ runId, name: Type.Optional(name), args }, exact), ({ runId, name, args }) => ({ resumeId: runId, name, args }));
+  registerRun("workflow_edit_rerun", "Edit and rerun workflow", "Edit and rerun an eligible finished sequential tool-free recoverable inline workflow. Use runId and optional replacement source. Without source this opens Pi's terminal editor. Original args are kept.", Type.Object({ runId, source: Type.Optional(source) }, exact), ({ runId, source }) => ({ editFromId: runId, source }));
+  registerRun("workflow_relaunch", "Relaunch failed workflow group", "Relaunch an eligible failed parallelRelaunch inline workflow by runId. Reuses recorded source and args, preserves confirmed sibling results, and recomputes downstream groups.", Type.Object({ runId }, exact), ({ runId }) => ({ relaunchFromId: runId }));
 
   async function replaySelected(
     runId: string, target: { key: string } | { phase?: string }, signal: AbortSignal | undefined, ctx: ExtensionToolContext, onUpdate?: AgentToolUpdateCallback,
@@ -435,7 +443,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
   pi.registerTool({
     name: "workflow_replay_agent",
     label: "Replay workflow agent",
-    description: "Replay only one settled agent from an opted-in workflow in the current Pi session. Only call on explicit user request; replay starts without confirmation and can repeat earlier effects. Does not rerun the script or any downstream work. Use a run ID and exact agent key from /workflow-runs.",
+    description: "Replay one settled agent from an opted-in workflow in the current Pi session. Can repeat earlier effects without running the script or downstream work. Use the run ID and exact recorded agent key.",
     parameters: Type.Object({
       runId: Type.String({ pattern: "^[a-f0-9-]{36}$", description: WORKFLOW_RUN_ID_DESCRIPTION }),
       key: Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", description: "Exact recorded activity key, not the profile name. Find it in factorio_workflow_status({runId}) or /workflow-runs." }),
@@ -449,7 +457,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
   pi.registerTool({
     name: "workflow_replay_phase",
     label: "Replay workflow phase",
-    description: "On explicit user request, replay only the recorded agents in one agent-only phase of a completed opted-in run. Replay starts without confirmation and can repeat earlier effects. Does not run the script, direct Pi activities, or downstream work. Omit phase only when launched by the /workflow-runs picker.",
+    description: "Replay the recorded agents in one agent-only phase of a completed opted-in run. Can repeat earlier effects without running the script, direct Pi activities, or downstream work. Omit phase only when launched by the /workflow-runs picker.",
     parameters: Type.Object({
       runId: Type.String({ pattern: "^[a-f0-9-]{36}$", description: WORKFLOW_RUN_ID_DESCRIPTION }),
       phase: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "Exact phase title, not a number or agent key. Required except when /workflow-runs has already pinned the selection." })),
@@ -463,7 +471,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
   pi.registerTool({
     name: "workflow_save",
     label: "Save inline workflow",
-    description: "Save the exact source of this session's last completed inline workflow. Only call on explicit user request; saving starts without confirmation. The saved script stays isolated; args and results are not saved. Never overwrites an existing file.",
+    description: "Save the exact source of this session's last completed inline workflow for reuse. The saved script stays isolated; args and results are not saved. Never overwrites an existing file.",
     parameters: Type.Object({
       draftId: Type.String({ pattern: "^[a-f0-9-]{36}$", description: "Draft ID labeled workflow_save only in the last completed inline workflow output in this Pi session. Never pass its Run ID." }),
       name: Type.String({ pattern: WORKFLOW_NAME, description: "New saved workflow filename stem, without directories or .js. An existing workflow cannot be overwritten." }),

@@ -1,6 +1,6 @@
 # Factorio subagent tool reference
 
-Delegate only on request. Use configured names from `list_agents({})`. A safe direction in a task is not a permission boundary. See [profile fields, defaults and grants](frontmatter.md) before configuring a child.
+Use configured names from `list_agents({})`. Give each child a clear goal, scope, and expected result. Task directions describe the work; [profile fields and grants](frontmatter.md) govern which tools the child can use.
 
 ## Main-session calls
 
@@ -41,7 +41,7 @@ Recording is automatic even if the parent is ephemeral. Each standalone child ha
 
 ## Named instances
 
-Use `subagent({ agent: "worker", instance: "bob", task: "Pick up the parser review" })` only when the user wants an ongoing named conversation. The name is scoped to the workspace and bound to the effective profile, overrides, and working directory. Names have 1–64 lowercase ASCII letters, digits, `_`, or `-`, starting with a letter or digit. The same Pi session reopens in a new process; `fresh` or `fork` applies only on creation. Use `instance` on individual entries in a mixed batch. Same-name calls queue FIFO across Pi processes and don't take a child slot until ready. Other instances and unnamed jobs can run meanwhile. Waiting jobs are not replayed after their caller exits.
+Use `subagent({ agent: "worker", instance: "bob", task: "Pick up the parser review" })` to keep or reuse a specific conversation across tasks. The name is scoped to the workspace and bound to the effective profile, overrides, and working directory. Names have 1–64 lowercase ASCII letters, digits, `_`, or `-`, starting with a letter or digit. The same Pi session reopens in a new process; `fresh` or `fork` applies only on creation. Use `instance` on individual entries in a mixed batch. Same-name calls queue FIFO across Pi processes and don't take a child slot until ready. Other instances and unnamed jobs can run meanwhile. Waiting jobs are not replayed after their caller exits.
 
 Requires Linux with util-linux `flock`. Workflows share the same names and queue; see [workflow instances](../../factorio-workflows/references/authoring.md#named-subagent-instances). Do not combine with `continueFrom` or use in nested calls. `list_subagent_instances({})` and `/subagent-instances` list only metadata and do not start children. Humans can press `T` in `/subagent-instances` or `/subagent-runs` to inspect the recorded conversation read-only. The inventory does not check that a session is idle or can be reopened. `subagent_history` shows the instance and native session path for recent standalone tasks as well as their per-task history IDs; a completed named task can still be copied with `continueFrom` without changing the instance. Configured model fallback follows the same rules as for other tasks: only eligible failures before any tool call. If an outcome is unconfirmed, inspect the previous run or history ID, transcript and actual effects. The same name can receive a new instruction if its saved conversation is valid; this does not replay or confirm the interrupted task.
 

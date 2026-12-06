@@ -67,7 +67,7 @@ export function createNestedCaller(
   let launching = false;
   const tools: ParentTool[] = [{
     name: DELEGATE_TOOL,
-    description: "Delegate one task to a configured subagent. If it asks for a decision, answer using subagent_reply and rejoin using subagent_wait. Keep any needed context in the task. Do not delegate unless the user requested it.",
+    description: "Delegate one focused task to a configured subagent. Include the relevant context and expected result. If it asks for a decision, answer using subagent_reply and rejoin using subagent_wait.",
     parameters: taskSchema,
     async invoke(input, signal) {
       const args = asRecord(input);

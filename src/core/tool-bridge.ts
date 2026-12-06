@@ -17,7 +17,7 @@ export class MissingChildToolError extends Error {
 }
 
 export const HUMAN_QUESTION_TOOL = "questionnaire";
-export const reservedChildTools = ["subagent", "subagent_run", "subagent_wait", "subagent_reply", "list_agents", "structured_output", "workflow_run", "workflow_run_inline", "workflow_resume", "workflow_edit_rerun", "workflow_relaunch", "workflow_save", "workflow_status", "factorio_workflow_status", "factorio_workflow_agent_status", "list_factorio_workflows", "list_factorio_workflow_runs", "workflow_validate", "workflow_validate_saved", "workflow_replay_agent", "workflow_replay_phase", "workflow_state"];
+export const reservedChildTools = ["subagent", "subagent_run", "subagent_wait", "subagent_reply", "list_agents", "structured_output", "workflow_run", "workflow_resume", "workflow_edit_rerun", "workflow_relaunch", "workflow_save", "workflow_status", "factorio_workflow_status", "factorio_workflow_agent_status", "list_factorio_workflows", "list_factorio_workflow_runs", "workflow_validate", "workflow_validate_saved", "workflow_replay_agent", "workflow_replay_phase", "workflow_state"];
 
 export type ToolSpec = { name: string; description: string; parameters: TSchema };
 export type ParentTool = ToolSpec & {

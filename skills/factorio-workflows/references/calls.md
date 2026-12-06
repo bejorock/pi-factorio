@@ -1,18 +1,17 @@
 # Factorio workflow tools and terminal controls
 
-Use the main Pi agent's tools below on user request. Factorio runs, resumes, relaunches, replays and saves without approval dialogs. Pi's existing tool policy still applies. Never convert a refusal to a fresh execution, write a workaround file, or use status as permission. Workflow names are 1–64 character filename stems: start with a lowercase ASCII letter or digit, then use lowercase letters, digits, hyphens or underscores. Use the **Run ID** labeled `factorio_workflow_status` in the execution result, or `runs[].runId` from `list_factorio_workflow_runs({})`. Use the **Draft ID** labeled `workflow_save only` exclusively for saving the inline source. They are different even for the same execution. An agent key comes from `firstAgents[].key` or the panel, not the profile name.
+These tools run in the main Pi session. Factorio has no separate workflow approval dialog; Pi's existing tool policy still applies. A fresh run does not recover checkpoints from a refused recovery. Workflow names are 1–64 character filename stems: start with a lowercase ASCII letter or digit, then use lowercase letters, digits, hyphens or underscores. Use the **Run ID** labeled `factorio_workflow_status` in the execution result, or `runs[].runId` from `list_factorio_workflow_runs({})`. Use the **Draft ID** labeled `workflow_save only` exclusively for saving the inline source. They are different even for the same execution. An agent key comes from `firstAgents[].key` or the panel, not the profile name.
 
 | Tool | Arguments and details |
 | --- | --- |
 | `list_factorio_workflows` | `{}` lists runnable saved scripts with exact names, descriptions, mode and declared grants. This is a script catalog, not run history. |
 | `workflow_validate` | `{ source }` checks exact JavaScript without executing it. |
 | `workflow_validate_saved` | `{ name }` checks an existing saved script without executing it. |
-| `workflow_run` | `{ name, args? }` starts a new run of a saved script. |
-| `workflow_run_inline` | `{ source, args? }` starts a new isolated script without saving it. |
+| `workflow_run` | `{ name, args? }` starts a saved script; `{ source, args? }` starts an isolated inline script without saving it. Pass exactly one of `name` or `source`. |
 | `workflow_resume` | `{ runId }` for inline, `{ runId, name, args? }` for saved; use the original name and args. |
 | `workflow_edit_rerun` | `{ runId, source? }`; optional source replaces the original, otherwise open Pi's terminal editor. |
 | `workflow_relaunch` | `{ runId }` for an eligible failed group run. See [eligibility and examples](recovery.md) for all recovery operations. |
-| `workflow_save` | `{ draftId, name }`, explicit user request. Saves the current completed inline draft in the same trusted project and session/branch. Never overwrites; keeps exact executed source and isolation. No args or results written to the workflow file. `parallelRelaunch` drafts cannot be saved. |
+| `workflow_save` | `{ draftId, name }`. Saves the current completed inline draft in the same trusted project and session/branch. Never overwrites; keeps exact executed source and isolation. No args or results written to the workflow file. `parallelRelaunch` drafts cannot be saved. |
 | `list_factorio_workflow_runs` | `{}` lists the latest 15 runs in this workspace, including storage directories when available. |
 | `factorio_workflow_status` | `{ runId }` returns `details.run`, `firstAgents`, `latestActivities` (up to 12 each), and omitted counts. |
 | `factorio_workflow_agent_status` | `{ runId, agentKey }` returns `details.run` and `details.agent` for one agent's latest recorded attempt. Status tools expose metadata, not payloads, live control or eligibility. |

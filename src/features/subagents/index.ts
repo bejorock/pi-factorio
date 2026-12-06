@@ -20,13 +20,13 @@ import { invalidWaitTimeout, MAX_CONCURRENCY, registerSubagentBatches, waitTimeo
 const MAX_BATCH_SIZE = 8;
 const taskProperties = {
   agent: Type.String({ pattern: TOOL_NAME.source, description: "Exact configured agent profile name from list_agents, not a filename, instance name, or child ID." }),
-  task: Type.String({ minLength: 1, maxLength: 32_000, description: "Non-empty instructions and context for this task. Put one-off instructions here; this does not change the agent profile." }),
+  task: Type.String({ minLength: 1, maxLength: 32_000, description: "The task's goal, relevant context, constraints, and expected result. Put one-off instructions here; this does not change the agent profile." }),
   cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4_096, description: "Child working directory, absolute or relative to the caller. Native tools run in this directory." })),
   context: Type.Optional(Type.Union([Type.Literal("fresh"), Type.Literal("fork")], {
     description: 'Override the agent’s defaultContext. "fork" summarizes recent parent conversation; "fresh" shares none.'
   })),
-  overrides: Type.Optional({ ...childOverridesSchema, description: "Optional settings patch for this task only. Omit entirely unless changing profile settings on request; locked profiles reject even an empty object. Use skill or skills, never both." }),
-  instance: Type.Optional(Type.String({ pattern: instanceName.source, description: "Optional workspace-local name for reusing one Pi session. Set only when the user requests a persistent instance." })),
+  overrides: Type.Optional({ ...childOverridesSchema, description: "Optional settings patch for this task. Omit to use the configured profile; locked profiles reject even an empty object. Use skill or skills, never both." }),
+  instance: Type.Optional(Type.String({ pattern: instanceName.source, description: "Optional workspace-local name that saves and reuses one Pi conversation across tasks. Omit for an independent conversation." })),
 };
 const taskSchema = Type.Object(taskProperties, { additionalProperties: false });
 const basicParameters = Type.Object({ agent: taskProperties.agent, task: taskProperties.task }, { additionalProperties: false });
@@ -228,7 +228,11 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
   const dispatchFrom = (ctx: ExtensionToolContext): CallerDispatch => (name, args, signal) => ctx.executeTool(name, args, { signal });
   pi.registerTool({
     name: "subagent_run", label: "Run subagent",
-    description: "Run one configured subagent with its profile unchanged. Use list_agents to find the name. Include instructions in task, not in settings. Only delegate when the user requests it.",
+    description: "Delegate a focused investigation, implementation task, or review to one configured subagent. Find a matching profile with list_agents. Give the child a clear deliverable in task; its profile stays unchanged.",
+    promptSnippet: "Delegate a focused task to one configured subagent",
+    promptGuidelines: [
+      "Use subagent_run when a focused handoff would save time or improve the result, such as an independent investigation or a fresh review. Give it the goal and constraints, then verify and integrate its result.",
+    ],
     parameters: basicParameters,
     ...toolCard("Subagent", ({ agent }) => typeof agent === "string" ? agent : undefined),
     async execute(_id, { agent, task }, signal, onUpdate, ctx) {
@@ -239,7 +243,7 @@ export function registerSubagents(pi: ExtensionAPI, run: RunSubagent = createRun
     name: "subagent",
     label: "Subagent (advanced)",
     exposure: "codemode",
-    description: "Advanced Factorio delegation: run a parallel batch, request profile overrides, reuse a named instance, continue a transcript, or specify launch options. For ordinary chat delegation use subagent_run with only agent and task. Only delegate when the user requests it.",
+    description: "Run independent tasks as a parallel batch, or delegate with per-call settings, a named instance, transcript continuation, or launch options. Use subagent_run for one task with the configured profile and no options.",
     parameters,
     ...toolCard("Subagent", ({ agent, tasks }) => Array.isArray(tasks) ? `${tasks.length} tasks` : typeof agent === "string" ? agent : undefined),
     prepareArguments(input) {

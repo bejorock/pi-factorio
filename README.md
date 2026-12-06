@@ -2,6 +2,8 @@
 
 Pi Factorio adds tool permissions, questionnaires, checklists, subagents, and reusable workflows to the [Pi coding agent](https://pi.dev/). Use it to control what Pi can do, keep track of work, and delegate tasks without leaving your session.
 
+Factorio adds a short working brief to Pi's default prompt: focus on the goal, act within scope, and verify results. Pi still supplies its identity and extension documentation, and Factorio does not replace a custom system prompt.
+
 MIT licensed · [Changelog](https://github.com/bejorock/pi-factorio/blob/main/CHANGELOG.md)
 
 ## Features

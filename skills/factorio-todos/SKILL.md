@@ -18,7 +18,7 @@ Use the exposed Todo tool: normally `todo`, or `task_update` if Moshi checklist 
 | `list` | Optional `status` and `includeDeleted` (default `false`). |
 | `get` | `id`. Returns the task with its dependencies and the IDs that depend on it. |
 | `delete` | `id`. Keeps a tombstone. |
-| `clear` | No other fields. Drops the entire branch list and resets IDs to 1. Use only when asked or when you know the list should be discarded. |
+| `clear` | No other fields. Drops the entire branch list and resets IDs to 1. Use `delete` to remove an individual task instead. |
 
 ```json
 {"action":"create","tasks":[{"subject":"Test the parser"},{"subject":"Document the parser"}]}

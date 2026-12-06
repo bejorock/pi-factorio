@@ -52,7 +52,7 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
   assert.match((await list({ isProjectTrusted: () => false })).content[0].text, /trusted/);
   assert.match((await list({ cwd: oldDirectory })).content[0].text, /No runnable saved Factorio workflows/);
   const required = {
-    workflow_validate: ["source"], workflow_validate_saved: ["name"], workflow_run: ["name"], workflow_run_inline: ["source"],
+    workflow_validate: ["source"], workflow_validate_saved: ["name"],
     workflow_resume: ["runId"], workflow_relaunch: ["runId"], workflow_edit_rerun: ["runId"],
   };
   for (const [name, keys] of Object.entries(required)) {
@@ -60,6 +60,10 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
     assert.deepEqual(parameters.required, keys);
     assert.equal(parameters.additionalProperties, false);
   }
+  assert.deepEqual(Object.keys(tool.parameters.properties), ["name", "source", "args"]);
+  assert.equal(tool.parameters.required, undefined);
+  assert.equal(tool.parameters.additionalProperties, false);
+  assert.ok(!tools.has("workflow_run_inline"), "saved and inline sources use the same launcher without an alias");
   assert.ok(!tools.has("workflow_status"), "do not shadow the legacy extension's workflow history tool");
   const pick = async () => {
     await command.handler("", ctx);
@@ -72,6 +76,9 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
   assert.ok(emit("tool_call", { toolName: "bash" })[0].block);
   assert.equal(emit("tool_call", { toolName: "bash", parentToolCallId: "picker" })[0], undefined);
   assert.equal((await run({ name: "other" })).isError, true);
+  const source = 'export const meta = { name: "inline", description: "Not selected", isolated: true, tools: [] }; return "UNSELECTED";';
+  assert.match((await run({ source })).content[0].text, /picker only permits one launch of the selected workflow/);
+  assert.match((await run({ name: "example", source })).content[0].text, /exactly one of name.*or source/);
   assert.equal((await run({ name: "example", args: "model override" })).isError, true);
   assert.match((await run()).content[0].text, /PRIVATE/);
   assert.equal((await run()).isError, true);

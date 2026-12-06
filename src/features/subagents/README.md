@@ -1,6 +1,6 @@
 # Standalone subagents
 
-`list_agents` finds definitions. For normal chat delegation, `subagent_run({ agent, task })` runs one profile as configured. Advanced `subagent` handles launch options and batches of up to eight tasks, with at most four live children at once. It stays callable by workflows and Pi codemode, but is not declared to the chat model by default. To expose it directly for a session, run `pi --tools +subagent`. Each child starts a separate Pi session in the parent's working directory by default.
+Pi can delegate when a focused investigation, implementation task, or review helps reach the goal. `list_agents` finds matching profiles, and `subagent_run({ agent, task })` runs one profile as configured. Advanced `subagent` handles launch options and batches of up to eight tasks, with at most four live children at once. It stays callable by workflows and Pi codemode, but is not declared to the chat model by default. To expose it directly for a session, run `pi --tools +subagent`. Each child starts a separate Pi session in the parent's working directory by default.
 
 For direct terminal use, open `/subagents`, pick a profile, and enter a task. The command starts in fresh context and displays the result without a parent-model call. Press Esc to cancel. Profiles with `questionnaire` or `ask_supervisor` require chat delegation because a Pi command cannot dispatch caller tools.
 

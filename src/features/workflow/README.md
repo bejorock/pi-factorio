@@ -1,5 +1,9 @@
 # Workflows
 
+Start a new run with `workflow_run({ name, args? })` for a saved workflow or `workflow_run({ source, args? })` for an isolated inline workflow. Pass exactly one of `name` or `source`. To continue an interrupted run, use `workflow_resume` instead.
+
+Upgrading from 0.4.0: replace `workflow_run_inline({ source, args? })` with `workflow_run({ source, args? })`. Update any name-based tool lists or permission rules that referenced the old name. A rule for `workflow_run` now applies to both entry paths; review any rules that treated them differently.
+
 ## Validate before running
 
 The main Pi agent can discover runnable saved scripts with `list_factorio_workflows({})`. It can call `workflow_validate({ source })` for a draft or `workflow_validate_saved({ name: "readme" })` for a saved workflow in a trusted project. It checks syntax, metadata, supported tool grants, and visible agent overrides, returning `valid` and diagnostic details with locations where available. It never executes the script, calls its tools, or writes a file.
@@ -8,7 +12,7 @@ Read the diagnostics even when `valid` is true: intentional literal overrides ar
 
 ## Run an inline draft, then optionally save it
 
-Ask Pi to draft and run a workflow without creating a file. The main agent can pass source and optional JSON arguments to `workflow_run_inline({ source, args? })`. For example:
+Ask Pi to draft and run a workflow without creating a file. The main agent can pass source and optional JSON arguments to `workflow_run({ source, args? })`. For example:
 
 ```js
 export const meta = {
@@ -21,7 +25,7 @@ const result = await activity("read", { path: args?.path ?? "README.md" });
 return result.content[0]?.text.slice(0, 200);
 ```
 
-`workflow_run` starts the inline script directly, without source-review or approval dialogs. Inline runs work without a terminal or a saved file, and `tools: []` permits a pure computation with no Pi calls.
+Passing `source` starts the inline script directly. Factorio does not add a source-review or approval dialog; Pi tool policy still applies. Inline runs work without a terminal or a saved file, and `tools: []` permits a pure computation with no Pi calls.
 
 Drafts run in a disposable QuickJS/Wasm worker with no Node globals, host module loader, filesystem or network API. Declare `tools: ["agent"]` to fan out to configured agents with `activity("agent", …)` and join results with `Promise.all`, just like the [saved workflow example](#run-attached-workflow-agents). The same queue runs up to 16 children at once and accepts up to 1,000 distinct jobs. Direct `read` activities use the caller's Pi policy. Children use their own definitions: a child granted `bash` can run it locally, outside the caller's tool hooks. Isolation limits the script, not the tools available to children, and does not restrict reads to the project. There is no direct Bash activity or background execution in this mode.
 
@@ -209,19 +213,19 @@ Agent detail shows metadata by default. Press **`v`** to toggle bounded, termina
 
 To make a script resumable, add `recoverable: true` to `meta`. Use a saved Pi session and await direct Pi activities one at a time; workflow-owned agents can run in parallel. Keep decisions deterministic and place side effects behind `activity()`: **the JavaScript body runs again from the top**, so direct shell, file, network, time, or random operations in the body aren't recovered. Successful activity outputs are written to the Pi session file. Don't opt in for workflows whose results should not be retained there. Recovery supports JSON data, up to 64 KiB per result, 512 KiB of results per run, and 256 recorded activities. An ordinary Pi activity result outside those limits can still be used in the live run, but it blocks recovery. Recoverable agent attempts store start and outcome records separately, bounded at 64 KiB per record and 8 MiB of agent results per run. A write failure stops admission and drains active agents. On resume, agent results are matched by key and fingerprint regardless of completion order. If an attempt has a start but no settlement, a resume request can start another attempt when the checkpoint still matches. Factorio records the new attempt without fabricating a result for the old one. For recoverable runs, a stop or restart decision is journaled before signalling the child. If Pi exits with that control still pending, recovery does not reissue it.
 
-After an interruption, reopen the **same** session and branch. Find the run in `/workflow-runs`. For a saved script, ask Pi to resume it by name and ID with the **original arguments**, for example: **Resume workflow `preflight` from run `<id>` with no arguments.** For an inline draft, give Pi **only the run ID**; the journal supplies the original source and arguments. An explicit resume request calls `workflow_resume` with `runId`; there is no second confirmation, and reopening Pi alone does not start recovery. Factorio checks the journal and rechecks it under lock. The source, arguments, activity sequence, activity inputs, and phase labels must still match. Factorio reuses matching recorded results and sends new activities through current Pi policy. If an eligible agent start has no recorded result, resume retries it, including tool-enabled fresh or named agents. A retry may repeat prior tool actions or changes. An interrupted `activity("subagent", …)` retries the entire call (including all tasks in a batch). Unknown outcomes of direct tools such as Bash, recorded cleanup uncertainty, and the stateful cases above still block resume. Completed, explicitly failed, stopped, and cancelled runs cannot be resumed.
+After an interruption, reopen the **same** session and branch. Find the run in `/workflow-runs`. For a saved script, ask Pi to resume it by name and ID with the **original arguments**, for example: **Resume workflow `preflight` from run `<id>` with no arguments.** For an inline draft, give Pi **only the run ID**; the journal supplies the original source and arguments. Recovery requires a `workflow_resume` call with `runId`; reopening Pi alone does not start it. Factorio checks the journal and rechecks it under lock. The source, arguments, activity sequence, activity inputs, and phase labels must still match. Factorio reuses matching recorded results and sends new activities through current Pi policy. If an eligible agent start has no recorded result, resume retries it, including tool-enabled fresh or named agents. A retry may repeat prior tool actions or changes. An interrupted `activity("subagent", …)` retries the entire call (including all tasks in a batch). Unknown outcomes of direct tools such as Bash, recorded cleanup uncertainty, and the stateful cases above still block resume. Completed, explicitly failed, stopped, and cancelled runs cannot be resumed.
 
 ### Ask Pi about workflow history
 
 Ask Pi **What happened in my last workflow?** The main agent can use `list_factorio_workflow_runs({})` to find the latest 15 runs in the workspace (with relative storage directories for new runs), `factorio_workflow_status({ runId })` for a summary and a bounded sample of agents and activities, or `factorio_workflow_agent_status({ runId, agentKey })` for one agent’s latest recorded attempt. It shows metadata and outcomes, not stored inputs or results. It cannot be granted to children or called by another tool. A recorded status is not a recovery eligibility check.
 
-Between turns, Pi can use those IDs to resume an interrupted run on request or selectively replay recorded work on request. While an attached workflow occupies the main agent’s turn, use the live controls in `/workflow-runs`; Factorio does not start another main-agent turn or detach the workflow.
+Between turns, Pi can use those IDs to resume an interrupted run or selectively replay recorded work. While an attached workflow occupies the main agent’s turn, use the live controls in `/workflow-runs`; Factorio does not start another main-agent turn or detach the workflow.
 
 ### Replay an agent or an agent-only phase
 
 For saved workflows that already declare `recoverable: true` and grant `agent`, add `agentReplay: true` to `meta` to keep individual agent inputs for future replay. This stores the original task, agent name, optional directory and output schema in the session journal, in addition to the recorded result. Do not opt in for sensitive tasks. Older runs cannot be retroactively enabled.
 
-Find the run ID and agent key in `/workflow-runs`, then ask Pi explicitly: **Replay only agent `review-api` from workflow run `<id>`.** Pi calls `workflow_replay_agent({ runId, key })`. Replay starts without a confirmation dialog. The saved source and prepared definition, model, directories, tools and schema must still match. Work with an unknown prior outcome is refused rather than repeated.
+Use the run ID and recorded agent key from `/workflow-runs` with `workflow_replay_agent({ runId, key })`. For example: **Replay only agent `review-api` from workflow run `<id>`.** Replay starts without a confirmation dialog. The saved source and prepared definition, model, directories, tools and schema must still match. Work with an unknown prior outcome is refused rather than repeated.
 
 Replay starts a fresh child with the same tool grants and routing. It does not run the workflow script, siblings, or downstream activities, and does not update their old results. It can repeat side effects against the current workspace. The result appears under a new run ID linked to the original in `/workflow-runs`. Once a linked replay is journaled, full continuation of the original interrupted run is blocked so it cannot silently consume stale results.
 

@@ -64,7 +64,7 @@ export function registerWorkflowCatalog(pi: ExtensionAPI): void {
     description: "List existing saved Factorio workflow scripts in this workspace, without running them. Start here to find or smoke-test a saved workflow. If none exist, say so; an inline smoke test would be a separate test, not a test of a saved script. For past runs use list_factorio_workflow_runs instead.",
     promptSnippet: "Discover saved Factorio scripts before choosing one to validate, run, or smoke-test",
     promptGuidelines: [
-      "For a request to smoke-test a Factorio workflow, start with list_factorio_workflows, not run history or a filesystem search. Validate the chosen saved script with workflow_validate_saved and then call workflow_run on its exact name.",
+      "To smoke-test a saved workflow, find it with list_factorio_workflows, validate it with workflow_validate_saved, and call workflow_run on its exact name.",
       "If no saved scripts are listed, say no saved workflow was tested. An isolated inline smoke test is a separate engine test; never report it as a saved-script test.",
     ],
     parameters: Type.Object({}, { additionalProperties: false }), exposure: "model-only",
@@ -83,7 +83,7 @@ export function registerWorkflowCatalog(pi: ExtensionAPI): void {
         }));
         const heading = workflows.length ? "Saved Factorio workflows (use the exact name):" : "No runnable saved Factorio workflows in this workspace.";
         const next = workflows.length ? "To check a script use workflow_validate_saved({name}); to start a new run use workflow_run({name})."
-          : "Past runs are not saved scripts. To test the engine separately, use workflow_validate({source}) then workflow_run_inline({source}) with a pure isolated script if requested.";
+          : "Past runs are not saved scripts. A pure isolated script checked with workflow_validate({source}) and run with workflow_run({source}) can test the engine separately.";
         return result([heading, ...workflows.map(({ name, description, mode, tools }) => `- ${name} [${mode}; declared activities: ${tools.join(", ") || "none"}] — ${description}`),
           ...(catalog.skipped ? [`Skipped ${catalog.skipped} invalid workflow file(s).`] : []), next].join("\n"), workflows, catalog.skipped);
       } catch (error) {

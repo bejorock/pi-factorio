@@ -37,8 +37,8 @@ function harness(cwd) {
   const call = (name, args, signal) => tools.get(name).execute(name, args, signal, undefined, ctx);
   return { ctx, checks, emit: (name) => events.get(name).forEach((fn) => fn({}, ctx)),
     session: (id) => { session = id; }, trust: (value) => { trusted = value; },
-    run: (params, signal) => call("workflow_run_inline", params, signal), save: (params) => call("workflow_save", params),
-    runSaved: (params) => call("workflow_run", params), validateSaved: (params) => call("workflow_validate_saved", params),
+    run: (params, signal) => call("workflow_run", params, signal), save: (params) => call("workflow_save", params),
+    validateSaved: (params) => call("workflow_validate_saved", params),
     validate: (params) => call("workflow_validate", params) };
 }
 
@@ -177,7 +177,7 @@ test("completed drafts save exact bytes without a prompt, never overwrite and re
   assert.deepEqual(await readdir(dir), ["example.js"]);
   assert.equal((await h.save({ ...req, name: "second" })).isError, true);
   assert.equal((await h.validateSaved({ name: "example" })).details.valid, true);
-  assert.match((await h.runSaved({ name: "example", args: { path: "fixture.txt" } })).content[0].text, /READ RESULT:undefined/);
+  assert.match((await h.run({ name: "example", args: { path: "fixture.txt" } })).content[0].text, /READ RESULT:undefined/);
   assert.deepEqual(h.checks, [["read", { path: "secret-argument" }], ["read", { path: "fixture.txt" }]]);
 });
 
@@ -191,12 +191,30 @@ test("saving into a fresh project creates only the new workflow directory chain"
   assert.equal(await readFile(join(cwd, ".pi/extensions/pi-factorio/workflows/example.js"), "utf8"), source);
 });
 
-test("inline launch and save enforce trust, exact IDs, branch lifetime and real directories", async (t) => {
+test("the unified launcher rejects ambiguous inputs and preserves trust and isolation", async (t) => {
+  const h = harness(await fixture(t));
+  const source = draft("return 42;", "[]");
+  for (const params of [{}, { args: 0 }, { name: "example", source }]) {
+    const failed = await h.run(params);
+    assert.ok(failed.isError);
+    assert.match(failed.content[0].text, /exactly one of name.*or source/);
+  }
+  for (const params of [{ source, resumeId: "x" }, { source, runId: "x" }]) {
+    const failed = await h.run(params);
+    assert.ok(failed.isError);
+    assert.match(failed.content[0].text, /Unexpected argument for workflow_run/);
+  }
+  h.trust(false);
+  assert.match((await h.run({ name: "example" })).content[0].text, /trusted Pi project/);
+  assert.match((await h.run({ source: source.replace("isolated: true", "isolated: false") })).content[0].text, /isolated: true/);
+  assert.match((await h.run({ source })).content[0].text, /42$/);
+  assert.deepEqual(h.checks, []);
+});
+
+test("saving an inline draft enforces trust, exact IDs, branch lifetime and real directories", async (t) => {
   const cwd = await fixture(t), outside = await fixture(t);
   const h = harness(cwd);
   const source = draft("return 42", "[]");
-  assert.equal((await h.run({ source, name: "other" })).isError, true);
-  assert.equal((await h.run({ source, resumeId: "x" })).isError, true);
   const { draftId } = (await h.run({ source })).details;
   const params = { draftId, name: "example" };
   assert.equal((await h.save({ ...params, draftId: "wrong" })).isError, true);

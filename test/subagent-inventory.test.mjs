@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { workspaceRuns } from "../src/core/workspace-storage.ts";
 import { registerSubagentInventory } from "../src/features/subagents/inventory.ts";
 
@@ -82,13 +83,14 @@ test("command and tool use the same pages and selecting a row only displays it",
       panel = next;
     }),
   } });
-  const screen = () => panel.render(72).join("\n");
+  const screen = (width = 72) => panel.render(width).join("\n");
   assert.match(screen(), /Named subagents · Page 1[\s\S]*agent-00/);
   panel.handleInput("\x1b[C");
   assert.match(screen(), /Named subagents · Page 2[\s\S]*agent-50/);
   panel.handleInput("\r");
   assert.match(screen(), /Details[\s\S]*Profile · worker/);
-  assert.ok(screen().includes(cwd));
+  // A long TMPDIR wraps the directory at the normal test width.
+  assert.ok(screen(Math.max(72, visibleWidth(`Directory · ${cwd}`) + 4)).includes(cwd));
   assert.doesNotMatch(screen(), /NAMED CONVERSATION/);
   panel.handleInput("t");
   assert.match(screen(), /Transcript · agent-50[\s\S]*NAMED CONVERSATION/);

@@ -96,6 +96,24 @@ function registerWorkflowFixture(pi, execute) {
 
 const emptyResult = { content: [{ type: "text", text: "Fixture finished" }], details: {} };
 
+test("Pi shows delegation and workflow guidance for active tools only", async (t) => {
+  const { session, errors } = await startSession(t, (pi) => {
+    registerSubagents(pi);
+    registerWorkflows(pi);
+  }, { tools: ["read", "list_agents", "subagent_run", "workflow_run", "workflow_validate"] });
+  assert.match(session.systemPrompt, /Use subagent_run when a focused handoff would save time or improve the result/);
+  assert.match(session.systemPrompt, /Use workflow_run when a script helps coordinate work or combine results/);
+
+  session.setActiveToolsByName(["read", "workflow_run", "workflow_validate"]);
+  assert.doesNotMatch(session.systemPrompt, /Use subagent_run when/);
+  assert.match(session.systemPrompt, /Use workflow_run when/);
+
+  session.setActiveToolsByName(["read", "list_agents", "subagent_run"]);
+  assert.match(session.systemPrompt, /Use subagent_run when/);
+  assert.doesNotMatch(session.systemPrompt, /Use workflow_run when/);
+  assert.deepEqual(errors, []);
+});
+
 test("the saved launcher needs no approval and uses the nested tool policy", { timeout: 10_000 }, async (t) => {
   const checks = [];
   const updates = [];
@@ -157,11 +175,12 @@ throw new Error("Expected the policy to block the read");`;
       if (input.path === "blocked.txt") return { block: true, reason: "Blocked by Pi policy" };
     });
   }, {
-    call: { name: "workflow_run_inline", arguments: { source, args: { path: "fixture.txt" } } },
+    call: { name: "workflow_run", arguments: { source, args: { path: "fixture.txt" } } },
     uiContext: noDialogs,
   });
   const latest = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
   await session.prompt("Run an inline read workflow");
+  assert.equal(latest().toolName, "workflow_run");
   assert.equal(latest().details.status, "completed");
   assert.ok(latest().details.draftId);
   assert.match(latest().content[0].text, new RegExp(`Run ID: ${latest().details.runId} \\(factorio_workflow_status\\)`));
@@ -247,7 +266,7 @@ return first.content[0].text.trim() + " / " + second.content[0].text.trim();`;
     });
   };
   const first = await startSession(t, configure, {
-    directory, call: { name: "workflow_run_inline", arguments: { source, args } },
+    directory, call: { name: "workflow_run", arguments: { source, args } },
     async prepare(cwd) { await writeFile(join(cwd, "before.txt"), "CONFIRMED BEFORE\n"); },
     createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
     uiContext: noDialogs,
@@ -409,7 +428,7 @@ return { clean, agents: agents.map(x => x.value), keys: (await state.list()).key
     activate(pi);
     pi.on("tool_call", ({ toolName }) => { if (toolName === "workflow_state") rawStateCalls.push(toolName); });
   }, {
-    call: { name: "workflow_run_inline", arguments: { source } },
+    call: { name: "workflow_run", arguments: { source } },
     createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
     async prepare(cwd) {
       const config = process.env.PI_CODING_AGENT_DIR = join(cwd, "config");
@@ -470,7 +489,7 @@ const [prefix] = await activity("agent_group", [job("prefix")]);
 const group = await activity("agent_group", [job("alpha"), job("beta"), job("gamma")]);
 const [report] = await activity("agent_group", [job("report", prefix.value + " " + group.map(x => x.value).join(" "))]);
 return report.value;`;
-  const call = { name: "workflow_run_inline", arguments: { source } };
+  const call = { name: "workflow_run", arguments: { source } };
   const launches = [];
   let manager, interruptedFile;
   let releaseBeta;
@@ -497,7 +516,7 @@ return report.value;`;
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "worker.md"), definition);
     },
-    tools: ["workflow_run_inline", "workflow_relaunch"], uiContext: noDialogs,
+    tools: ["workflow_run", "workflow_relaunch"], uiContext: noDialogs,
   });
   const latest = () => first.session.messages.filter(({ role }) => role === "toolResult").at(-1);
   await first.session.prompt("Run the initial parallel check.");
@@ -526,7 +545,7 @@ return report.value;`;
   assert.deepEqual(newest.agents.map(({ key, reused }) => [key, !!reused]),
     [["prefix", true], ["alpha", true], ["beta", false], ["gamma", true], ["report", false]]);
 
-  call.name = "workflow_run_inline";
+  call.name = "workflow_run";
   call.arguments = { source: source.replace('job("beta")', 'job("unknown")') };
   await first.session.prompt("Record an agent with unknown cleanup.");
   assert.equal(latest().details.status, "failed");
@@ -537,7 +556,7 @@ return report.value;`;
   assert.equal(launches[8], "unknown");
   const afterUnknown = launches.length;
 
-  call.name = "workflow_run_inline";
+  call.name = "workflow_run";
   call.arguments = { source: source.replace(/const \[prefix\][\s\S]+/, 'await Promise.all([activity("agent_group", [job("one")]), activity("agent_group", [job("two")])]);') };
   await first.session.prompt("Refuse overlapping groups before launching any child.");
   assert.match(latest().content[0].text, /Await each agent group/);
@@ -568,7 +587,7 @@ const review = await activity("agent", {key: "review", agent: "worker", task: "R
 const report = await activity("agent", {key: "report", agent: "worker", task: "REPORT"});
 return [gather.value, review.status, report.value];`;
   const edited = source.replace("REVIEW v1", "REVIEW v2");
-  const call = { name: "workflow_run_inline", arguments: { source, args: { topic: "GATHER" } } };
+  const call = { name: "workflow_run", arguments: { source, args: { topic: "GATHER" } } };
   const launches = [];
   let manager, interruptedFile;
   const configure = (pi) => registerWorkflows(pi, async ({ task, parentTools }) => {
@@ -582,7 +601,7 @@ return [gather.value, review.status, report.value];`;
     return task === "REVIEW v1 GATHER" ? { status: "failed", text: "Original review failed" } : { status: "completed", text: task };
   });
   const first = await startSession(t, configure, {
-    call, tools: ["workflow_run_inline", "workflow_edit_rerun"], createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
+    call, tools: ["workflow_run", "workflow_edit_rerun"], createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
     async prepare(cwd) {
       await mkdir(join(cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
       await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "agents", "worker.md"), "---\nname: worker\ndescription: Work without tools\ntools: []\n---\nWork on the task.\n");
@@ -851,7 +870,7 @@ return await activity("agent", { key: "job", agent: "worker", instance: "bob", t
     recordings.push(recording.attempt());
     return { status: "completed", text: "NAMED REVIEW" };
   }), {
-    call: { name: "workflow_run_inline", arguments: { source } },
+    call: { name: "workflow_run", arguments: { source } },
     async prepare(cwd) {
       const profiles = join(cwd, ".pi", "extensions", "pi-factorio", "agents");
       await mkdir(profiles, { recursive: true });
@@ -990,7 +1009,7 @@ return { typed: typed.value, text: text.value, direct: check.content[0].text };`
       if (toolName === "read") return { block: true, reason: "The parent read must not run for a child" };
     });
   };
-  const tools = ["workflow_run", "workflow_run_inline", "workflow_resume", "read", "bash"];
+  const tools = ["workflow_run", "workflow_resume", "read", "bash"];
   const uiContext = { setWidget() {}, async select(_title, choices) { assert.deepEqual(choices, ["Cancel", "Run workflow"]); return "Run workflow"; } };
   const { session, errors } = await startSession(t, configure, {
     call, tools, uiContext,
@@ -1206,7 +1225,7 @@ return { typed: typed.value, text: text.value, direct: check.content[0].text };`
     .split('const check = await activity("bash"')[0] + '\nreturn { typed: typed.value, text: text.value, host: typeof process };';
   const inline = await startSession(t, configure, {
     directory: cwd, tools,
-    call: { name: "workflow_run_inline", arguments: { source: draft } },
+    call: { name: "workflow_run", arguments: { source: draft } },
     uiContext: noDialogs,
   });
   await inline.session.prompt("Draft and run a parallel review without saving a workflow");
