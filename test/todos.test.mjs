@@ -44,6 +44,96 @@ test("Todo creates atomically and rejects invalid dependency and status transiti
   assert.equal(applyTodo(state, { action: "clear" }).kind, "read");
 });
 
+test("Todo list and get derive readiness from the full branch without saving new state", async (t) => {
+  const h = harness();
+  h.event("session_start");
+  t.after(() => h.event("session_shutdown"));
+  const run = async (args) => {
+    const result = await h.run(args);
+    assert.ok(!result.isError, result.content[0].text);
+    return result;
+  };
+  await run({ action: "create", tasks: [{ subject: "Build" }, { subject: "Review" }, { subject: "Write docs" }] });
+  await run({ action: "create", subject: "Ship", blockedBy: [1, 2] });
+  await run({ action: "update", id: 1, status: "completed" });
+  await run({ action: "update", id: 2, status: "in_progress", activeForm: "reviewing changes" });
+  const count = h.branch.length, events = h.emitted.length;
+  const list = await run({ action: "list" });
+  assert.match(list.content[0].text, /In progress:\n\[in_progress\] #2 Review \(reviewing changes\)\n\nReady:\n\[pending\] #3 Write docs\n\nBlocked:\n\[pending\] #4 Ship · waiting for #2 Review \(in progress\)/);
+  assert.deepEqual(list.details.tasks.map(({ id, status }) => [id, status]), [[1, "completed"], [2, "in_progress"], [3, "pending"], [4, "pending"]]);
+  assert.deepEqual(list.details.readiness.map(({ id, state }) => [id, state]), [[1, "completed"], [2, "in_progress"], [3, "ready"], [4, "blocked"]]);
+  const blocked = { id: 4, state: "blocked", waitingOn: [{ id: 2, subject: "Review", status: "in_progress" }] };
+  assert.deepEqual((await run({ action: "list", status: "pending" })).details.readiness.at(-1), blocked);
+  const get = await run({ action: "get", id: 4 });
+  assert.deepEqual(get.details.readiness, [blocked]);
+  assert.deepEqual(get.details.tasks[0].blockedBy, [1, 2], "declared dependencies remain intact");
+  assert.equal(h.branch.length, count);
+  assert.equal(h.emitted.length, events);
+  await run({ action: "update", id: 2, status: "completed" });
+  assert.deepEqual((await run({ action: "get", id: 4 })).details.readiness, [{ id: 4, state: "ready", waitingOn: [] }]);
+  await run({ action: "delete", id: 2 });
+  const deleted = await run({ action: "list", status: "pending" });
+  assert.match(deleted.content[0].text, /Ship · waiting for #2 Review \(deleted; unlink or replace\)/);
+  assert.deepEqual(deleted.details.readiness.at(-1).waitingOn, [{ id: 2, subject: "Review", status: "deleted" }]);
+  await run({ action: "update", id: 4, removeBlockedBy: [2] });
+  assert.deepEqual((await run({ action: "get", id: 4 })).details.readiness[0], { id: 4, state: "ready", waitingOn: [] });
+  assert.ok(h.branch.every(({ data }) => data.tasks.every((task) => !Object.hasOwn(task, "readiness"))));
+});
+
+test("Todo compact list bounds results while retaining exact group counts and full reads", async (t) => {
+  const h = harness();
+  h.event("session_start");
+  t.after(() => h.event("session_shutdown"));
+  const task = (id, status, extra = {}) => ({ id, status, subject: `Task ${id}`, ...extra });
+  const tasks = [
+    task(1, "pending", { subject: `Prerequisite\n${"é".repeat(20_000)}` }),
+    task(2, "deleted", { subject: "Removed prerequisite" }),
+    task(3, "in_progress", { activeForm: "hidden active form" }),
+    task(4, "pending"), task(5, "pending"), task(6, "pending"),
+    task(7, "pending", { blockedBy: [2, 1, 4, 5, 6, 8, 9], description: "Full task description", metadata: { fixture: "full metadata" } }),
+    task(8, "completed", { subject: "Hidden finished task" }), task(9, "completed"),
+    ...Array.from({ length: 200 }, (_, i) => task(i + 10, "completed")),
+    ...Array.from({ length: 7 }, (_, i) => task(i + 210, "pending")),
+    ...Array.from({ length: 7 }, (_, i) => task(i + 217, "pending", { blockedBy: [1] })),
+  ];
+  const data = { version: 1, revision: "11111111-1111-4111-8111-111111111111", nextId: 224, tasks };
+  h.branch.push({ type: "custom", customType: TODO_ENTRY, data });
+  h.event("session_tree");
+  const count = h.branch.length, events = h.emitted.length;
+  const compact = await h.run({ action: "list", view: "compact", includeDeleted: true });
+  const text = compact.content[0].text, { groups, completed, deleted } = compact.details.compact;
+  assert.equal(compact.isError, undefined);
+  assert.equal(completed, 202);
+  assert.equal(deleted, 1);
+  assert.deepEqual(Object.values(groups).map(({ total, rows }) => [total, rows.length]), [[1, 1], [11, 5], [8, 5]]);
+  assert.match(text, /In progress \(1\):[\s\S]*Ready \(11\):[\s\S]*… 6 more[\s\S]*Blocked \(8\):/);
+  assert.match(text, /Removed prerequisite \(deleted; unlink or replace\)/);
+  assert.match(text, /\+2 more/);
+  assert.match(text, /Completed: 202 \(not listed\)/);
+  assert.match(text, /Deleted: 1 \(not listed\)/);
+  assert.doesNotMatch(JSON.stringify(compact), /Hidden finished task|Full task description|full metadata|hidden active form/);
+  assert.ok(Buffer.byteLength(JSON.stringify(compact)) < 8 * 1024);
+  assert.equal(compact.details.tasks, undefined);
+  assert.equal(compact.details.readiness, undefined);
+  assert.equal(groups.blocked.rows[0].waitingOnCount, 5);
+  assert.deepEqual(groups.blocked.rows[0].waitingOn.map(({ id }) => id), [2, 1, 4]);
+  const pending = await h.run({ action: "list", view: "compact", status: "pending" });
+  assert.equal(pending.details.compact.completed, 0);
+  assert.equal(pending.details.compact.groups.blocked.rows[0].waitingOn[0].status, "deleted", "a hidden prerequisite still blocks");
+  const completedOnly = await h.run({ action: "list", view: "compact", status: "completed" });
+  assert.match(completedOnly.content[0].text, /No open tasks/);
+  assert.equal(completedOnly.details.compact.completed, 202);
+  const empty = await h.run({ action: "list", view: "compact", status: "deleted" });
+  assert.equal(empty.content[0].text, "No tasks.");
+  const full = await h.run({ action: "list", view: "full", includeDeleted: true });
+  assert.deepEqual(full, await h.run({ action: "list", includeDeleted: true }), "default structured output is unchanged");
+  assert.deepEqual(full.details.tasks, tasks);
+  assert.deepEqual((await h.run({ action: "get", id: 7 })).details.tasks[0], tasks[6]);
+  assert.match((await h.run({ action: "get", id: 7, view: "compact" })).content[0].text, /get does not accept view/);
+  assert.equal(h.branch.length, count);
+  assert.equal(h.emitted.length, events);
+});
+
 test("Todo normalizes JSON-encoded batch items without accepting malformed batches", () => {
   const items = [{ subject: "Plain" }, '{"subject":"Encoded"}'];
   for (const tasks of [items, JSON.stringify(items)]) {
@@ -364,4 +454,15 @@ test("Todo browser filters blocked work and inspects dependencies without changi
   h.press("esc");
   await browser;
   assert.equal(h.branch.length, count);
+
+  await h.run({ action: "delete", id: 1 });
+  assert.match(h.widgets.get("factorio.todos").render(72).join("\n"), /Dependent · Blocked by #1 \(deleted\)/);
+  const afterDelete = h.open();
+  h.press("f"); h.press("f");
+  assert.match(text(), /Dependent · Blocked/);
+  h.press("enter");
+  assert.match(text(), /Depends on · #1 \(deleted\)/);
+  h.press("esc"); h.press("esc");
+  await afterDelete;
+  assert.equal(h.branch.length, count + 1, "only the explicit delete changed the checklist");
 });

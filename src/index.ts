@@ -6,6 +6,7 @@ import { registerAsk } from "./features/ask/index.ts";
 import { registerAskIntegration } from "./features/ask/integration.ts";
 import { registerFactorioGuidance, showFactorioMode } from "./features/guidance/index.ts";
 import { registerHerdr } from "./features/herdr/index.ts";
+import { registerHub } from "./features/hub/index.ts";
 import { registerPermissions } from "./features/permission/index.ts";
 import { registerSubagents } from "./features/subagents/index.ts";
 import { createRunner } from "./features/subagents/runner.ts";
@@ -17,6 +18,7 @@ import { registerWorkflows } from "./features/workflow/index.ts";
 export default async function piFactorio(pi: ExtensionAPI): Promise<void> {
   if (process.env.FACTORIO_CHILD_SESSION === "1") return;
   registerStatusCommand(pi);
+  const mirrorTodos = registerHub(pi);
   registerFactorioGuidance(pi);
   registerUserMessageStyle(pi);
   const askIntegration = registerAskIntegration(pi);
@@ -34,5 +36,5 @@ export default async function piFactorio(pi: ExtensionAPI): Promise<void> {
   registerTodos(pi, herdr ? (view, reason, ctx) => {
     if (ctx.mode === "tui" && reason !== "agent_start") herdr.todos(view && !view.error ? countTodos(view.state.tasks) : undefined);
     observeTodos(view, reason, ctx);
-  } : observeTodos, moshiTodo, todoGuidance);
+  } : observeTodos, moshiTodo, todoGuidance, mirrorTodos);
 }

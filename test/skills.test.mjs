@@ -69,7 +69,7 @@ test("every registered Factorio tool and command is named in the bundled skills"
   assert.ok(commands.length > 0 && tools.length > 0, "Factorio registration did not run");
   assert.deepEqual(manifest.pi.skills, ["./skills"]);
   const guidance = [...documents.values()].join("\n");
-  for (const name of [...commands, ...tools, "ask_supervisor", "structured_output", "task_update"]) {
+  for (const name of [...commands, ...tools, "ask_supervisor", "structured_output", "task_update", "notes"]) {
     // Match an entire code token or a call, not a substring of a different tool.
     assert.ok(guidance.includes(`\`${name}\``) || guidance.includes(`\`${name}(`), `No skill documents ${name}`);
   }

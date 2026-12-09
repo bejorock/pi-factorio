@@ -11,6 +11,7 @@ MIT licensed · [Changelog](https://github.com/bejorock/pi-factorio/blob/main/CH
 | [Tool permissions](https://github.com/bejorock/pi-factorio/blob/main/src/features/permission/README.md) | Allow, ask, or deny tools using User and trusted Project rules. Approve individual requests in Pi or Moshi. |
 | [Questionnaires](https://github.com/bejorock/pi-factorio/blob/main/src/features/ask/README.md) | Ask Pi to present up to four multiple-choice questions in a single form. |
 | [Todo lists](https://github.com/bejorock/pi-factorio/blob/main/src/features/todos/README.md) | Track tasks in the current session and browse them with `/todos`. |
+| [Hub pairing](https://github.com/bejorock/pi-factorio/blob/main/src/features/hub/README.md) | Mirror your branch's checklist, search the Hub Wiki, and publish a reviewed session draft. |
 | [Subagents](https://github.com/bejorock/pi-factorio/blob/main/src/features/subagents/README.md) | Delegate to a project-defined agent with `/subagents` or from chat. View past runs with `/subagent-runs`. |
 | [Workflows](https://github.com/bejorock/pi-factorio/blob/main/src/features/workflow/README.md) | Combine tools and agents in reusable JavaScript scripts. Launch them with `/workflows` and inspect runs with `/workflow-runs`. |
 
@@ -54,6 +55,8 @@ Type either of these prompts in Pi:
 > Make a Todo checklist for reviewing this change, running the tests, and updating the docs.
 
 Pick an answer in the question form. To browse the checklist, type `/todos`.
+
+To share the checklist and use the `notes` tool, run `/factorio-hub connect`. Enter the Hub address and paste the dedicated agent token into the masked prompt. The first successful Todo or session Wiki write creates the work session. `/factorio-hub status` gives you the agent's board and Wiki links. Without pairing, Todos stay local and `notes` is unavailable.
 
 ### Delegate to a subagent
 

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { compactTodoListView, readinessLabel, todoLine, todoListView, todoReadiness, waitingSummary, type TodoCompactSummary, type TodoReadiness } from "./readiness.ts";
 
 export const TODO_ENTRY = "factorio.todo.v1";
 const MAX_ID = Number.MAX_SAFE_INTEGER - 1;
@@ -22,9 +23,14 @@ export const todoParameters = Type.Object({
   tasks: Type.Optional(Type.Array(spec, { minItems: 1, description: "Batch create only. Use tasks or subject, never both." })),
   id: Type.Optional(id), status: Type.Optional(status),
   addBlockedBy: Type.Optional(ids), removeBlockedBy: Type.Optional(ids), includeDeleted: Type.Optional(Type.Boolean()),
+  view: Type.Optional(Type.Union([Type.Literal("compact"), Type.Literal("full")], {
+    description: "List only. compact shows a bounded open-work summary and counts; full (default) returns every matching task.",
+  })),
 }, { additionalProperties: false });
 const taskSchema = Type.Object({ ...spec.properties, id, status }, { additionalProperties: false });
 const snapshotSchema = Type.Object({
+  // Origin of this mutation, not the current reader. Pi can copy entries into a fork.
+  origin: Type.Optional(Type.Object({ sessionId: Type.String(), branchId: Type.String() }, { additionalProperties: false })),
   version: Type.Literal(1), revision: Type.String({ pattern: "^[0-9a-f-]{36}$" }),
   tasks: Type.Array(taskSchema), nextId: Type.Integer({ minimum: 1, maximum: MAX_ID + 1 }),
 }, { additionalProperties: false });
@@ -38,14 +44,14 @@ export const EMPTY_TODOS: TodoState = Object.freeze({ version: 1, revision: null
 export type MutationAction = "create" | "update" | "delete" | "clear";
 export type TodoResult =
   | { kind: "changed"; state: TodoState; action: MutationAction; taskIds: number[]; text: string; tasks?: TodoTask[] }
-  | { kind: "read"; text: string; tasks?: TodoTask[]; blocks?: number[] };
+  | { kind: "read"; text: string; tasks?: TodoTask[]; blocks?: number[]; readiness?: TodoReadiness[]; compact?: TodoCompactSummary };
 
 const entries = Object.entries;
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const actions: Record<TodoParams["action"], string[]> = {
   create: ["subject", "tasks", ...Object.keys(fields), "blockedBy"],
   update: ["id", "subject", ...Object.keys(fields), "status", "addBlockedBy", "removeBlockedBy"],
-  list: ["status", "includeDeleted"], get: ["id"], delete: ["id"], clear: [],
+  list: ["status", "includeDeleted", "view"], get: ["id"], delete: ["id"], clear: [],
 };
 
 // Validate plain JSON without imposing a byte or nesting limit of our own.
@@ -177,12 +183,20 @@ export function applyTodo(state: TodoState, input: unknown): TodoResult {
     }
     case "list": {
       const tasks = all.filter((task) => (p.includeDeleted || task.status !== "deleted") && (p.status === undefined || task.status === p.status));
-      return { kind: "read", tasks, text: tasks.map(taskLine).join("\n") || "No tasks." };
+      return p.view === "compact"
+        ? { kind: "read", ...compactTodoListView(tasks, byId) }
+        : { kind: "read", tasks, ...todoListView(tasks, byId) };
     }
     case "get": {
       const task = find();
+      const item = todoReadiness(task, byId);
       const blocks = all.filter((other) => other.blockedBy?.includes(task.id)).map(({ id }) => id);
-      return { kind: "read", tasks: [task], blocks, text: [taskLine(task), task.description, task.owner && `Owner: ${task.owner}`, blocks.length ? `Blocks: ${blocks.map((id) => `#${id}`).join(", ")}` : undefined].filter(Boolean).join("\n") };
+      return { kind: "read", tasks: [task], blocks, readiness: [item], text: [todoLine(task),
+        `Readiness: ${readinessLabel[item.state]}`, item.waitingOn.length && `Waiting for: ${waitingSummary(item)}`,
+        task.description, task.owner && `Owner: ${task.owner}`,
+        task.blockedBy?.length && `Depends on: ${task.blockedBy.map((id) => `#${id}`).join(", ")}`,
+        blocks.length && `Blocks: ${blocks.map((id) => `#${id}`).join(", ")}`,
+      ].filter(Boolean).join("\n") };
     }
     case "delete": {
       const task = find();
@@ -221,8 +235,6 @@ export function applyTodo(state: TodoState, input: unknown): TodoResult {
   }
 }
 
-export const taskLine = (task: TodoTask) => `[${task.status}] #${task.id} ${task.subject}${task.status === "in_progress" && task.activeForm ? ` (${task.activeForm})` : ""}${task.blockedBy?.length ? ` · depends on ${task.blockedBy.map((id) => `#${id}`).join(", ")}` : ""}`;
-
 function validGraph(tasks: ReadonlyMap<number, TodoTask>, nextId: number): boolean {
   const remaining = new Map<number, number>();
   const dependents = new Map<number, number[]>();
@@ -249,18 +261,22 @@ function validGraph(tasks: ReadonlyMap<number, TodoTask>, nextId: number): boole
   return ready.length === tasks.size;
 }
 
+export function parseTodoSnapshot(data: unknown): TodoState | undefined {
+  try {
+    validateJson(data);
+    if (Value.Check(snapshotSchema, data)) {
+      const tasks = new Map(data.tasks.map((task) => [task.id, task]));
+      if (tasks.size === data.tasks.length && validGraph(tasks, data.nextId)) return data;
+    }
+  } catch { /* malformed stored JSON fails closed */ }
+}
+
 export function restoreTodos(branch: readonly { type: string; customType?: string; data?: unknown }[]): TodoState {
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type !== "custom" || entry.customType !== TODO_ENTRY) continue;
-    const data = entry.data;
-    try {
-      validateJson(data);
-      if (Value.Check(snapshotSchema, data)) {
-        const tasks = new Map(data.tasks.map((task) => [task.id, task]));
-        if (tasks.size === data.tasks.length && validGraph(tasks, data.nextId)) return data;
-      }
-    } catch { /* malformed stored JSON fails closed */ }
+    const snapshot = parseTodoSnapshot(entry.data);
+    if (snapshot) return snapshot;
     throw new Error("The latest Factorio Todo snapshot is invalid. Switch branches or inspect the saved session before writing new tasks.");
   }
   return EMPTY_TODOS;

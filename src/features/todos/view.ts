@@ -6,6 +6,7 @@ import { defaultTodoDisplay, todoShortcutLabel, type TodoDisplaySettings } from 
 import { safeTerminalText as clean } from "../../core/tool-cards.ts";
 import { countTodos } from "./events.ts";
 import type { TodoView, TodoViewObserver } from "./index.ts";
+import { todoReadiness } from "./readiness.ts";
 import type { TodoTask } from "./state.ts";
 
 const widget = "factorio.todos";
@@ -24,9 +25,8 @@ const displayTask = (task: TodoTask, theme: Theme, selected?: boolean) => {
   return `${prefix}${theme.fg(tone, mark)} ${theme.fg("muted", `#${task.id}`)} ${clean(task.subject)}`;
 };
 
-const isBlocked = (task: TodoTask, openIds: ReadonlySet<number>) => task.status !== "completed" && task.status !== "deleted"
-  && Boolean(task.blockedBy?.some((id) => openIds.has(id)));
-const openTaskIds = (tasks: readonly TodoTask[]) => new Set(tasks.filter(({ status }) => status === "pending" || status === "in_progress").map(({ id }) => id));
+const isOpen = ({ status }: TodoTask) => status === "pending" || status === "in_progress";
+const byTaskId = (tasks: readonly TodoTask[]) => new Map(tasks.map((task) => [task.id, task]));
 
 export function registerTodoView(pi: ExtensionAPI, display: Readonly<TodoDisplaySettings> = defaultTodoDisplay): TodoViewObserver {
   let view: TodoView | undefined;
@@ -38,14 +38,17 @@ export function registerTodoView(pi: ExtensionAPI, display: Readonly<TodoDisplay
 
   const drawWidget = (ctx: ExtensionContext) => {
     if (!isTui(ctx)) return;
-    const tasks = view?.state.tasks.filter(({ status }) => status !== "deleted") ?? [];
-    const openIds = openTaskIds(tasks);
+    const all = view?.state.tasks ?? [];
+    const tasks = all.filter(({ status }) => status !== "deleted");
     const rows = [
       ...tasks.filter(({ status }) => status === "in_progress"),
       ...tasks.filter(({ status }) => status === "pending"),
       ...tasks.filter(({ status, id }) => status === "completed" && recent.has(id)),
     ];
     if (!display.rows || !rows.length || view?.error) { ctx.ui.setWidget(widget, undefined); return; }
+    const byId = byTaskId(all);
+    const readiness = new Map(rows.map((task) => [task.id, todoReadiness(task, byId)]));
+    const blocked = [...readiness.values()].filter(({ state }) => state === "blocked").length;
     ctx.ui.setWidget(widget, (tui, factoryTheme) => ({
       invalidate() {},
       handleMouse(event) {
@@ -56,7 +59,6 @@ export function registerTodoView(pi: ExtensionAPI, display: Readonly<TodoDisplay
       render(width) {
         const theme = ctx.ui.theme ?? factoryTheme;
         const expanded = ctx.ui.getToolsExpanded?.() === true;
-        const blocked = tasks.filter((task) => isBlocked(task, openIds)).length;
         const counts = `${summary(tasks)}${blocked ? ` · ${blocked} blocked` : ""}`;
         if (collapsed) {
           const key = display.shortcut === "off" ? "/todos" : todoShortcutLabel(display.shortcut);
@@ -75,9 +77,10 @@ export function registerTodoView(pi: ExtensionAPI, display: Readonly<TodoDisplay
           const [mark, tone] = tag[task.status];
           const subject = clean(task.subject);
           const title = task.status === "completed" ? theme.fg("dim", theme.strikethrough(subject)) : subject;
-          const dependencies = task.blockedBy?.map((id) => `#${id}`).join(", ");
+          const waitingOn = readiness.get(task.id)!.waitingOn;
+          const blockers = waitingOn.map(({ id, status }) => `#${id}${status === "deleted" || status === "missing" ? ` (${status})` : ""}`).join(", ");
           const suffix = [task.status === "in_progress" && task.activeForm ? theme.fg("muted", `· ${clean(task.activeForm)}`) : "",
-            dependencies ? theme.fg(isBlocked(task, openIds) ? "warning" : "muted", `· ${isBlocked(task, openIds) ? "Blocked by" : "Depends on"} ${dependencies}`) : ""].filter(Boolean).join(" ");
+            blockers && theme.fg("warning", `· Blocked by ${blockers}`)].filter(Boolean).join(" ");
           return `${theme.fg(tone, mark)} ${theme.fg("muted", `#${task.id}`)} ${title}${suffix ? ` ${suffix}` : ""}`;
         });
         if (omitted.length && budget > 1) lines.push(theme.fg("dim", `${more} · /todos`));
@@ -108,37 +111,36 @@ export function registerTodoView(pi: ExtensionAPI, display: Readonly<TodoDisplay
           let selected: number | undefined;
           let detail = false, showDeleted = false, offset = 0, page = 1, maxOffset = 0, filterIndex = 0;
           const currentTasks = () => view?.state.tasks ?? [];
-          const tasks = () => {
-            const all = currentTasks();
-            const ids = openTaskIds(all);
-            return all.filter((task) => {
-              switch (filters[filterIndex]) {
-                case "Open": return ids.has(task.id);
-                case "Blocked": return isBlocked(task, ids);
-                case "Completed": return task.status === "completed";
-                default: return showDeleted || task.status !== "deleted";
-              }
-            });
-          };
+          const tasks = (all = currentTasks(), byId = byTaskId(all)) => all.filter((task) => {
+            switch (filters[filterIndex]) {
+              case "Open": return isOpen(task);
+              case "Blocked": return todoReadiness(task, byId).state === "blocked";
+              case "Completed": return task.status === "completed";
+              default: return showDeleted || task.status !== "deleted";
+            }
+          });
           return {
             capturesViewportInput: true,
             invalidate() {},
             render(width) {
               page = panelBodyRows(tui.terminal.rows);
-              const all = tasks();
+              const branch = currentTasks(), byId = byTaskId(branch);
+              const all = tasks(branch, byId);
               let index = all.findIndex(({ id }) => id === selected);
               if (index < 0) { index = 0; selected = all[0]?.id; detail = false; }
               const task = all[index];
               let body: string[];
               if (detail && task) {
                 const [mark, tone, label] = tag[task.status];
-                const openIds = openTaskIds(currentTasks());
-                const dependents = currentTasks().filter(({ blockedBy }) => blockedBy?.includes(task.id));
+                const dependents = branch.filter(({ blockedBy }) => blockedBy?.includes(task.id));
                 const rows = [
                   theme.bold(`#${task.id} ${clean(task.subject)}`), theme.fg(tone, `${mark} ${label}`),
                   task.activeForm && panelLabel(theme, "Activity ·", clean(task.activeForm)),
                   task.owner && panelLabel(theme, "Owner ·", clean(task.owner)),
-                  task.blockedBy?.length && panelLabel(theme, "Depends on ·", task.blockedBy.map((id) => `#${id}${openIds.has(id) ? " (open)" : ""}`).join(", ")),
+                  task.blockedBy?.length && panelLabel(theme, "Depends on ·", task.blockedBy.map((id) => {
+                    const dep = byId.get(id);
+                    return `#${id} (${!dep ? "missing" : isOpen(dep) ? "open" : dep.status === "completed" ? "done" : "deleted"})`;
+                  }).join(", ")),
                   dependents.length && panelLabel(theme, "Needed by ·", dependents.map(({ id }) => `#${id}`).join(", ")),
                   ...(task.description ? ["", ...task.description.split(/\r?\n/).map(clean)] : []),
                 ].filter((line): line is string => typeof line === "string").flatMap((line) => line ? wrapTextWithAnsi(line, Math.max(1, width - 4)) : [""]);
@@ -147,8 +149,7 @@ export function registerTodoView(pi: ExtensionAPI, display: Readonly<TodoDisplay
                 body = rows.slice(offset, offset + page);
               } else {
                 const start = Math.max(0, Math.min(index - Math.floor(page / 2), all.length - page));
-                const openIds = openTaskIds(currentTasks());
-                body = all.slice(start, start + page).map((row) => `${displayTask(row, theme, row.id === selected)}${isBlocked(row, openIds) ? theme.fg("warning", " · Blocked") : ""}`);
+                body = all.slice(start, start + page).map((row) => `${displayTask(row, theme, row.id === selected)}${todoReadiness(row, byId).state === "blocked" ? theme.fg("warning", " · Blocked") : ""}`);
               }
               return framedPanel(theme, width, detail ? "Todo · Task details" : "Todos",
                 body.length ? body : [view?.error ?? (currentTasks().length ? "No tasks match this view." : "No Todo tasks on this branch.")],

@@ -3,14 +3,16 @@ import type { TodoGuidance } from "../../core/settings.ts";
 import { toolCard } from "../../core/tool-cards.ts";
 import { toolError } from "../../core/tool-bridge.ts";
 import { makeSnapshot, readSnapshotRequest, todoEvents, todoRevision, type TodoChanged, type TodoReset } from "./events.ts";
+import { todoBranchStamp } from "./branch.ts";
 import { MOSHI_TODO_ENTRY, MOSHI_TODO_TOOL, moshiTodoSnapshot } from "./moshi.ts";
 import { applyTodo, EMPTY_TODOS, normalizeTodo, restoreTodos, TODO_ENTRY, todoParameters, type TodoState } from "./state.ts";
 
 export type TodoView = { state: TodoState; sessionId: string; error?: string };
 type ViewReason = TodoReset["reason"] | "mutation" | "agent_start" | "shutdown";
 export type TodoViewObserver = (view: TodoView | undefined, reason: ViewReason, ctx: ExtensionContext) => void;
+export type TodoCommitObserver = (before: TodoView, after: TodoState, ctx: ExtensionContext) => void;
 
-export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, moshiCompatibility = false, guidance: TodoGuidance = {}): void {
+export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, moshiCompatibility = false, guidance: TodoGuidance = {}, afterCommit?: TodoCommitObserver): void {
   let active: TodoView | undefined;
   let closed = false;
   const publish = (channel: string, payload: TodoChanged | TodoReset | ReturnType<typeof makeSnapshot>) => {
@@ -58,10 +60,11 @@ export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, mosh
     // Pi can restore a previously active codemode tool on reload; leave it callable but not declared.
     prepareLoadout: moshiCompatibility ? () => ({ hiddenDeclarations: ["todo"] }) : undefined,
     label: "Todo",
-    description: "Track concrete work on the current session branch. create: pass subject or tasks[]; update: pass id and changed fields, such as status; list: optionally filter by status; get/delete: pass id; clear: reset the whole list. Delete keeps a tombstone.",
+    description: "Track concrete work on the current session branch. create: pass subject or tasks[]; update: pass id and changed fields, such as status; list: pass view compact for a short in-progress, ready and blocked summary, or full for all matching tasks; get/delete: pass id; clear: reset the whole list. Delete keeps a tombstone.",
     promptSnippet: guidance.promptSnippet ?? "Track concrete multi-step work and report current progress",
     promptGuidelines: guidance.promptGuidelines ?? [
       "Use todo for concrete multi-step work or a user-requested checklist; skip trivial tasks and long-term project planning.",
+      'Use list with view: "compact" to see active, ready and blocked work. Choose the next task yourself. Use get or the full list when you need more detail.',
       "Mark a task in_progress before starting and completed when it is actually finished. Keep one foreground task in progress and never mark unverified or blocked work completed.",
       'Use update with id and status, for example {"action":"update","id":3,"status":"in_progress","activeForm":"testing replay"}.',
       "Create independent tasks together using tasks[]. Create prerequisites first, then reference their IDs with blockedBy.",
@@ -79,7 +82,11 @@ export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, mosh
       try { result = applyTodo(view.state, params); }
       catch (error) { return toolError(error instanceof Error ? error.message : "Invalid Todo request."); }
       if (result.kind === "changed") {
-        try { pi.appendEntry(TODO_ENTRY, result.state); }
+        try {
+          const origin = afterCommit && todoBranchStamp(ctx.sessionManager);
+          if (origin) result = { ...result, state: { ...result.state, origin } };
+          pi.appendEntry(TODO_ENTRY, result.state);
+        }
         catch { return toolError("Could not save the Todo change. No change was published."); }
       }
       const state = result.kind === "changed" ? result.state : view.state;
@@ -94,6 +101,7 @@ export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, mosh
           ...todoRevision(view.sessionId, result.state), previousRevision: view.state.revision,
           action: result.action, taskIds: Object.freeze([...result.taskIds]),
         });
+        try { afterCommit?.(view, result.state, ctx); } catch { /* a remote mirror never invalidates the local commit */ }
       }
       return {
         content: [{ type: "text" as const, text: result.text }],
@@ -101,6 +109,8 @@ export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, mosh
           ...todoRevision(view.sessionId, state), action: params.action,
           ...(result.tasks ? { tasks: structuredClone(result.tasks) } : {}),
           ...(result.kind === "read" && result.blocks ? { blocks: result.blocks } : {}),
+          ...(result.kind === "read" && result.readiness ? { readiness: result.readiness } : {}),
+          ...(result.kind === "read" && result.compact ? { compact: result.compact } : {}),
         },
       };
     },

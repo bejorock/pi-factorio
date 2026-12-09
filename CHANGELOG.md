@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.6.0]
+
+- **Agent task and Notes reads:** Todo list groups ready and blocked work and names unfinished prerequisites. Use `view: "compact"` for a bounded summary without changing full list results. Notes search returns references for stable-ID reads and revision-checked draft edits. On an updated Hub, page through a note by that reference without mixing revisions. Notes results also supply Markdown handoff links that can be copied into Todo descriptions.
+- **Hub pairing:** Use `/factorio-hub connect` with a Hub v1 address and a dedicated agent token. Pair by stable registration ID and inspect grants and browser links. Todos mirror descriptions, status and prerequisites; complete keeps a Done row, while delete and clear remove only owned tasks. Interrupted sync retains the original ID and version across reconnection or token rotation. While paired, `notes` supports scoped search, stable page reads, explicit publication, saved revisions and archive. Disconnected Todos work as before.
+
 ## [0.5.0]
 
 - **Breaking — Workflow launch:** Use `workflow_run` for new runs. Pass `name` for a saved script or `source` for an isolated inline script. `workflow_run_inline` was removed; update callers and name-based tool settings or permission rules. Recovery tools are unchanged.

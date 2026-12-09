@@ -95,6 +95,7 @@ test("a real Pi nested Todo call commits on its branch and notifies a separate e
   const restored = await reopened.invoke({ action: "list" });
   assert.deepEqual(restored.tasks.map(({ subject }) => subject), ["First branch task", "Active branch task"]);
   assert.equal(restored.revision, alternate.revision);
+  assert.deepEqual(restored.readiness, [{ id: 1, state: "ready", waitingOn: [] }, { id: 2, state: "ready", waitingOn: [] }]);
   assert.equal(restored.tasks[1].description, largeDescription);
   assert.equal(reopened.reports.find(([kind]) => kind === "reset")[1].revision, alternate.revision);
   assert.deepEqual(reopened.reports.filter(([kind]) => kind === "changed"), []);
@@ -171,7 +172,12 @@ test("saved Moshi setting changes the model tool after real Pi reload, without r
   assert.equal(rows[index + 1].message?.toolName, "task_update");
   const snapshot = rows[index].data;
   assert.deepEqual(snapshot.state.tasks["factorio-todo"].planSteps, [{ id: "factorio-todo:s1", text: "First checklist item", status: "active" }]);
-  assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE/);
+  assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE|readiness/);
+  action = { name: "task_update", arguments: { action: "list" } };
+  await session.prompt("Read readiness through the Moshi-compatible tool");
+  assert.equal(result().isError, false);
+  assert.match(result().content[0].text, /In progress:\n\[in_progress\] #1 First checklist item/);
+  assert.deepEqual(result().details.readiness, [{ id: 1, state: "in_progress", waitingOn: [] }]);
   await writeFile(file, "{}");
   await session.reload();
   assert.ok(names().includes("todo") && !names().includes("task_update"));
