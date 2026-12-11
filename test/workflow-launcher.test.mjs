@@ -13,7 +13,7 @@ async function fixture(t) {
   const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
   await mkdir(dir, { recursive: true });
   const tools = new Map();
-  activate({ registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, registerFlag() {}, events: { on: () => () => {} }, on() {} });
+  await activate({ registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, registerFlag() {}, events: { on: () => () => {} }, on() {} });
   const tool = tools.get("workflow_run");
   assert.ok(tool, "Factorio exposes the saved workflow launcher");
   const calls = [];
@@ -32,25 +32,25 @@ async function fixture(t) {
 
 test("launches a named saved workflow without UI and passes JSON args via the read grant", async (t) => {
   const h = await fixture(t);
-  await h.save("example", `const result = await activity("read", { path: args.path }); return result.content[0].text;`);
+  await h.save("example", `const result = await tools.read({ path: args.path }); return result.content[0].text;`);
   const result = await h.run("example", { path: "README.md" });
   assert.equal(result.details.status, "completed", result.content[0].text);
   assert.match(result.content[0].text, /test read/);
   assert.deepEqual(h.calls.map(({ name, input }) => [name, input]), [["read", { path: "README.md" }]]);
-  await h.save("blocked", `await activity("bash", {});`);
+  await h.save("blocked", `await tools.bash({});`);
   const blocked = await h.run("blocked");
   assert.equal(blocked.details.status, "failed");
-  assert.match(blocked.content[0].text, /not granted.*bash/i);
+  assert.match(blocked.content[0].text, /tools\.bash is not a function/i);
   assert.equal(h.calls.length, 1);
 });
 
 test("saved workflow tools are declared and limited to supported names", async (t) => {
   const h = await fixture(t);
-  await h.save("explicit", `await activity("bash", { command: "printf ok" }); await activity("ls", { path: "." });`, ["bash", "ls"]);
+  await h.save("explicit", `await tools.bash({ command: "printf ok" }); await tools.ls({ path: "." });`, ["bash", "ls"]);
   assert.equal((await h.run("explicit")).details.status, "completed");
   assert.deepEqual(h.calls.map(({ name }) => name), ["bash", "ls"]);
-  await h.save("none", `await activity("read", { path: "README.md" });`, []);
-  assert.match((await h.run("none")).content[0].text, /not granted.*read/i);
+  await h.save("none", `await tools.read({ path: "README.md" });`, []);
+  assert.match((await h.run("none")).content[0].text, /tools\.read is not a function/i);
   await h.save("unsupported", `return 1;`, ["write"]);
   assert.match((await h.run("unsupported")).content[0].text, /Unsupported workflow tool "write"/);
   assert.equal(h.calls.length, 2);
@@ -66,7 +66,7 @@ test("bounds inputs and passes the original JSON value", async (t) => {
 
 test("untrusted and pre-aborted runs never execute the script", async (t) => {
   const h = await fixture(t);
-  await h.save("example", `await activity("read", { path: "no" });`);
+  await h.save("example", `await tools.read({ path: "no" });`);
   assert.match((await h.run("example", null, { ctx: { isProjectTrusted: () => false } })).content[0].text, /trusted Pi project/);
   assert.equal((await h.run("example", null, { signal: AbortSignal.abort() })).details.status, "cancelled");
   assert.deepEqual(h.calls, []);

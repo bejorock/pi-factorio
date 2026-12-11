@@ -18,6 +18,7 @@ export default async function childTools(pi: ExtensionAPI): Promise<void> {
   // Keep the pipe referenced during startup; the parent closes it when the run ends.
   const init = Promise.withResolvers<{ instructions: string; turnBudget: TurnBudget; toolBudget?: ToolBudget; mcp?: ChildMcp[]; replacePrompt: boolean; requiredExtensionTools: string[]; tools: ToolSpec[]; outputSchema?: Record<string, unknown>; permissions?: ChildPermissionScope }>();
   let initialized = false;
+  let checkStartup: (() => Promise<void>) | undefined;
   let closed = false;
   let abortRun: (() => void) | undefined;
   let nextId = 0;
@@ -59,6 +60,12 @@ export default async function childTools(pi: ExtensionAPI): Promise<void> {
       initialized = true;
       init.resolve({ instructions: record.instructions, turnBudget: parseTurnBudget(record.turnBudget) ?? DEFAULT_TURN_BUDGET,
         toolBudget: parseToolBudget(record.toolBudget), mcp: mcp as ChildMcp[] | undefined, replacePrompt: record.systemPromptMode === "replace", requiredExtensionTools, tools, outputSchema, permissions: parseChildPermissionScope(record.permissions) });
+      return;
+    }
+    if (record.type === "check_startup" && checkStartup) {
+      const check = checkStartup;
+      checkStartup = undefined;
+      void check().catch(fail);
       return;
     }
     if (record.type !== "result" || !current || record.id !== current.id) throw new Error("Invalid parent tool response");
@@ -147,14 +154,25 @@ export default async function childTools(pi: ExtensionAPI): Promise<void> {
     });
   }
   const checkMcp = mcp && await registerChildMcp(pi, mcp);
-  if (requiredExtensionTools.length || checkMcp || permissions) {
-    pi.on("session_start", async () => {
-      if (permissions && !permissionEngine?.ready()) return send({ type: "permissions_unavailable" });
-      const active = new Set(pi.getActiveTools());
-      const missing = requiredExtensionTools.find((name) => !active.has(name));
-      if (missing) return send({ type: "missing_extension_tool", name: missing });
-      const missingMcp = await checkMcp?.();
-      await send(missingMcp ? { type: "missing_mcp_tool", name: missingMcp } : { type: "ready", permissionsReady: permissionEngine?.ready() });
-    });
-  } else await send({ type: "ready" });
+  // The parent requests this only after a Pi RPC response. At that point all
+  // awaited startup hooks (including resources_discover) have finished. Some
+  // extensions also register tools asynchronously after their hook returns.
+  checkStartup = async () => {
+    if (permissions && !permissionEngine?.ready()) return send({ type: "permissions_unavailable" });
+    const missingMcp = await checkMcp?.();
+    if (missingMcp) return send({ type: "missing_mcp_tool", name: missingMcp });
+    if (requiredExtensionTools.length) {
+      const deadline = performance.now() + 2_000;
+      for (;;) {
+        if (closed) return;
+        const active = new Set(pi.getActiveTools());
+        const missing = requiredExtensionTools.find((name) => !active.has(name));
+        if (!missing) break;
+        if (performance.now() >= deadline) return send({ type: "missing_extension_tool", name: missing });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    await send({ type: "ready", permissionsReady: permissionEngine?.ready() });
+  };
+  await send({ type: "loaded" });
 }

@@ -8,6 +8,7 @@ import { asRecord } from "../../core/jsonl.ts";
 import { toolError, type ParentTool } from "../../core/tool-bridge.ts";
 import type { RunResult } from "./runner.ts";
 import { createForkHandoff } from "./context.ts";
+import type { ChildSlots } from "./slots.ts";
 
 export const SUPERVISOR_ASK = "ask_supervisor";
 export const MAX_CONCURRENCY = 4;
@@ -21,7 +22,7 @@ export const waitTimeoutSchema = Type.Optional(Type.Integer({ minimum: 1, maximu
   description: "Optional wait limit in milliseconds, not a child runtime limit. Omit to wait without a deadline. An in-flight parent tool is allowed to finish before detaching.",
 }));
 export const invalidWaitTimeout = (ms: unknown) => ms !== undefined && (typeof ms !== "number" || !Number.isInteger(ms) || ms < 1 || ms > maxWaitMs);
-const runIdSchema = Type.String({ minLength: 1, maxLength: 64, description: "Open standalone batch run ID returned by subagent/subagent_run or subagent_wait. Not a historyId, instance name, or workflow run ID." });
+const runIdSchema = Type.String({ minLength: 1, maxLength: 64, description: "Open batch run ID returned by subagent or subagent_wait. Not a historyId, instance name, or workflow run ID." });
 const questionSchema = Type.Object({
   question: Type.String({ minLength: 1, maxLength: maxQuestion, description: "A decision or clarification needed from the parent agent." }),
 }, { additionalProperties: false });
@@ -32,7 +33,7 @@ export type CallerDispatch = (name: string, args: unknown, signal: AbortSignal) 
 type Question = { id: string; text: string; answer?: string; deliver: (answer: string) => void; cancel: () => void };
 type Notice = { taskIndex: number; questionId: string; question: string; agent: string };
 type ReportedResult = RunResult & { agent: string; historyId?: string; instance?: string };
-type TurnResult = { questions: Notice[] } | { results: ReportedResult[] } | { waitTimedOut: true };
+type TurnResult = { questions: Notice[] } | { results: ReportedResult[] } | { waitTimedOut: true } | { waitingFor: string[] };
 type BatchTask = {
   agent: string;
   supervised: boolean;
@@ -65,6 +66,8 @@ function renderSubagentResults(parallel: boolean, outcomes: ReportedResult[]) {
 
 // Detachment keeps live children and their slots. Queue new parent tool calls
 // until reattached; never dispatch through a returned parent tool context.
+export type LiveRun = ReturnType<SubagentBatch["status"]>;
+
 class SubagentBatch {
   readonly id = randomUUID();
   readonly abort = new AbortController();
@@ -75,7 +78,12 @@ class SubagentBatch {
   private queueTimer?: ReturnType<typeof setTimeout>;
   private attach?: { dispatch: CallerDispatch; fork?: Fork; check: () => void; expired: boolean; inFlight: number };
 
-  constructor(parallel: boolean, tasks: BatchTask[]) {
+  private readonly slots?: ChildSlots;
+  private readonly blockers: (run: SubagentBatch) => string[];
+
+  constructor(parallel: boolean, tasks: BatchTask[], slots: ChildSlots | undefined, blockers: (run: SubagentBatch) => string[]) {
+    this.slots = slots;
+    this.blockers = blockers;
     this.parallel = parallel;
     this.children = tasks.map((task) => ({ ...task }));
     this.abort.signal.addEventListener("abort", () => this.pump(), { once: true });
@@ -98,9 +106,11 @@ class SubagentBatch {
           this.settle(child, { status: "failed", text: error instanceof Error ? error.message : "Could not access the instance queue." });
           continue;
         }
+        const releaseSlot = this.slots?.tryHold();
+        if (this.slots && !releaseSlot) break;
         child.started = true;
         this.running++;
-        void this.launch(child);
+        void this.launch(child, releaseSlot);
       }
       if (blocked && this.running < MAX_CONCURRENCY) this.queueTimer = setTimeout(() => this.pump(), 100);
     }
@@ -117,7 +127,7 @@ class SubagentBatch {
     child.result = child.model ? { ...result, model: child.model } : result;
   }
 
-  private async launch(child: Child) {
+  private async launch(child: Child, releaseSlot?: () => void) {
     const signal = this.abort.signal;
     const tools: ParentTool[] = child.tools.map((tool) => ({ ...tool, invoke: (args, toolSignal) =>
       this.dispatch(child, tool.name, args, AbortSignal.any([toolSignal, signal])),
@@ -153,7 +163,11 @@ class SubagentBatch {
     child.parentWait?.();
     if (child.result?.status === "unknown") this.abort.abort();
     this.running--;
-    this.pump();
+    if (releaseSlot) {
+      releaseSlot(); // Notify every attached batch; don't bypass shared admission.
+      if (!this.running && this.children.every(({ result }) => result)) this.done.resolve();
+      this.wake();
+    } else this.pump();
   }
 
   private async dispatch(child: Child, name: string, args: unknown, signal: AbortSignal): Promise<Outcome> {
@@ -218,6 +232,8 @@ class SubagentBatch {
   }
 
   get attached() { return this.attach !== undefined; }
+  get holdsWorkers() { return this.running > 0; }
+  wake() { this.attach?.check(); }
 
   status(forCard = false) {
     const tasks = this.children.map(({ agent, result, question, parentWait, started, instance, model, historyId, progress }, taskIndex) => ({
@@ -238,6 +254,7 @@ class SubagentBatch {
       parent.check();
     }, timeoutMs);
     const abort = () => this.abort.abort();
+    const unsubscribe = this.slots?.subscribe(() => this.pump());
     signal?.addEventListener("abort", abort, { once: true });
     try {
       if (cancel || signal?.aborted) abort();
@@ -264,25 +281,39 @@ class SubagentBatch {
         const turn = this.snapshot();
         if (turn && (parent.inFlight === 0 || this.abort.signal.aborted)) return turn;
         if (parent.expired && parent.inFlight === 0 && !this.abort.signal.aborted) return { waitTimedOut: true };
+        // A sibling parked for a supervisor reply can hold the last slot or a named instance.
+        // Pi delivers sibling results together, so don't keep this turn waiting for that reply.
+        if (!this.running && !this.abort.signal.aborted) {
+          const waitingFor = this.blockers(this);
+          if (waitingFor.length) return { waitingFor };
+        }
         await wake.promise;
         wake = Promise.withResolvers<void>();
       }
     } finally {
       clearTimeout(timer);
       clearTimeout(this.queueTimer);
+      unsubscribe?.();
       this.attach = undefined;
       signal?.removeEventListener("abort", abort);
     }
   }
 }
 
-export function createSubagentBatches() {
-  let current: SubagentBatch | undefined;
-  let panelCwd: string | undefined;
+export function createSubagentBatches(slots?: ChildSlots) {
+  const open = new Map<string, { run: SubagentBatch; cwd?: string }>();
+  const blockers = (owner: SubagentBatch) => [...open.values()].flatMap(({ run }) =>
+    run !== owner && !run.attached && run.holdsWorkers ? [run.id] : []);
   const render = (run: SubagentBatch, turn: TurnResult) => {
+    for (const { run: sibling } of open.values()) if (sibling !== run) sibling.wake();
     if ("results" in turn) {
-      if (current === run) current = undefined;
+      open.delete(run.id);
       return renderSubagentResults(run.parallel, turn.results);
+    }
+    if ("waitingFor" in turn) {
+      const { tasks } = run.status();
+      return textResult(`Subagent run ${run.id} is queued. Rejoin or cancel the open runs holding workers first: ${turn.waitingFor.join(", ")}. Then call ${WAIT} with runId ${run.id}; don't resubmit its tasks.`,
+        { status: "waiting_for_admission" as const, runId: run.id, waitingFor: turn.waitingFor, tasks });
     }
     if ("waitTimedOut" in turn) {
       const { tasks } = run.status();
@@ -309,7 +340,8 @@ export function createSubagentBatches() {
     }, { additionalProperties: false }),
     async invoke(args: unknown, signal?: AbortSignal) {
       const { runId, questionId, answer } = asRecord(args) ?? {};
-      if (signal?.aborted || !current || current.id !== runId || current.attached || typeof questionId !== "string" || !current.reply(questionId, answer)) {
+      const run = typeof runId === "string" ? open.get(runId)?.run : undefined;
+      if (signal?.aborted || !run || run.attached || typeof questionId !== "string" || !run.reply(questionId, answer)) {
         return toolError("No matching unanswered supervisor question, or the answer is invalid.");
       }
       return textResult(`Reply recorded. Call ${WAIT} with runId ${runId} to resume.`, { runId, questionId, status: "ready" });
@@ -327,15 +359,15 @@ export function createSubagentBatches() {
     }, { additionalProperties: false }),
     async invoke(args: unknown, signal: AbortSignal | undefined, dispatch: CallerDispatch, attachedOnly = false, fork?: Fork, update?: AgentToolUpdateCallback) {
       const { runId, cancel, status, timeoutMs } = asRecord(args) ?? {};
-      const run = current;
+      const run = typeof runId === "string" ? open.get(runId)?.run : undefined;
       if ((cancel !== undefined && typeof cancel !== "boolean") || (status !== undefined && typeof status !== "boolean")) return toolError("Invalid wait options.");
       if (attachedOnly && timeoutMs !== undefined) return toolError("Nested waits do not support a time limit.");
       if (signal?.aborted) return toolError("Subagent wait call was cancelled.");
       if (invalidWaitTimeout(timeoutMs)) return toolError("timeoutMs must be a positive integer within the supported wait range.");
       if (status) {
         if (cancel || timeoutMs !== undefined) return toolError("Status is read-only; do not combine it with cancel or timeoutMs.");
-        if (runId !== undefined && run?.id !== runId) return toolError("No matching subagent run.");
-        const runs = run ? [run.status()] : [];
+        if (runId !== undefined && !run) return toolError("No matching subagent run.");
+        const runs = run ? [run.status()] : [...open.values()].map(({ run }) => run.status());
         const lines = runs.map(({ runId, attached, resultsReady, tasks }) =>
           `${runId} (${resultsReady ? "results ready" : attached ? "attached" : "detached"})\n${tasks.map(({ taskIndex, agent, status }) => `${taskIndex + 1}. ${agent}: ${status}`).join("\n")}`);
         return textResult(lines.join("\n") || "No open subagent runs.", { runs });
@@ -348,24 +380,24 @@ export function createSubagentBatches() {
   };
   return {
     reply, wait,
-    get active() { return current !== undefined; },
-    liveStandalone(cwd: string) { return cwd === panelCwd ? current?.status() : undefined; },
+    get active() { return open.size > 0; },
+    liveStandalone(cwd: string) { return [...open.values()].filter((item) => item.cwd === cwd).map(({ run }) => run.status()); },
     async start(parallel: boolean, tasks: BatchTask[], dispatch: CallerDispatch, signal: AbortSignal, timeoutMs?: number, fork?: Fork, update?: AgentToolUpdateCallback, standaloneCwd?: string) {
-      panelCwd = standaloneCwd;
-      const run = current = new SubagentBatch(parallel, tasks);
+      const run = new SubagentBatch(parallel, tasks, slots, blockers);
+      open.set(run.id, { run, cwd: standaloneCwd });
       return render(run, await run.wait(dispatch, signal, false, timeoutMs, fork, update));
     },
     async shutdown() {
-      const run = current;
-      current = undefined;
-      run?.abort.abort();
-      await run?.done.promise;
+      const runs = [...open.values()];
+      open.clear();
+      for (const { run } of runs) run.abort.abort();
+      await Promise.all(runs.map(({ run }) => run.done.promise));
     },
   };
 }
 
-export function registerSubagentBatches(pi: ExtensionAPI) {
-  const batches = createSubagentBatches();
+export function registerSubagentBatches(pi: ExtensionAPI, slots: ChildSlots) {
+  const batches = createSubagentBatches(slots);
   const { invoke: reply, ...replyTool } = batches.reply;
   const { invoke: wait, ...waitTool } = batches.wait;
   pi.registerTool({ ...replyTool, ...toolCard("Reply to subagent"), async execute(_id, args, signal) { return reply(args, signal); } });

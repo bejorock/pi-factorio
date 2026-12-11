@@ -84,7 +84,7 @@ test("a changed category mapping invalidates a workflow checkpoint instead of re
   const ctx = { cwd, tools: [], isProjectTrusted: () => true, modelRegistry: registry };
   const signal = new AbortController().signal;
   const records = [];
-  const request = { name: "agent", sequence: 1, input: { key: "review", agent: "categorized", task: "Review" } };
+  const request = { name: "subagent", sequence: 1, input: { tasks: [{ key: "review", agent: "categorized", task: "Review" }] } };
   await writeFile(settings, '{"modelCategories":{"high":"fixture/smart"}}');
   const first = createWorkflowAgents(pi, ctx, async ({ model }) => {
     assert.equal(model, "fixture/smart");

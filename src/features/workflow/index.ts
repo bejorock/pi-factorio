@@ -2,9 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TObject } from "typebox";
+import { snapshotChildExtensions } from "../subagents/extension-snapshot.ts";
 import { createRunner, type RunSubagent } from "../subagents/runner.ts";
 import { WORKFLOW_STATE_ACTIVITY, type WorkflowState } from "./state.ts";
-import { createWorkflowDispatcher } from "./activities.ts";
+import { createPiToolDispatcher } from "./pi-tools.ts";
+import { WORKFLOW_SUBAGENT } from "./tool-api.ts";
 import { createWorkflowAgents, prepareWorkflowAgentReplay, previewEditedAgents, previewParallelRelaunch } from "./agents.ts";
 import type { ActivityRequest } from "./engine.ts";
 import { displayLine, inspectWorkflow, listSavedWorkflows, registerWorkflowCatalog, type WorkflowSnapshot } from "./catalog.ts";
@@ -20,6 +22,16 @@ import { registerWorkflowValidation } from "./validation.ts";
 const MAX_RESULT_CHARS = 8_192;
 const MAX_ARGS_CHARS = 1_024;
 const limit = (text: string) => text.length <= MAX_RESULT_CHARS ? text : `${text.slice(0, MAX_RESULT_CHARS)}\n[Output truncated]`;
+
+async function workflowExtensions(cwd: string, signal: AbortSignal, previous?: { readonly extensionDigest?: string }) {
+  // Legacy runs did not inherit personal extensions. Do not change their setup.
+  if (previous && previous.extensionDigest === undefined) return;
+  const snapshot = await snapshotChildExtensions(cwd, signal);
+  if (previous && previous.extensionDigest !== snapshot.digest) {
+    throw new Error("Pi’s personal extension selection changed since the original run. Restore the original extensions before retrying recovery.");
+  }
+  return snapshot;
+}
 
 function output(status: "completed" | "failed" | "cancelled", text: string) {
   return { content: [{ type: "text" as const, text: limit(text) }], details: { status }, isError: status === "failed" };
@@ -67,11 +79,11 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
   registerWorkflowValidation(pi);
   const runs = registerWorkflowRuns(pi, (ctx, runId, phase) => {
     if (stopped || running || picking || handoff || phaseHandoff || !ctx.isIdle() || ctx.hasPendingMessages()) throw new Error("Wait until Pi is idle before selecting phase replay.");
-    if (!ctx.isProjectTrusted() || !ctx.model || !pi.getActiveTools().includes("workflow_replay_phase")) {
-      throw new Error("Phase replay requires project trust, a selected model and the workflow_replay_phase tool.");
+    if (!ctx.isProjectTrusted() || !ctx.model || !pi.getActiveTools().includes("workflow_replay")) {
+      throw new Error("Phase replay requires project trust, a selected model and the workflow_replay tool.");
     }
     const plan = inspectPhaseReplay(ctx, runId, phase);
-    const prompt = `Replay my selected Factorio phase by calling workflow_replay_phase with exactly {"runId":${JSON.stringify(runId)}}. Do not call any other tools.`;
+    const prompt = `Replay my selected Factorio phase by calling workflow_replay with exactly {"runId":${JSON.stringify(runId)}}. Do not call any other tools.`;
     phaseHandoff = { plan, cwd: ctx.cwd, prompt, started: false, used: false };
     handoffTimer = setTimeout(clearHandoff, 15_000);
     handoffTimer.unref();
@@ -105,7 +117,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
     else { selected.started = true; clearTimeout(handoffTimer); }
   });
   pi.on("tool_call", (event) => {
-    const expected = handoff?.started ? "workflow_run" : phaseHandoff?.started ? "workflow_replay_phase" : undefined;
+    const expected = handoff?.started ? "workflow_run" : phaseHandoff?.started ? "workflow_replay" : undefined;
     if (expected && !event.parentToolCallId && event.toolName !== expected) {
       return { block: true, reason: `The workflow picker only requested ${expected}.` };
     }
@@ -223,19 +235,23 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
         if (selected && selected.snapshot.source !== source) return output("failed", "Saved workflow changed since selection. Review it and pick it again.");
         const inlineSnapshot = inline && workflow.meta.recoverable ? { source, argsJson: jsonArgs, cwd: ctx.cwd } : undefined;
         if (workflow.meta.recoverable && !ctx.sessionManager?.getSessionFile()) return output("failed", "Recoverable workflows require a saved Pi session.");
-        const interrupted = resumeId === undefined ? []
+        const resume = resumeId === undefined ? undefined
           : usesState ? await preflightStateResume(ctx, name, source, input, resumeId, inlineSnapshot, runSignal)
           : preflightWorkflowResume(ctx, name, source, input, workflow.meta.recoverable === true, resumeId, workflow.meta.agentReplay === true, inlineSnapshot);
-        const editedPlan = editBase ? await previewEditedAgents(pi, ctx, workflow, input, editBase.checkpoints, runSignal) : undefined;
+        const previous = resume ?? editBase ?? parallelBase;
+        const pinnedExtensions = previous || (workflow.meta.recoverable && grants.includes(WORKFLOW_SUBAGENT))
+          ? await workflowExtensions(ctx.cwd, runSignal, previous) : undefined;
+        const editedPlan = editBase ? await previewEditedAgents(pi, ctx, workflow, input, editBase.checkpoints, runSignal, pinnedExtensions) : undefined;
         const parallelPlan = parallelBase?.plan ?? (recordedInline?.parallelFrom
           ? preflightParallelRelaunch(ctx, recordedInline.parallelFrom, ctx.cwd, MAX_DRAFT_BYTES).plan : undefined);
-        if (parallelPlan) await previewParallelRelaunch(pi, ctx, workflow, input, parallelPlan, runSignal);
+        if (parallelPlan) await previewParallelRelaunch(pi, ctx, workflow, input, parallelPlan, runSignal, pinnedExtensions);
         if (runSignal.aborted) return cancelled();
         if (inline) clearDraft();
         const session = ctx.sessionManager?.getSessionId();
         journal = parallelBase ? openParallelJournal(pi, ctx, parallelBase, name, inlineSnapshot!, MAX_DRAFT_BYTES)
           : editBase ? openEditedJournal(pi, ctx, editBase, name, inlineSnapshot!, MAX_DRAFT_BYTES)
-          : openJournal(pi, ctx, name, source, input, workflow.meta.recoverable === true, resumeId, workflow.meta.agentReplay === true, interrupted, inlineSnapshot, usesState);
+          : openJournal(pi, ctx, name, source, input, workflow.meta.recoverable === true, resumeId, workflow.meta.agentReplay === true,
+            resume?.interrupted, inlineSnapshot, usesState, pinnedExtensions?.digest);
         if (usesState) state = await journal!.openState();
         runSignal.throwIfAborted();
         const replayOf = parallelBase ? { runId: parallelBase.runId, edited: true as const, parallel: true as const }
@@ -243,8 +259,8 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
         live = runs.begin(name, journal?.id, journal?.priorAgentViews, replayOf, publisher.refresh);
         // Isolated drafts do not support pausing yet.
         const pause = isolated ? undefined : createWorkflowPause();
-        agents = createWorkflowAgents(pi, ctx, runAgent, journal, runSignal, grants.includes("agent"), live.agent, pause, undefined, live.agentActivity, live.agentInspection,
-          editing ? { toolFree: true, plan: editedPlan } : undefined, grouped ? { plan: parallelPlan } : undefined, isolated, state, live.agentProgress);
+        agents = createWorkflowAgents(pi, ctx, runAgent, journal, runSignal, grants.includes(WORKFLOW_SUBAGENT), live.agent, pause, undefined, live.agentActivity, live.agentInspection,
+          editing ? { toolFree: true, plan: editedPlan } : undefined, grouped ? { plan: parallelPlan } : undefined, isolated, state, live.agentProgress, pinnedExtensions);
         const activeView = live;
         const controlledAgents = agents;
         live.controls({
@@ -259,9 +275,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
           canControl: controlledAgents.canControl,
           control: controlledAgents.control,
         });
-        const dispatch = createWorkflowDispatcher(ctx, grants.filter((grant) => grant !== "agent" && grant !== WORKFLOW_STATE_ACTIVITY), {
-          id: journal?.id, recording: journal?.recording,
-        }, live.subagentProgress);
+        const dispatch = createPiToolDispatcher(ctx, grants.filter((grant) => grant !== WORKFLOW_SUBAGENT && grant !== WORKFLOW_STATE_ACTIVITY));
         const dispatchActivity = journal?.dispatch(dispatch, () => {
           const error = agents?.failure();
           if (error) throw error;
@@ -341,7 +355,7 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
   registerRun("workflow_run", "Run workflow", "Start a new Factorio workflow. Pass exactly one of name (a saved script from list_factorio_workflows) or source (inline JavaScript with isolated: true in its exported meta). Use workflow_resume to continue a recorded run.", Type.Object({ name: Type.Optional(name), source: Type.Optional(source), args }, exact), (input) => input, {
     promptSnippet: "Run a saved Factorio workflow by name or an isolated workflow from inline source",
     promptGuidelines: [
-      "Use workflow_run when a script helps coordinate work or combine results. Validate a saved script with workflow_validate_saved or inline source with workflow_validate, then check the run's status and results.",
+      "Use workflow_run when a script helps coordinate work or combine results. In scripts call declared tools as tools.<name>(input). Validate with workflow_validate using name or source, then check run status and results.",
     ],
   });
   registerRun("workflow_resume", "Resume workflow", "Continue an eligible interrupted Factorio workflow using its recorded checkpoints. For inline runs pass only runId. For saved runs pass runId, the original name, and the original args if any. Retrying an interrupted agent can repeat its effects.", Type.Object({ runId, name: Type.Optional(name), args }, exact), ({ runId, name, args }) => ({ resumeId: runId, name, args }));
@@ -383,11 +397,12 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
       }
       if ("phase" in plan && !snapshot.compiled.meta.phases.includes(plan.phase)) throw new Error("The saved workflow does not declare that phase.");
       const entries = ("agents" in plan ? plan.agents : [plan]).map(({ key, fingerprint, input }) => ({
-        key, fingerprint, request: { name: "agent", ...JSON.parse(input) } as ActivityRequest,
+        key, fingerprint, request: { name: WORKFLOW_SUBAGENT, ...JSON.parse(input) } as ActivityRequest,
       }));
       const label = "key" in plan ? plan.key : displayLine(plan.phase, 160);
       replaySignal.throwIfAborted();
-      const prepared = await prepareWorkflowAgentReplay(pi, ctx, entries, replaySignal);
+      const pinnedExtensions = await workflowExtensions(ctx.cwd, replaySignal, plan);
+      const prepared = await prepareWorkflowAgentReplay(pi, ctx, entries, replaySignal, pinnedExtensions);
       if (!ctx.isProjectTrusted() || (await inspectWorkflow(ctx.cwd, plan.name)).source !== snapshot.source) throw new Error("Project trust or workflow source changed during replay preflight.");
       replaySignal.throwIfAborted();
       journal = openAgentReplayJournal(pi, ctx, plan, snapshot.source);
@@ -402,10 +417,10 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
       });
       agents = createWorkflowAgents(pi, ctx, runAgent, journal, replaySignal, true, live.agent, undefined, prepared, live.agentActivity, live.agentInspection,
         undefined, undefined, false, undefined, live.agentProgress);
-      const outcomes: Awaited<ReturnType<typeof agents.dispatch>>[] = [];
+      const outcomes: Awaited<ReturnType<typeof agents.replay>>[] = [];
       for (const { request } of entries) {
         if (replaySignal.aborted || journal.failure() || agents.failure()) break;
-        const outcome = await agents.dispatch(request, replaySignal);
+        const outcome = await agents.replay(request, replaySignal);
         outcomes.push(outcome);
         if (outcome.status === "unknown" || outcome.status === "cancelled") break;
       }
@@ -441,32 +456,24 @@ export function registerWorkflows(pi: ExtensionAPI, runAgent: RunSubagent = crea
     return { ...withRunId(final!, journal?.id), details: { ...final!.details, ...(live && { card: live.card(final!.details.status) }), ...(journal && { runId: journal.id, replayOf }) } };
   }
   pi.registerTool({
-    name: "workflow_replay_agent",
-    label: "Replay workflow agent",
-    description: "Replay one settled agent from an opted-in workflow in the current Pi session. Can repeat earlier effects without running the script or downstream work. Use the run ID and exact recorded agent key.",
+    name: "workflow_replay",
+    label: "Replay workflow target",
+    description: "Replay a single recorded agent by key or an agent-only phase by exact title. Use an opted-in run in this Pi session. Replay can repeat effects without running the script or downstream work. Omit the target only after choosing it in /workflow-runs.",
     parameters: Type.Object({
-      runId: Type.String({ pattern: "^[a-f0-9-]{36}$", description: WORKFLOW_RUN_ID_DESCRIPTION }),
-      key: Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", description: "Exact recorded activity key, not the profile name. Find it in factorio_workflow_status({runId}) or /workflow-runs." }),
-    }, { additionalProperties: false }),
+      runId,
+      key: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", description: "Exact recorded agent key from factorio_workflow_status, not a profile name." })),
+      phase: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "Exact agent-only phase title from a completed run, not a number or agent key." })),
+    }, exact),
     exposure: "model-only",
     executionMode: "sequential",
     reachesTools: () => "all",
-    ...toolCard("Replay workflow agent", ({ key }) => typeof key === "string" ? key : undefined),
-    execute(_id, { runId, key }, signal, onUpdate, ctx) { return replaySelected(runId, { key }, signal, ctx, onUpdate); },
-  });
-  pi.registerTool({
-    name: "workflow_replay_phase",
-    label: "Replay workflow phase",
-    description: "Replay the recorded agents in one agent-only phase of a completed opted-in run. Can repeat earlier effects without running the script, direct Pi activities, or downstream work. Omit phase only when launched by the /workflow-runs picker.",
-    parameters: Type.Object({
-      runId: Type.String({ pattern: "^[a-f0-9-]{36}$", description: WORKFLOW_RUN_ID_DESCRIPTION }),
-      phase: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "Exact phase title, not a number or agent key. Required except when /workflow-runs has already pinned the selection." })),
-    }, { additionalProperties: false }),
-    exposure: "model-only",
-    executionMode: "sequential",
-    reachesTools: () => "all",
-    ...toolCard("Replay workflow phase", ({ phase }) => typeof phase === "string" ? phase : undefined),
-    execute(_id, { runId, phase }, signal, onUpdate, ctx) { return replaySelected(runId, { phase }, signal, ctx, onUpdate); },
+    ...toolCard("Replay workflow target", ({ key, phase }) => typeof key === "string" ? key : typeof phase === "string" ? phase : undefined),
+    async execute(_id, { runId, key, phase }, signal, onUpdate, ctx) {
+      if ((key !== undefined && phase !== undefined) || (key === undefined && phase === undefined && !phaseHandoff)) {
+        return output("failed", "Pass exactly one replay target: key (one agent) or phase (an agent-only phase).");
+      }
+      return replaySelected(runId, key !== undefined ? { key } : { phase }, signal, ctx, onUpdate);
+    },
   });
   pi.registerTool({
     name: "workflow_save",

@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -40,14 +39,6 @@ export function recentRunDirectories(root: string, limit: number): string[] {
 
 export type Recording = { attempt(): string; child?(key?: string): Recording; persistent?: true };
 export const recordingKey = (key: string) => createHash("sha256").update(key).digest("hex");
-
-// A workflow's explicit Pi subagent activity runs through normal tool dispatch.
-// Carry its storage owner privately, not as a model-supplied parameter.
-export const workflowChildStorage = new AsyncLocalStorage<{
-  id?: string;
-  recording?: () => Recording | undefined;
-  onProgress?: (rows: readonly import("./tool-cards.ts").ToolCardRow[]) => void;
-}>();
 
 export function childRecording(directory: string, source = ""): Recording {
   checkDirectory(directory, true);

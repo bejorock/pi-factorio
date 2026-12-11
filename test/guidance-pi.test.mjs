@@ -9,8 +9,8 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import activate from "../src/index.ts";
 
 const section = /<factorio_working_guidance>/g;
-const tools = ["read", "workflow_run", "workflow_validate", "list_factorio_workflows", "subagent_run", "todo", "task_update", "fixture_tool"];
-const registeredTips = [/Use workflow_run when/, /Use subagent_run when/, /To smoke-test a saved workflow, find it/, /Use todo for concrete multi-step work/];
+const tools = ["read", "workflow_run", "workflow_validate", "list_factorio_workflows", "subagent", "task_update", "fixture_tool"];
+const registeredTips = [/Use workflow_run when/, /When a handoff helps, use subagent/, /To smoke-test a saved workflow, find it/, /Use task_update for concrete multi-step work/];
 const modeStatus = "factorio-mode";
 const badge = "[warning:⚡] [bold:[accent:UltraCode]]";
 
@@ -177,7 +177,7 @@ test("saved UltraCode shows its badge at startup and preserves custom tool guida
   await session.prompt("Start with saved UltraCode");
   assert.equal([...prompts[0].matchAll(section)].length, 1);
   assert.match(prompts[0], /Keep my own Todo rule\./);
-  assert.match(prompts[0], /todo: My checklist tool/);
+  assert.match(prompts[0], /task_update: My checklist tool/);
   assert.match(prompts[0], /Another extension's workflow guideline\./);
   assert.match(prompts[0], /Another tool's guideline\./);
   assert.deepEqual(errors, []);

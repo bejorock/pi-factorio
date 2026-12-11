@@ -4,6 +4,7 @@ import { asRecord } from "../../core/jsonl.ts";
 import { compileStructuredOutput, OUTPUT_SCHEMA_BYTES, STRUCTURED_VALUE_BYTES } from "../../core/structured-output.ts";
 import { TOOL_NAME, type ParentTool } from "../../core/tool-bridge.ts";
 import { createForkHandoff } from "../subagents/context.ts";
+import type { ChildExtensionSnapshot } from "../subagents/extension-snapshot.ts";
 import { profileIdentity } from "../subagents/history.ts";
 import { instanceName, queueInstance, settleInstanceRecording, type InstanceTicket } from "../subagents/instances.ts";
 import { createNestedBudget, runChildTree } from "../subagents/nesting.ts";
@@ -18,6 +19,7 @@ import { workflowJson } from "./journal-json.ts";
 import type { JournalRun } from "./journal.ts";
 import type { WorkflowPause } from "./pause.ts";
 import { createWorkflowStateTool, type WorkflowState } from "./state.ts";
+import { withTask, workflowTasks } from "./tool-api.ts";
 
 function readTask(input: unknown) {
   const invalid = () => new Error('Agent activity needs { key, agent, task, instance?, cwd?, context?, overrides?, outputSchema?, state? }; key must be unique and task must not be blank.');
@@ -45,19 +47,17 @@ function readTask(input: unknown) {
 }
 
 type Task = ReturnType<typeof readTask>;
-const maxGroupTasks = 32;
 function readGroup(request: ActivityRequest): ActivityRequest[] {
-  const { input } = request;
-  if (request.name !== "agent_group" || !Array.isArray(input) || !input.length || input.length > maxGroupTasks) {
-    throw new Error(`Parallel relaunch requires agent_group with 1–${maxGroupTasks} agent requests.`);
-  }
-  return input.map((item) => ({ ...request, name: "agent", input: item }));
+  return workflowTasks(request.input).map((task) => withTask(request, task));
 }
 type ChildPreparation = Awaited<ReturnType<typeof loadChildPreparation>>;
-async function prepareRequest(ctx: ExtensionToolContext, prepare: ChildPreparation, task: Task, request: ActivityRequest, signal: AbortSignal, defaultContext: "fresh" | "fork" = "fresh", allowAmbientExtensions = false) {
-  const { options, tools, toolFree, fork, delegation } = await prepare(task, true, request.sequence, defaultContext, allowAmbientExtensions);
+type PreparationPolicy = { readonly mode: "ordinary" } | { readonly mode: "recoverable"; readonly pinnedExtensions?: ChildExtensionSnapshot };
+async function prepareRequest(ctx: ExtensionToolContext, prepare: ChildPreparation, task: Task, request: ActivityRequest, signal: AbortSignal, policy: PreparationPolicy) {
+  const ordinary = policy.mode === "ordinary";
+  const { options, tools, toolFree, fork, delegation } = await prepare(task, true, request.sequence,
+    ordinary ? "fork" : "fresh", ordinary ? true : policy.pinnedExtensions ?? false);
   signal.throwIfAborted();
-  if (!allowAmbientExtensions && delegation) throw new Error("Recoverable workflows and replay do not support nested delegation.");
+  if (!ordinary && delegation) throw new Error("Recoverable workflows and replay do not support nested delegation.");
   const fingerprint = createHash("sha256")
     .update(JSON.stringify({ version: 1, agent: task.agent, options, tools, ...(delegation && { delegation }), ...(fork && { fork }), ...(task.instance !== undefined && { instance: task.instance }), phase: request.phase, parentCwd: ctx.cwd, outputSchema: task.schema, ...(task.state && { state: true }) })).digest("hex");
   return { options, tools, toolFree: toolFree && !task.state && task.instance === undefined, fork, fingerprint, delegation };
@@ -88,14 +88,14 @@ function parallelPreparation(options: Awaited<ReturnType<typeof prepareRequest>>
 }
 
 async function prepareGroup(ctx: ExtensionToolContext, prepare: ChildPreparation, request: ActivityRequest,
-  previous: readonly EditedCheckpoint[] | undefined, signal: AbortSignal) {
+  previous: readonly EditedCheckpoint[] | undefined, signal: AbortSignal, pinnedExtensions?: ChildExtensionSnapshot) {
   const tasks = [];
   const keys = new Set<string>();
   for (const item of readGroup(request)) {
     const task = readTask(item.input);
     if (keys.has(task.key)) throw new Error(`Workflow agent ${task.key} was already submitted.`);
     keys.add(task.key);
-    const prepared = parallelPreparation(await prepareRequest(ctx, prepare, task, item, signal), task);
+    const prepared = parallelPreparation(await prepareRequest(ctx, prepare, task, item, signal, { mode: "recoverable", pinnedExtensions }), task);
     const validate = resultValidator(task);
     tasks.push({ item, task, prepared, validate });
   }
@@ -115,7 +115,7 @@ async function prepareGroup(ctx: ExtensionToolContext, prepare: ChildPreparation
 
 /** No effects during preview. Stop at the failed group; later inputs require its new results. */
 export async function previewParallelRelaunch(pi: ExtensionAPI, ctx: ExtensionToolContext,
-  workflow: import("./script.ts").CompiledWorkflow, input: unknown, plan: ParallelAgentPlan, signal: AbortSignal,
+  workflow: import("./script.ts").CompiledWorkflow, input: unknown, plan: ParallelAgentPlan, signal: AbortSignal, pinnedExtensions?: ChildExtensionSnapshot,
 ): Promise<void> {
   const prepare = await loadChildPreparation(pi, ctx, signal, true);
   const boundary = new AbortController();
@@ -128,7 +128,7 @@ export async function previewParallelRelaunch(pi: ExtensionAPI, ctx: ExtensionTo
     async dispatchAgent(request, activitySignal) {
       try {
         const previous = plan.checkpoints.filter(({ group }) => group === request.sequence);
-        const tasks = await prepareGroup(ctx, prepare, request, previous, activitySignal);
+        const tasks = await prepareGroup(ctx, prepare, request, previous, activitySignal, pinnedExtensions);
         for (const { task } of tasks) {
           if (seen.has(task.key)) throw new Error(`Workflow agent ${task.key} was already submitted.`);
           seen.add(task.key);
@@ -151,7 +151,7 @@ export interface EditedAgentPlan {
 
 /** Execute just the deterministic prefix in the isolated worker; never dispatch tools or start children. */
 export async function previewEditedAgents(pi: ExtensionAPI, ctx: ExtensionToolContext,
-  workflow: import("./script.ts").CompiledWorkflow, input: unknown, previous: readonly EditedCheckpoint[], signal: AbortSignal,
+  workflow: import("./script.ts").CompiledWorkflow, input: unknown, previous: readonly EditedCheckpoint[], signal: AbortSignal, pinnedExtensions?: ChildExtensionSnapshot,
 ): Promise<EditedAgentPlan> {
   const preparation = await loadChildPreparation(pi, ctx, signal, true);
   const boundary = new AbortController();
@@ -164,10 +164,11 @@ export async function previewEditedAgents(pi: ExtensionAPI, ctx: ExtensionToolCo
     dispatch: () => { throw new Error("Edited reruns do not dispatch direct Pi activities."); },
     dispatchAgent: async (request, activitySignal) => {
       try {
-        const task = readTask(request.input);
+        const item = withTask(request, workflowTasks(request.input, 1)[0]);
+        const task = readTask(item.input);
         if (keys.has(task.key)) throw new Error(`Workflow agent ${task.key} was already submitted.`);
         keys.add(task.key);
-        const { toolFree, fork, options, fingerprint } = await prepareRequest(ctx, preparation, task, request, activitySignal);
+        const { toolFree, fork, options, fingerprint } = await prepareRequest(ctx, preparation, task, item, activitySignal, { mode: "recoverable", pinnedExtensions });
         if (fork || options.inheritProjectContext || options.inheritSkills) throw new Error("Edited reruns require fresh agent context without inherited project files or skills.");
         if (!toolFree) throw new Error(`Edited reruns require tool-free agents; ${task.key} has tool grants.`);
         const validate = resultValidator(task);
@@ -176,7 +177,7 @@ export async function previewEditedAgents(pi: ExtensionAPI, ctx: ExtensionToolCo
         if (prior?.key === task.key && prior.fingerprint === fingerprint && outcome.status === "completed") {
           validate?.(outcome.value);
           prefix.push(prior);
-          return outcome;
+          return [outcome];
         }
         next = Object.freeze({ key: task.key, fingerprint });
       } catch (error) { invalid = error; }
@@ -194,7 +195,7 @@ export async function previewEditedAgents(pi: ExtensionAPI, ctx: ExtensionToolCo
 /** Check every approved replay request before allowing any child to start. */
 export async function prepareWorkflowAgentReplay(
   pi: ExtensionAPI, ctx: ExtensionToolContext,
-  requests: readonly { request: ActivityRequest; key: string; fingerprint: string }[], signal: AbortSignal,
+  requests: readonly { request: ActivityRequest; key: string; fingerprint: string }[], signal: AbortSignal, pinnedExtensions?: ChildExtensionSnapshot,
 ): Promise<PreparedReplay> {
   const prepare = await loadChildPreparation(pi, ctx, signal);
   const prepared = new Map();
@@ -202,7 +203,7 @@ export async function prepareWorkflowAgentReplay(
     const task = readTask(request.input);
     if (task.instance) throw new Error("Selective replay cannot use a named subagent instance.");
     if (task.schema) compileStructuredOutput(task.schema);
-    const result = await prepareRequest(ctx, prepare, task, request, signal);
+    const result = await prepareRequest(ctx, prepare, task, request, signal, { mode: "recoverable", pinnedExtensions });
     if (result.fork || result.options.inheritProjectContext || result.options.inheritSkills) throw new Error('Workflow replay requires context: "fresh" without inherited project files or skills.');
     if (result.fingerprint !== fingerprint || task.key !== key) throw new Error(`Agent definition, model, directory or tool grants changed for ${key}; replay refused.`);
     prepared.set(request, result);
@@ -220,7 +221,10 @@ export function createWorkflowAgents(
   parallel?: { readonly plan?: ParallelAgentPlan },
   isolated = false, state?: WorkflowState,
   onProgress?: (key: string, attempt: number, progress: ChildProgress) => void,
+  pinnedExtensions?: ChildExtensionSnapshot,
 ) {
+  const policy: PreparationPolicy = journal?.recoverable || replay || edited
+    ? { mode: "recoverable", pinnedExtensions } : { mode: "ordinary" };
   const inspect = (key: string, attempt: number | undefined, patch: AgentInspection) => {
     try { onInspection?.(key, attempt, patch); } catch { /* Inspection is advisory. */ }
   };
@@ -241,6 +245,7 @@ export function createWorkflowAgents(
   const attempts = new Map<string, { attempt: number; startedAt: number; phase?: string }>();
   let preparationOrder: Promise<unknown> = Promise.resolve();
   const submitted = new Set<string>();
+  let taskSequence = 0;
   let nestedLaunches = 0;
   const nestedBudget = createNestedBudget(WORKFLOW_AGENT_LIMIT, WORKFLOW_AGENT_CONCURRENCY, () => {
     if (submitted.size + nestedLaunches >= WORKFLOW_AGENT_LIMIT) return false;
@@ -257,7 +262,7 @@ export function createWorkflowAgents(
   async function dispatchOne(request: ActivityRequest, activitySignal: AbortSignal,
     group?: number, approved?: Awaited<ReturnType<typeof prepareRequest>>, cached?: EditedCheckpoint) {
       activitySignal.throwIfAborted();
-      if (!allowed) throw new Error('Declare "agent" in meta.tools before running workflow agents.');
+      if (!allowed) throw new Error('Declare "subagent" in meta.tools before running workflow agents.');
       const task = readTask(request.input);
       if (task.instance !== undefined) {
         if (replay || edited || parallel) throw new Error("Named subagent instances are not supported in selective replay, edited reruns or agent groups.");
@@ -287,8 +292,8 @@ export function createWorkflowAgents(
         const snapshot = approved ?? replay?.get(request);
         if (replay && !snapshot) throw new Error("Replay request was not approved.");
         const { options, tools, toolFree, fork, fingerprint, delegation } = snapshot ?? await prepareRequest(ctx,
-          await (preparation ??= loadChildPreparation(pi, ctx, signal, isolated)), task, request, activitySignal, journal?.recoverable || replay || edited ? "fresh" : "fork", !journal?.recoverable && !replay && !edited);
-        if ((fork || options.inheritProjectContext || options.inheritSkills) && (journal?.recoverable || replay || edited)) {
+          await (preparation ??= loadChildPreparation(pi, ctx, signal, isolated)), task, request, activitySignal, policy);
+        if ((fork || options.inheritProjectContext || options.inheritSkills) && policy.mode === "recoverable") {
           throw new Error('Recoverable workflow agents require context: "fresh" without inherited project files or skills.');
         }
         if (edited) {
@@ -422,10 +427,24 @@ export function createWorkflowAgents(
       report({ key, status: action === "stop" ? "stopping" : "restarting", ...attempts.get(key) });
       return true;
     },
+    replay: dispatchOne,
     async dispatch(request: ActivityRequest, activitySignal: AbortSignal) {
       if (!parallel) {
-        if (request.name !== "agent") throw new Error("agent_group requires parallelRelaunch metadata.");
-        return dispatchOne(request, activitySignal);
+        const items = workflowTasks(request.input, edited ? 1 : undefined);
+        const keys = new Set<string>();
+        for (const input of items) {
+          const { key } = readTask(input);
+          if (submitted.has(key) || keys.has(key)) throw new Error(`Workflow agent ${key} was already submitted.`);
+          keys.add(key);
+        }
+        if (submitted.size + nestedLaunches + keys.size > WORKFLOW_AGENT_LIMIT) {
+          throw new Error(`Workflow agent run limit (${WORKFLOW_AGENT_LIMIT}) reached.`);
+        }
+        const settled = await Promise.allSettled(items.map((input) => dispatchOne(withTask(request, input, ++taskSequence), activitySignal)));
+        return settled.map((result) => {
+          if (result.status === "rejected") throw result.reason;
+          return result.value;
+        });
       }
       if (groupFailure) throw groupFailure;
       try {
@@ -433,7 +452,7 @@ export function createWorkflowAgents(
         const plan = parallel.plan;
         const previous = plan && request.sequence <= plan.failedGroup
           ? plan.checkpoints.filter(({ group }) => group === request.sequence) : undefined;
-        const prepared = await prepareGroup(ctx, await (preparation ??= loadChildPreparation(pi, ctx, signal, true)), request, previous, activitySignal);
+        const prepared = await prepareGroup(ctx, await (preparation ??= loadChildPreparation(pi, ctx, signal, true)), request, previous, activitySignal, pinnedExtensions);
         if (prepared.some(({ task }) => submitted.has(task.key)) || submitted.size + prepared.length > WORKFLOW_AGENT_LIMIT) {
           throw new Error("Agent group contains an already submitted key or exceeds the workflow agent limit.");
         }

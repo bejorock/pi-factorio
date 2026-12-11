@@ -46,10 +46,13 @@ export function registerWorkflowValidation(pi: ExtensionAPI): void {
       let meta, statements;
       try {
         ({ meta, statements } = parseWorkflow(source, path));
-        if (!meta.isolated) ({ meta } = compileWorkflow(source, path));
+
       } catch (error) { return failure("compile", messageOf(error), path); }
       let grants;
-      try { grants = meta.isolated ? compileIsolatedWorkflow(source, path).grants : resolveWorkflowGrants(meta.tools); }
+      try {
+        grants = meta.isolated ? compileIsolatedWorkflow(source, path).grants : resolveWorkflowGrants(meta.tools);
+        if (!meta.isolated) compileWorkflow(source, path);
+      }
       catch (error) { return failure(error instanceof SyntaxError ? "compile" : "grants", messageOf(error), path); }
       let diagnostics;
       try {
@@ -68,21 +71,20 @@ export function registerWorkflowValidation(pi: ExtensionAPI): void {
         isError: !valid,
       };
   }
-  const common = "Checks syntax, metadata, grants, and visible agent overrides. It never runs or saves anything. Review warnings even when valid; computed requests are checked at runtime.";
   pi.registerTool({
-    name: "workflow_validate", label: "Validate inline workflow", exposure: "model-only",
-    ...toolCard("Validate inline workflow"),
-    description: `Check exact inline Factorio JavaScript supplied as source. ${common} For a saved script use workflow_validate_saved.`,
-    parameters: Type.Object({ source: Type.String({ minLength: 1, maxLength: MAX_SOURCE_BYTES, description: "Exact JavaScript source, not a filename, path, run ID, or draft ID." }) }, { additionalProperties: false }),
-    execute: async (_id, args, signal, _update, ctx) => Object.keys(args).length === 1 && typeof args.source === "string" && args.source.length > 0
-      ? validate({ source: args.source }, signal, ctx) : failure("input", "Pass only source to workflow_validate. For a saved name use workflow_validate_saved."),
-  });
-  pi.registerTool({
-    name: "workflow_validate_saved", label: "Validate saved workflow", exposure: "model-only",
-    ...toolCard("Validate saved workflow", ({ name }) => typeof name === "string" ? name : undefined),
-    description: `Check a saved ${WORKFLOW_DIRECTORY}/<name>.js script. Get its exact name from list_factorio_workflows. ${common}`,
-    parameters: Type.Object({ name: Type.String({ pattern: WORKFLOW_NAME, description: "Exact saved workflow filename stem, without .js or directories." }) }, { additionalProperties: false }),
-    execute: async (_id, args, signal, _update, ctx) => Object.keys(args).length === 1 && typeof args.name === "string"
-      ? validate({ name: args.name }, signal, ctx) : failure("input", "Pass only name to workflow_validate_saved. For inline source use workflow_validate."),
+    name: "workflow_validate", label: "Validate workflow", exposure: "model-only",
+    ...toolCard("Validate workflow", ({ name }) => typeof name === "string" ? name : undefined),
+    description: `Check syntax, metadata, grants, and visible agent overrides without running or saving anything. Supply exactly one of source (JavaScript text) or name (saved ${WORKFLOW_DIRECTORY}/<name>.js from list_factorio_workflows). Review warnings; computed requests are checked at runtime.`,
+    parameters: Type.Object({
+      source: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_SOURCE_BYTES, description: "Exact JavaScript source, not a filename, path, run ID, or draft ID." })),
+      name: Type.Optional(Type.String({ pattern: WORKFLOW_NAME, description: "Exact saved workflow filename stem, without .js or directories." })),
+    }, { additionalProperties: false }),
+    async execute(_id, args, signal, _update, ctx) {
+      if (Object.keys(args).length === 1) {
+        if (typeof args.source === "string" && args.source.length > 0) return validate({ source: args.source }, signal, ctx);
+        if (typeof args.name === "string") return validate({ name: args.name }, signal, ctx);
+      }
+      return failure("input", "Pass exactly one of source (JavaScript text) or name (saved script) to workflow_validate.");
+    },
   });
 }

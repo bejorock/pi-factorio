@@ -35,7 +35,7 @@ test("a real Pi nested Todo call commits on its branch and notifies a separate e
         });
         pi.registerTool({ name: "todo_fixture", label: "Todo fixture", description: "Call Todo inside another Pi tool", parameters: Type.Object({}),
           async execute(_id, _params, _signal, _update, ctx) {
-            calls.push(await ctx.executeTool("todo", args));
+            calls.push(await ctx.executeTool("task_update", args));
             return empty;
           },
         });
@@ -57,7 +57,7 @@ test("a real Pi nested Todo call commits on its branch and notifies a separate e
       }],
     });
     await resources.reload();
-    const { session } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: resources, sessionManager: manager, tools: ["todo_fixture", "todo"] });
+    const { session } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: resources, sessionManager: manager, tools: ["todo_fixture", "task_update"] });
     const close = () => session.dispose();
     t.after(close);
     await session.bindExtensions({ onError: (error) => errors.push(error), mode: "rpc" });
@@ -87,7 +87,7 @@ test("a real Pi nested Todo call commits on its branch and notifies a separate e
   assert.equal(reset.revision, first.revision);
   const alternate = await original.invoke({ action: "create", subject: "Active branch task", description: largeDescription });
   assert.equal(alternate.tasks[0].id, 2);
-  assert.equal(original.session.messages.filter(({ role, toolName }) => role === "toolResult" && toolName === "todo").length, 0);
+  assert.equal(original.session.messages.filter(({ role, toolName }) => role === "toolResult" && toolName === "task_update").length, 0);
   const path = manager.getSessionFile();
   original.close();
 
@@ -105,7 +105,7 @@ test("a real Pi nested Todo call commits on its branch and notifies a separate e
   assert.deepEqual(errors, []);
 });
 
-test("saved Moshi setting changes the model tool after real Pi reload, without replacing Todo state", { timeout: 15_000 }, async (t) => {
+test("Moshi checklist projection changes at reload while the canonical tool and Todo state stay the same", { timeout: 15_000 }, async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "factorio-todos-moshi-pi-"));
   const agentDir = join(cwd, "config");
   await mkdir(agentDir);
@@ -117,7 +117,7 @@ test("saved Moshi setting changes the model tool after real Pi reload, without r
     await rm(cwd, { recursive: true, force: true });
   });
   const settingsManager = SettingsManager.inMemory();
-  let action = { name: "todo", arguments: { action: "create", subject: "First checklist item", description: "PRIVATE DESCRIPTION" } };
+  let action = { name: "task_update", arguments: { action: "create", subject: "First checklist item", description: "PRIVATE DESCRIPTION" } };
   let callId = 0;
   let declared = [];
   const resources = new DefaultResourceLoader({ cwd, agentDir, settingsManager,
@@ -149,17 +149,21 @@ test("saved Moshi setting changes the model tool after real Pi reload, without r
   await session.bindExtensions({ onError: (error) => errors.push(error), mode: "rpc" });
   const setModel = () => session.setModel(session.modelRuntime.getModel("todo-fixture", "fixture"));
   await setModel();
-  const names = () => session.getActiveToolNames();
+  const names = () => {
+    assert.ok(!session.getAllTools().some(({ name }) => name === "todo"));
+    assert.ok(session.getActiveToolNames().includes("task_update"));
+    assert.ok(session.getCallableToolNames().includes("task_update"));
+  };
   const result = () => session.messages.findLast(({ role }) => role === "toolResult");
   const file = join(agentDir, "factorio-settings.json");
-  assert.ok(names().includes("todo") && !names().includes("task_update"));
+  names();
   await session.prompt("Create one task with the regular Todo tool");
   assert.equal(result().isError, false);
   assert.doesNotMatch(await readFile(manager.getSessionFile(), "utf8"), /pi-tasks:event/);
   await writeFile(file, JSON.stringify({ moshiTodoCompatibility: true }));
   await session.reload();
   await setModel();
-  assert.ok(session.getCallableToolNames().includes("todo") && !session.getCallableToolNames().includes("task_update"));
+  names();
   action = { name: "task_update", arguments: { action: "update", id: 1, status: "in_progress" } };
   await session.prompt("Activate the existing task with Moshi compatibility");
   assert.ok(declared.includes("task_update") && !declared.includes("todo") && declared.includes("questionnaire") && !declared.includes("ask"), JSON.stringify(declared));
@@ -180,6 +184,17 @@ test("saved Moshi setting changes the model tool after real Pi reload, without r
   assert.deepEqual(result().details.readiness, [{ id: 1, state: "in_progress", waitingOn: [] }]);
   await writeFile(file, "{}");
   await session.reload();
-  assert.ok(names().includes("todo") && !names().includes("task_update"));
+  names();
+  await setModel();
+  action = { name: "task_update", arguments: { action: "update", id: 1, status: "deleted" } };
+  await session.prompt("Try the removed status update");
+  assert.ok(result().isError);
+  assert.match(result().content[0].text, /Use action: delete/);
+  action = { name: "task_update", arguments: { action: "delete", id: 1 } };
+  await session.prompt("Delete the task explicitly");
+  assert.equal(result().isError, false);
+  const latest = (await readFile(manager.getSessionFile(), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(latest.findLast(({ customType }) => customType === TODO_ENTRY).data.tasks[0].status, "deleted");
+  assert.equal(latest.filter(({ customType }) => customType === "pi-tasks:event").length, 2, "disabling projection keeps prior snapshots but emits no new one");
   assert.deepEqual(errors, []);
 });

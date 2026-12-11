@@ -5,11 +5,11 @@ description: Track concrete multi-step work with Factorio's todo tool; create, u
 
 # Factorio Todo
 
-Use `todo` for a concrete checklist or multi-step work. Skip it for trivial requests or long-term project plans. Mark the next task `in_progress` **before** starting, keep one foreground task in progress, and mark it `completed` only when finished and verified. A test failure is not completion. Record a blocker as a separate task, and add its ID as a dependency if appropriate.
+Use `task_update` for a concrete checklist or multi-step work. Skip it for trivial requests or long-term project plans. Mark the next task `in_progress` **before** starting, keep one foreground task in progress, and mark it `completed` only when finished and verified. A test failure is not completion. Record a blocker as a separate task, and add its ID as a dependency if appropriate.
 
 ## Tool calls
 
-Use the exposed Todo tool: normally `todo`, or `task_update` if Moshi checklist compatibility is enabled. The schema below is identical. In codemode and when calling through another Pi tool, the callable name is still `todo`.
+Use `task_update` in chat and when calling from another Pi tool. The Moshi checklist setting changes transcript display, not the tool name or schema.
 
 | Action | Arguments beyond `action` |
 | --- | --- |
@@ -30,7 +30,7 @@ Use the exposed Todo tool: normally `todo`, or `task_update` if Moshi checklist 
 
 Use short imperative subjects. On create, optional per-task fields are `description`, `activeForm` (present-continuous label), `owner`, `metadata` (JSON object), and `blockedBy` (existing task IDs). `update` merges metadata by key; `null` removes that key. It changes dependencies additively; do not resend the whole list. Create prerequisites first: a batch cannot refer to sibling IDs that do not exist yet. A bad item rejects the whole batch. Unknown or deleted dependency targets, self-dependencies, and cycles are rejected.
 
-Tasks start `pending`. `pending` and `in_progress` can move between each other or to `completed` or `deleted`; `completed` can move only to `deleted`, and `deleted` cannot change status. Repeating an already satisfied update does not create a new revision. Use `{"action":"list","view":"compact"}` to choose the next task; use `get` or a full list when you need the rest. Finished prerequisites do not block; if a prerequisite was deleted, remove or replace that link explicitly. Call `list` before reusing old IDs: the list belongs to the current Pi session branch, and IDs can be reused after `clear` or on another branch.
+Tasks start `pending`. Use `update` to move between `pending` and `in_progress` or to mark a task `completed`. Use `delete` to remove a task, including a completed one; a deleted task cannot be restored by `update`. Repeating an already satisfied update does not create a new revision. Use `{"action":"list","view":"compact"}` to choose the next task; use `get` or a full list when you need the rest. Finished prerequisites do not block; if a prerequisite was deleted, remove or replace that link explicitly. Call `list` before reusing old IDs: the list belongs to the current Pi session branch, and IDs can be reused after `clear` or on another branch.
 
 In the terminal, `/todos` opens the read-only browser. `F` filters All/Open/Blocked/Completed, `D` toggles deleted tasks, and Enter opens task details and dependencies. By default `Ctrl+Shift+T` collapses the widget; `/factorio-config` → Todo display changes its limit and shortcut after `/reload`. Newly completed rows are visible until the next turn. These display choices never change stored tasks. See the [extension event contract](references/events.md) when implementing another Pi extension that observes Todo.
 

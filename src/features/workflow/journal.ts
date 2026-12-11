@@ -20,6 +20,7 @@ const maxActivities = 256;
 const maxPayloadBytes = 512 * 1024;
 const maxAgentPayloadBytes = 8 * 1024 * 1024;
 const runIdPattern = /^[a-f0-9-]{36}$/;
+const extensionDigestPattern = /^[a-f0-9]{64}$/;
 type Session = Pick<ExtensionContext, "sessionManager"> & Partial<Pick<ExtensionContext, "cwd">>;
 type Base = { session: string; id: string; at: number; workspace?: true };
 type ReplayTarget = { readonly agentKey: string; readonly phase?: never } | { readonly phase: string; readonly agentKey?: never };
@@ -30,7 +31,7 @@ const validReplayPhase = (phase: unknown): phase is string => typeof phase === "
   && !/[\x00-\x1f\x7f-\x9f\p{Cf}\u2028\u2029]/u.test(phase);
 type InlineSnapshot = { readonly source: string; readonly argsJson?: string; readonly cwd: string };
 type Data =
-  | { kind: "start"; name: string; sourceHash: string; argsHash: string; replayable: boolean; agentReplay?: true; state?: true; replayOf?: WorkflowRunLink; inline?: InlineSnapshot }
+  | { kind: "start"; name: string; sourceHash: string; argsHash: string; replayable: boolean; agentReplay?: true; state?: true; replayOf?: WorkflowRunLink; inline?: InlineSnapshot; extensionDigest?: string }
   | { kind: "resume" }
   | { kind: "stop" }
   | { kind: "agent"; record: AgentRecord }
@@ -83,7 +84,9 @@ function projectRuns(records: Iterable<unknown>, session?: string, runId?: strin
     if ((session !== undefined && data.session !== session) || (runId !== undefined && data.id !== runId)
       || typeof data.id !== "string" || !runIdPattern.test(data.id)) continue;
     if (data.kind === "start" && !runs.has(data.id)) {
-      runs.set(data.id, { start: data, activities: new Map(), settled: new Map(), subagentAttempts: new Map(), uncertainSubagents: new Set(), agents: [], invalid: data.replayOf !== undefined && !isEditedLink(data.replayOf) && !isReplayLink(data.replayOf) });
+      const invalid = (data.replayOf !== undefined && !isEditedLink(data.replayOf) && !isReplayLink(data.replayOf))
+        || (data.extensionDigest !== undefined && (data.replayable !== true || typeof data.extensionDigest !== "string" || !extensionDigestPattern.test(data.extensionDigest)));
+      runs.set(data.id, { start: data, activities: new Map(), settled: new Map(), subagentAttempts: new Map(), uncertainSubagents: new Set(), agents: [], invalid });
       continue;
     }
     const run = runs.get(data.id);
@@ -340,7 +343,8 @@ function inspectEditedSource(ctx: Session, runId: string, cwd: string, maxSource
   }
   if (pending) throw new Error("An original agent outcome is unknown. Edited rerun refused.");
   const checkpoints = [...agents].map(([key, { fingerprint, payload }]) => Object.freeze({ key, fingerprint, payload: payload! }));
-  return Object.freeze({ runId, snapshot: Object.freeze(snapshot), checkpoints: Object.freeze(checkpoints), sessionId: ctx.sessionManager.getSessionId() });
+  return Object.freeze({ runId, snapshot: Object.freeze(snapshot), checkpoints: Object.freeze(checkpoints), sessionId: ctx.sessionManager.getSessionId(),
+    extensionDigest: run.start.extensionDigest });
 }
 
 export function preflightEditedRerun(ctx: Session, runId: string, cwd: string, maxSourceBytes: number) {
@@ -367,7 +371,7 @@ export function openEditedJournal(pi: Pick<ExtensionAPI, "appendEntry">, ctx: Se
     if (inline.argsJson !== current.snapshot.argsJson || (base.leafId && !manager.getBranch().some(({ id }) => id === base.leafId))
       || JSON.stringify({ ...current, leafId: base.leafId }) !== JSON.stringify(base)) throw new Error("The original run or session branch changed after edited rerun review.");
     return createJournal(pi, ctx, manager, name, hash(inline.source), hash(inline.argsJson === undefined ? "" : json(JSON.parse(inline.argsJson))),
-      true, undefined, release, false, { runId: base.runId, edited: true }, [], inline);
+      true, undefined, release, false, { runId: base.runId, edited: true }, [], inline, false, current.extensionDigest);
   } catch (error) { release(); throw error; }
 }
 
@@ -396,7 +400,7 @@ function inspectParallelSource(ctx: Session, runId: string, cwd: string, maxSour
     throw new Error("No confirmed failed agent group to relaunch.");
   }
   return Object.freeze({ runId, sessionId: ctx.sessionManager.getSessionId(), snapshot: Object.freeze(snapshot),
-    plan: Object.freeze({ checkpoints: Object.freeze(checkpoints), failedGroup }) });
+    extensionDigest: run.start.extensionDigest, plan: Object.freeze({ checkpoints: Object.freeze(checkpoints), failedGroup }) });
 }
 
 export function preflightParallelRelaunch(ctx: Session, runId: string, cwd: string, maxSourceBytes: number) {
@@ -424,31 +428,36 @@ export function openParallelJournal(pi: Pick<ExtensionAPI, "appendEntry">, ctx: 
       || (base.leafId && !manager.getBranch().some(({ id }) => id === base.leafId))
       || JSON.stringify({ ...current, leafId: base.leafId }) !== JSON.stringify(base)) throw new Error("The original run or session branch changed after relaunch review.");
     return createJournal(pi, ctx, manager, name, hash(inline.source), hash(inline.argsJson === undefined ? "" : json(JSON.parse(inline.argsJson))),
-      true, undefined, release, false, { runId: base.runId, edited: true, parallel: true }, [], inline);
+      true, undefined, release, false, { runId: base.runId, edited: true, parallel: true }, [], inline, false, current.extensionDigest);
   } catch (error) { release(); throw error; }
 }
 
 /** Check recovery without appending a journal record. Approval never substitutes for the locked recheck. */
-export function preflightWorkflowResume(ctx: Session, name: string, source: string, args: unknown, replayable: boolean, resumeId: string, agentReplay: boolean, inline?: InlineSnapshot): readonly string[] {
+function resumeSnapshot({ interrupted, previous }: ReturnType<typeof inspectResume>) {
+  return Object.freeze({ interrupted: Object.freeze(interrupted), extensionDigest: previous.start.extensionDigest });
+}
+
+export function preflightWorkflowResume(ctx: Session, name: string, source: string, args: unknown, replayable: boolean, resumeId: string, agentReplay: boolean, inline?: InlineSnapshot) {
   const file = ctx.sessionManager?.getSessionFile();
   if (!file) throw new Error("Workflow recovery requires a saved Pi session.");
   const release = claimJournal(file);
-  try { return Object.freeze(inspectResume(ctx, file, name, hash(source), hash(args === undefined ? "" : json(args)), replayable, resumeId, agentReplay, inline).interrupted); }
+  try { return resumeSnapshot(inspectResume(ctx, file, name, hash(source), hash(args === undefined ? "" : json(args)), replayable, resumeId, agentReplay, inline)); }
   finally { release(); }
 }
 
-export async function preflightStateResume(ctx: Session, name: string, source: string, args: unknown, id: string, inline: InlineSnapshot | undefined, signal: AbortSignal): Promise<readonly string[]> {
+export async function preflightStateResume(ctx: Session, name: string, source: string, args: unknown, id: string, inline: InlineSnapshot | undefined, signal: AbortSignal) {
   const manager = ctx.sessionManager;
   const file = manager?.getSessionFile();
   if (!file) throw new Error("Workflow state requires a saved Pi session.");
   const release = claimJournal(file);
   try {
-    const { previous, interrupted } = inspectResume(ctx, file, name, hash(source), hash(args === undefined ? "" : json(args)), true, id, false, inline, true);
+    const recovery = inspectResume(ctx, file, name, hash(source), hash(args === undefined ? "" : json(args)), true, id, false, inline, true);
+    const { previous } = recovery;
     const store = await openWorkflowState(file, manager.getSessionId(), id, false,
       previous.start.workspace && ctx.cwd ? workflowRunDirectory(ctx.cwd, id, false) : undefined);
     try { await verifyStateCheckpoints(previous, store, signal); }
     finally { await store.close(); }
-    return Object.freeze(interrupted);
+    return resumeSnapshot(recovery);
   } finally { release(); }
 }
 
@@ -466,7 +475,7 @@ async function verifyStateCheckpoints(previous: RecordedRun, state: WorkflowStat
 /** Keep journal entries in the current Pi branch, never in the model's context. */
 export function openJournal(
   pi: Pick<ExtensionAPI, "appendEntry">, ctx: Session, name: string, source: string, args: unknown, replayable: boolean, resumeId?: string, agentReplay = false,
-  expectedInterrupted: readonly string[] = [], inline?: InlineSnapshot, state = false,
+  expectedInterrupted: readonly string[] = [], inline?: InlineSnapshot, state = false, extensionDigest?: string,
 ): JournalRun | undefined {
   const manager = ctx.sessionManager;
   if (!manager?.getSessionId || typeof pi.appendEntry !== "function") {
@@ -476,7 +485,7 @@ export function openJournal(
   const sessionFile = manager.getSessionFile?.();
   if ((replayable || resumeId) && !sessionFile) throw new Error("Recoverable workflows require a saved Pi session.");
   const release = (replayable || resumeId) && sessionFile ? claimJournal(sessionFile) : () => {};
-  try { return createJournal(pi, ctx, manager, name, hash(source), hash(args === undefined ? "" : json(args)), replayable, resumeId, release, agentReplay, undefined, expectedInterrupted, inline, state); }
+  try { return createJournal(pi, ctx, manager, name, hash(source), hash(args === undefined ? "" : json(args)), replayable, resumeId, release, agentReplay, undefined, expectedInterrupted, inline, state, extensionDigest); }
   catch (error) { release(); throw error; }
 }
 
@@ -510,7 +519,7 @@ function inspectReplaySource(ctx: Session, runId: string) {
     throw new Error("A linked replay has an unknown outcome. Check its effects before any further replay.");
   }
   return { previous, agents, identity: { sessionId: manager.getSessionId(), leafId: manager.getLeafId(), runId,
-    name: start.name, sourceHash: start.sourceHash, argsHash: start.argsHash } };
+    name: start.name, sourceHash: start.sourceHash, argsHash: start.argsHash, extensionDigest: start.extensionDigest } };
 }
 
 function readReplayInput(input: string, key: string): { phase?: string; sequence: number } {
@@ -591,7 +600,7 @@ export function openAgentReplayJournal(pi: Pick<ExtensionAPI, "appendEntry">, ct
     // A whole-phase plan can exceed the per-record JSON limit; compare the bounded in-memory snapshot.
     if (JSON.stringify(current) !== JSON.stringify(plan)) throw new Error("The session changed after replay review.");
     const replayOf: ReplayLink = "key" in plan ? { runId: plan.runId, agentKey: plan.key } : { runId: plan.runId, phase: plan.phase };
-    return createJournal(pi, ctx, manager, plan.name, plan.sourceHash, plan.argsHash, true, undefined, release, false, replayOf);
+    return createJournal(pi, ctx, manager, plan.name, plan.sourceHash, plan.argsHash, true, undefined, release, false, replayOf, [], undefined, false, current.extensionDigest);
   } catch (error) { release(); throw error; }
 }
 
@@ -663,7 +672,7 @@ function inspectResume(ctx: Session, file: string, name: string, sourceHash: str
 function createJournal(
   pi: Pick<ExtensionAPI, "appendEntry">, ctx: Session, manager: Session["sessionManager"], name: string, sourceHash: string,
   argsHash: string, replayable: boolean, resumeId: string | undefined, release: () => void, agentReplay: boolean, replayOf?: WorkflowRunLink,
-  expectedInterrupted: readonly string[] = [], inline?: InlineSnapshot, stateEnabled = false,
+  expectedInterrupted: readonly string[] = [], inline?: InlineSnapshot, stateEnabled = false, extensionDigest?: string,
 ): JournalRun {
   const id = resumeId ?? randomUUID();
   const workspaceBacked = !resumeId || readRuns(ctx).get(resumeId)?.start.workspace;
@@ -672,7 +681,7 @@ function createJournal(
   const unlockWorkspace = directory && replayable ? claimJournal(join(directory, "journal.jsonl")) : undefined;
   const releaseAll = () => { try { unlockWorkspace?.(); } finally { release(); } };
   try {
-    return buildJournal(pi, ctx, manager, id, directory, name, sourceHash, argsHash, replayable, resumeId, releaseAll, agentReplay, replayOf, expectedInterrupted, inline, stateEnabled);
+    return buildJournal(pi, ctx, manager, id, directory, name, sourceHash, argsHash, replayable, resumeId, releaseAll, agentReplay, replayOf, expectedInterrupted, inline, stateEnabled, extensionDigest);
   } catch (error) {
     unlockWorkspace?.();
     throw error;
@@ -682,7 +691,7 @@ function createJournal(
 function buildJournal(
   pi: Pick<ExtensionAPI, "appendEntry">, ctx: Session, manager: Session["sessionManager"], id: string, directory: string | undefined,
   name: string, sourceHash: string, argsHash: string, replayable: boolean, resumeId: string | undefined, release: () => void,
-  agentReplay: boolean, replayOf: WorkflowRunLink | undefined, expectedInterrupted: readonly string[], inline: InlineSnapshot | undefined, stateEnabled: boolean,
+  agentReplay: boolean, replayOf: WorkflowRunLink | undefined, expectedInterrupted: readonly string[], inline: InlineSnapshot | undefined, stateEnabled: boolean, extensionDigest: string | undefined,
 ): JournalRun {
   const sessionId = manager.getSessionId();
   const sessionFile = manager.getSessionFile?.();
@@ -691,6 +700,7 @@ function buildJournal(
     throw new Error("The interrupted agents changed during resume preflight.");
   }
   const previous = recovery?.previous;
+  if (previous && previous.start.extensionDigest !== extensionDigest) throw new Error("Pi’s personal extension selection changed during resume preflight.");
   const recordedAgents = recovery?.recordedAgents ?? [];
   let agentPayloadBytes = recovery?.agentPayloadBytes ?? 0;
   let childDirectory = directory;
@@ -704,7 +714,9 @@ function buildJournal(
       try { fsyncSync(fd); } finally { closeSync(fd); }
     }
   };
-  append(previous ? { kind: "resume" } : { kind: "start", name, sourceHash, argsHash, replayable, ...(agentReplay && { agentReplay: true }), ...(replayOf && { replayOf }), ...(inline && { inline }), ...(stateEnabled && { state: true }), ...(directory && { workspace: true }) } as Data);
+  append(previous ? { kind: "resume" } : { kind: "start", name, sourceHash, argsHash, replayable,
+    ...(extensionDigest !== undefined && { extensionDigest }), ...(agentReplay && { agentReplay: true }), ...(replayOf && { replayOf }),
+    ...(inline && { inline }), ...(stateEnabled && { state: true }), ...(directory && { workspace: true }) });
   let state: WorkflowState | undefined;
   let openingState: Promise<WorkflowState> | undefined;
   let lastFailure: { error: unknown; location: string } | undefined;

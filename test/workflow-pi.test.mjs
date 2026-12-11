@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -14,10 +14,18 @@ import { createRunner } from "../src/features/subagents/runner.ts";
 import { registerWorkflows } from "../src/features/workflow/index.ts";
 import { listWorkflowRuns, openJournal } from "../src/features/workflow/journal.ts";
 import { createPiToolDispatcher, PiToolActivityError } from "../src/features/workflow/pi-tools.ts";
-import { compileWorkflow } from "../src/features/workflow/script.ts";
+import { runWorkflow } from "../src/features/workflow/engine.ts";
 import activate from "../src/index.ts";
 
 const workspaceJournalPath = (cwd, id) => join(cwd, ".pi", "extensions", "pi-factorio", "runs", "workflows", id, "journal.jsonl");
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+let testAgentDir;
+before(async () => { process.env.PI_CODING_AGENT_DIR = testAgentDir = await mkdtemp(join(tmpdir(), "factorio-workflow-config-")); });
+after(async () => {
+  if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+  if (testAgentDir) await rm(testAgentDir, { recursive: true, force: true });
+});
 
 // These tests manufacture the durable prefix that a stopped process would leave.
 // Stage both copies; a Pi transcript rollback alone must never authorize replay.
@@ -30,8 +38,9 @@ async function stageWorkspaceCheckpoint(cwd, id, callerFile) {
   await writeFile(workspaceJournalPath(cwd, id), `${rows.join("\n")}\n`);
 }
 
-const workflow = compileWorkflow(`export const meta = { name: "fixture", description: "Exercise Pi tools" };
-return await activity(args.tool, args.input);`);
+const workflow = {
+  run: ({ tool, input }, { dispatch, signal }) => runWorkflow((_args, { activity }) => activity(tool, input), {}, { dispatch, signal }),
+};
 
 const noDialogs = {
   setWidget() {},
@@ -100,16 +109,16 @@ test("Pi shows delegation and workflow guidance for active tools only", async (t
   const { session, errors } = await startSession(t, (pi) => {
     registerSubagents(pi);
     registerWorkflows(pi);
-  }, { tools: ["read", "list_agents", "subagent_run", "workflow_run", "workflow_validate"] });
-  assert.match(session.systemPrompt, /Use subagent_run when a focused handoff would save time or improve the result/);
+  }, { tools: ["read", "list_agents", "subagent", "workflow_run", "workflow_validate"] });
+  assert.match(session.systemPrompt, /Delegate one focused job or a parallel batch to configured subagents/);
   assert.match(session.systemPrompt, /Use workflow_run when a script helps coordinate work or combine results/);
 
   session.setActiveToolsByName(["read", "workflow_run", "workflow_validate"]);
-  assert.doesNotMatch(session.systemPrompt, /Use subagent_run when/);
+  assert.doesNotMatch(session.systemPrompt, /Delegate one focused job or a parallel batch to configured subagents/);
   assert.match(session.systemPrompt, /Use workflow_run when/);
 
-  session.setActiveToolsByName(["read", "list_agents", "subagent_run"]);
-  assert.match(session.systemPrompt, /Use subagent_run when/);
+  session.setActiveToolsByName(["read", "list_agents", "subagent"]);
+  assert.match(session.systemPrompt, /Delegate one focused job or a parallel batch to configured subagents/);
   assert.doesNotMatch(session.systemPrompt, /Use workflow_run when/);
   assert.deepEqual(errors, []);
 });
@@ -132,9 +141,9 @@ test("the saved launcher needs no approval and uses the nested tool policy", { t
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "review.js"), `export const meta = { name: "review", description: "Read a fixture", phases: ["Read", "Check", "Unused"] };
 phase("Read");
-const result = await activity("read", { path: args.path });
+const result = await tools.read({ path: args.path });
 phase("Check");
-try { await activity("read", { path: "blocked.txt" }); } catch (error) { return result.content[0].text + error.message; }
+try { await tools.read({ path: "blocked.txt" }); } catch (error) { return result.content[0].text + error.message; }
 throw new Error("Expected a policy block");`);
     },
     uiContext: noDialogs,
@@ -162,8 +171,8 @@ test("an inline workflow honors real Pi nested policy without source review", { 
   const seen = [];
   const source = `export const meta = { name: "inline", description: "Read fixture", isolated: true, tools: ["read"], phases: ["Read"] };
 phase("Read");
-const result = await activity("read", { path: args.path });
-try { await activity("read", { path: "blocked.txt" }); } catch (error) {
+const result = await tools.read({ path: args.path });
+try { await tools.read({ path: "blocked.txt" }); } catch (error) {
   return result.content[0].text + error.message + ":" + typeof process;
 }
 throw new Error("Expected the policy to block the read");`;
@@ -193,8 +202,8 @@ throw new Error("Expected the policy to block the read");`;
 
 test("a reopened Pi session resumes a checkpoint without repeating Bash side effects", { timeout: 10_000 }, async (t) => {
   const source = `export const meta = { name: "recover", description: "Recover a check", recoverable: true, tools: ["bash"] };
-const first = await activity("bash", { command: "printf FIRST" });
-const second = await activity("bash", { command: "printf SECOND" });
+const first = await tools.bash({ command: "printf FIRST" });
+const second = await tools.bash({ command: "printf SECOND" });
 return first.content[0].text + " / " + second.content[0].text;`;
   const call = { name: "workflow_resume", arguments: { name: "recover" } };
   const dispatched = [];
@@ -236,8 +245,8 @@ return first.content[0].text + " / " + second.content[0].text;`;
 
 test("a recoverable inline draft resumes by ID in a reopened Pi session", { timeout: 15_000 }, async (t) => {
   const source = `export const meta = { name: "inline-recovery", description: "Two reads", isolated: true, recoverable: true, tools: ["read"] };
-const first = await activity("read", { path: args.first });
-const second = await activity("read", { path: args.second });
+const first = await tools.read({ path: args.first });
+const second = await tools.read({ path: args.second });
 return first.content[0].text.trim() + " / " + second.content[0].text.trim();`;
   const args = { first: "before.txt", second: "fixture.txt" };
   const directory = await mkdtemp(join(tmpdir(), "factorio-inline-recovery-"));
@@ -308,10 +317,10 @@ return first.content[0].text.trim() + " / " + second.content[0].text.trim();`;
 
 test("workflow state resumes historical reads without prompts", { timeout: 20_000 }, async (t) => {
   const source = `export const meta = { name: "state", description: "Run state", recoverable: true, tools: ["workflow_state", "read"] };
-const original = await state.set("step", "OLD VALUE", { expectedRevision: null });
-const historical = await state.get("step");
-const latest = await activity("workflow_state", { op: "set", key: "step", value: "NEW VALUE" });
-await activity("read", { path: "fixture.txt" });
+const original = await tools.workflow_state({ op: "set", key: "step", value: "OLD VALUE", expectedRevision: null });
+const historical = await tools.workflow_state({ op: "get", key: "step" });
+const latest = await tools.workflow_state({ op: "set", key: "step", value: "NEW VALUE" });
+await tools.read({ path: "fixture.txt" });
 return [original.revision, historical.value, latest.revision];`;
   const directory = await mkdtemp(join(tmpdir(), "factorio-state-pi-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -371,12 +380,13 @@ return [original.revision, historical.value, latest.revision];`;
 });
 
 test("isolated scripts and two real Pi children share only their explicitly granted run state", { timeout: 25_000 }, async (t) => {
-  const source = `export const meta = { name: "shared", description: "Share private progress", isolated: true, recoverable: true, tools: ["workflow_state", "agent"] };
-const clean = !(await state.get("ready")).found;
-await state.set("ready", "from script");
-const run = (key, grant) => activity("agent", { key, agent: "state-worker", task: key, state: grant });
-const agents = await Promise.all([run("alpha", true), run("beta", true), run("ungranted", false)]);
-return { clean, agents: agents.map(x => x.value), keys: (await state.list()).keys.map(x => x.key) };`;
+  const source = `export const meta = { name: "shared", description: "Share private progress", isolated: true, recoverable: true, tools: ["workflow_state", "subagent"] };
+const clean = !(await tools.workflow_state({ op: "get", key: "ready" })).found;
+await tools.workflow_state({ op: "set", key: "ready", value: "from script" });
+const tasks = ["alpha", "beta", "ungranted"].map((key) => ({ key, agent: "state-worker", task: key, state: key !== "ungranted" }));
+const agents = await tools.subagent({ tasks });
+const state = await tools.workflow_state({ op: "list" });
+return { clean, agents: agents.map(x => x.value), keys: state.keys.map(x => x.key) };`;
   let fixtureError;
   const arrivals = new Map();
   let both = Promise.withResolvers();
@@ -482,19 +492,143 @@ return { clean, agents: agents.map(x => x.value), keys: (await state.list()).key
   assert.deepEqual(interrupted.errors, []);
 });
 
+test("real Pi recoverable children use a late personal tool and refuse extension drift before resume and replay", { timeout: 25_000 }, async (t) => {
+  const calls = [];
+  let fixtureError;
+  const server = createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/v1/chat/completions") { res.writeHead(404).end(); return; }
+    try {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const { messages, tools = [] } = JSON.parse(body);
+      const text = (content) => typeof content === "string" ? content : content.map(({ text }) => text).join("\n");
+      const task = text(messages.find(({ role }) => role === "user").content);
+      const last = messages.at(-1);
+      assert.deepEqual(tools.map(({ function: tool }) => tool.name), ["late_fixture"]);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const emit = (delta, finish_reason) => res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      if (last.role !== "tool") {
+        calls.push(task);
+        emit({ role: "assistant", tool_calls: [{ index: 0, id: "late_call", type: "function", function: { name: "late_fixture", arguments: "{}" } }] }, null);
+        emit({}, "tool_calls");
+      } else {
+        assert.equal(text(last.content), "LATE PERSONAL TOOL RAN");
+        emit({ role: "assistant", content: `Finished ${task}` }, "stop");
+      }
+      res.end("data: [DONE]\n\n");
+    } catch (error) { fixtureError ??= error; res.destroy(); }
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const oldNoProxy = process.env.NO_PROXY;
+  process.env.NO_PROXY = "127.0.0.1";
+  t.after(() => {
+    server.closeAllConnections(); server.close();
+    process.env.PI_CODING_AGENT_DIR = testAgentDir;
+    if (oldNoProxy === undefined) delete process.env.NO_PROXY; else process.env.NO_PROXY = oldNoProxy;
+  });
+  const extension = `export default (pi) => {
+    pi.on("session_start", () => { setTimeout(() => pi.registerTool({
+      name: "late_fixture", label: "Late fixture", description: "Return a fixture value",
+      parameters: { type: "object", properties: {} },
+      async execute() { return { content: [{ type: "text", text: "LATE PERSONAL TOOL RAN" }], details: {} }; },
+    }), 150); });
+  };`;
+  const tools = ["workflow_run", "workflow_resume", "workflow_replay"];
+  const call = { name: "workflow_run", arguments: { name: "extensions" } };
+  let manager, entry;
+  const initial = await startSession(t, registerWorkflows, {
+    call, tools, uiContext: noDialogs, createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
+    async prepare(cwd) {
+      const config = process.env.PI_CODING_AGENT_DIR = join(cwd, "config");
+      const extensionDir = join(config, "extensions");
+      const root = join(cwd, ".pi", "extensions", "pi-factorio");
+      await Promise.all([extensionDir, join(root, "agents"), join(root, "workflows")].map((dir) => mkdir(dir, { recursive: true })));
+      entry = join(extensionDir, "late.ts");
+      await writeFile(entry, extension);
+      await writeFile(join(config, "models.json"), JSON.stringify({ providers: { extensionfixture: {
+        baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "fixture-only", models: [{ id: "fixture" }],
+      } } }));
+      await writeFile(join(root, "agents", "worker.md"), "---\nname: worker\ndescription: Test late tool\nmodel: extensionfixture/fixture\ntools: [late_fixture]\n---\nUse the granted tool.\n");
+      await writeFile(join(root, "workflows", "extensions.js"), `export const meta = {name: "extensions", description: "Pinned personal extension", recoverable: true, agentReplay: true, tools: ["subagent"]};
+const jobs = [];
+for (const key of ["first", "later"]) {
+  const [result] = await tools.subagent({tasks: [{key, agent: "worker", task: key}]});
+  if (result.status !== "completed") throw new Error(result.message);
+  jobs.push(result.value);
+}
+return jobs;`);
+    },
+  });
+  const last = (session) => session.messages.filter(({ role }) => role === "toolResult").at(-1);
+  await initial.session.prompt("Run with a normally discovered personal extension.");
+  if (fixtureError) throw fixtureError;
+  const result = last(initial.session);
+  assert.equal(result.details.status, "completed", result.content[0].text);
+  assert.deepEqual(calls, ["first", "later"]);
+  const runId = result.details.runId;
+  const file = manager.getSessionFile();
+  const journal = (await readFile(file, "utf8")).trimEnd().split("\n");
+  const records = journal.map(JSON.parse);
+  assert.match(records.find(({ customType, data }) => customType === "factorio.workflow.v1" && data.id === runId && data.kind === "start").data.extensionDigest, /^[a-f0-9]{64}$/);
+  const later = records.findIndex(({ customType, data }) => customType === "factorio.workflow.v1" && data.id === runId && data.kind === "agent"
+    && data.record.key === "later" && data.record.kind === "start");
+  assert.ok(later > 0);
+  initial.session.dispose();
+  await writeFile(file, `${journal.slice(0, later).join("\n")}\n`);
+  await stageWorkspaceCheckpoint(manager.getCwd(), runId, file);
+
+  call.name = "workflow_resume";
+  call.arguments = { runId, name: "extensions" };
+  const resumed = await startSession(t, registerWorkflows, {
+    directory: manager.getCwd(), call, tools, uiContext: noDialogs, createSessionManager: () => SessionManager.open(file),
+  });
+  const workspaceFile = workspaceJournalPath(manager.getCwd(), runId);
+  const beforeResume = await readFile(workspaceFile, "utf8");
+  const added = join(process.env.PI_CODING_AGENT_DIR, "extensions", "added.ts");
+  // A newly discovered entry must block the whole resume, not just change a later agent's fingerprint.
+  await writeFile(entry, `${extension}\n// updated`);
+  await resumed.session.prompt("Refuse to resume with a changed extension entry.");
+  assert.match(last(resumed.session).content[0].text, /personal extension selection changed/);
+  await writeFile(entry, extension);
+  await writeFile(added, "export default () => {};\n");
+  await resumed.session.prompt("Refuse to resume with a newly discovered extension entry.");
+  assert.match(last(resumed.session).content[0].text, /personal extension selection changed/);
+  assert.equal(await readFile(workspaceFile, "utf8"), beforeResume, "refusals do not write a resume record");
+  assert.deepEqual(calls, ["first", "later"]);
+
+  await rm(added);
+  await resumed.session.prompt("Resume once the original extension selection is restored.");
+  if (fixtureError) throw fixtureError;
+  assert.equal(last(resumed.session).details.status, "completed", last(resumed.session).content[0].text);
+  assert.deepEqual(calls, ["first", "later", "later"], "only the previously unrecorded child launches");
+
+  call.name = "workflow_replay";
+  call.arguments = { runId, key: "first" };
+  await rm(entry);
+  await resumed.session.prompt("Refuse selective replay with a missing entry.");
+  assert.match(last(resumed.session).content[0].text, /personal extension selection changed/);
+  assert.deepEqual(calls, ["first", "later", "later"]);
+  await writeFile(entry, extension);
+  await resumed.session.prompt("Replay only the selected child with the restored extension.");
+  if (fixtureError) throw fixtureError;
+  assert.equal(last(resumed.session).details.status, "completed", last(resumed.session).content[0].text);
+  assert.deepEqual(calls, ["first", "later", "later", "first"]);
+  assert.deepEqual([...initial.errors, ...resumed.errors], []);
+});
+
 test("parallel inline relaunch reuses successful siblings without a prompt", { timeout: 20_000 }, async (t) => {
-  const source = `export const meta = {name: "group-check", description: "Parallel check", isolated: true, recoverable: true, parallelRelaunch: true, tools: ["agent"]};
+  const source = `export const meta = {name: "group-check", description: "Parallel check", isolated: true, recoverable: true, parallelRelaunch: true, tools: ["subagent"]};
 const job = (key, task = key) => ({key, agent: "worker", task});
-const [prefix] = await activity("agent_group", [job("prefix")]);
-const group = await activity("agent_group", [job("alpha"), job("beta"), job("gamma")]);
-const [report] = await activity("agent_group", [job("report", prefix.value + " " + group.map(x => x.value).join(" "))]);
+const [prefix] = await tools.subagent({ tasks: [job("prefix")] });
+const group = await tools.subagent({ tasks: [job("alpha"), job("beta"), job("gamma")] });
+const [report] = await tools.subagent({ tasks: [job("report", prefix.value + " " + group.map(x => x.value).join(" "))] });
 return report.value;`;
   const call = { name: "workflow_run", arguments: { source } };
   const launches = [];
   let manager, interruptedFile;
   let releaseBeta;
   const betaReady = new Promise((resolve) => { releaseBeta = resolve; });
-  const definition = "---\nname: worker\ndescription: Work without tools\ntools: []\n---\nWork on the task.\n";
+  const definition = "---\nname: worker\ndescription: Work without tools\ntools: []\nextensions: []\n---\nWork on the task.\n";
   const agentFile = () => join(manager.getCwd(), ".pi", "extensions", "pi-factorio", "agents", "worker.md");
   const first = await startSession(t, (pi) => registerWorkflows(pi, async ({ task }) => {
     launches.push(task);
@@ -557,7 +691,7 @@ return report.value;`;
   const afterUnknown = launches.length;
 
   call.name = "workflow_run";
-  call.arguments = { source: source.replace(/const \[prefix\][\s\S]+/, 'await Promise.all([activity("agent_group", [job("one")]), activity("agent_group", [job("two")])]);') };
+  call.arguments = { source: source.replace(/const \[prefix\][\s\S]+/, 'await Promise.all([tools.subagent({ tasks: [job("one")] }), tools.subagent({ tasks: [job("two")] })]);') };
   await first.session.prompt("Refuse overlapping groups before launching any child.");
   assert.match(latest().content[0].text, /Await each agent group/);
   assert.equal(launches.length, afterUnknown);
@@ -581,10 +715,10 @@ return report.value;`;
 });
 
 test("edited inline reruns reuse only the ordered prefix and journal the linked run without prompting for approval", { timeout: 20_000 }, async (t) => {
-  const source = `export const meta = {name: "review", description: "Sequential review", isolated: true, recoverable: true, tools: ["agent"]};
-const gather = await activity("agent", {key: "gather", agent: "worker", task: args.topic});
-const review = await activity("agent", {key: "review", agent: "worker", task: "REVIEW v1 " + gather.value});
-const report = await activity("agent", {key: "report", agent: "worker", task: "REPORT"});
+  const source = `export const meta = {name: "review", description: "Sequential review", isolated: true, recoverable: true, tools: ["subagent"]};
+const [gather] = await tools.subagent({ tasks: [{ key: "gather", agent: "worker", task: args.topic }] });
+const [review] = await tools.subagent({ tasks: [{ key: "review", agent: "worker", task: "REVIEW v1 " + gather.value }] });
+const [report] = await tools.subagent({ tasks: [{ key: "report", agent: "worker", task: "REPORT" }] });
 return [gather.value, review.status, report.value];`;
   const edited = source.replace("REVIEW v1", "REVIEW v2");
   const call = { name: "workflow_run", arguments: { source, args: { topic: "GATHER" } } };
@@ -604,7 +738,7 @@ return [gather.value, review.status, report.value];`;
     call, tools: ["workflow_run", "workflow_edit_rerun"], createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
     async prepare(cwd) {
       await mkdir(join(cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
-      await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "agents", "worker.md"), "---\nname: worker\ndescription: Work without tools\ntools: []\n---\nWork on the task.\n");
+      await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "agents", "worker.md"), "---\nname: worker\ndescription: Work without tools\ntools: []\nextensions: []\n---\nWork on the task.\n");
       await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "agents", "tool-worker.md"), "---\nname: tool-worker\ndescription: Work with tools\ntools: [read]\n---\nWork on the task.\n");
     },
     uiContext: { ...noDialogs,
@@ -621,8 +755,8 @@ return [gather.value, review.status, report.value];`;
   await first.session.prompt("Try a replacement that grants the review tools.");
   assert.match(latest().content[0].text, /review has tool grants/);
 
-  call.arguments = { runId: original, source: edited.replace('await activity("agent", {key: "gather", agent: "worker", task: args.topic})',
-    'Promise.all([activity("agent", {key: "gather", agent: "worker", task: args.topic}), activity("agent", {key: "extra", agent: "worker", task: "EXTRA"})])') };
+  call.arguments = { runId: original, source: edited.replace('const [gather] = await tools.subagent({ tasks: [{ key: "gather", agent: "worker", task: args.topic }] });',
+    'const [[gather], [extra]] = await Promise.all([tools.subagent({ tasks: [{ key: "gather", agent: "worker", task: args.topic }] }), tools.subagent({ tasks: [{ key: "extra", agent: "worker", task: "EXTRA" }] })]);') };
   await first.session.prompt("Try adding a parallel branch.");
   assert.match(latest().content[0].text, /must await each agent/);
   assert.equal(launches.length, 3);
@@ -668,8 +802,8 @@ test("a declared Bash activity runs through the real Pi Bash tool and its policy
       const dir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "shell.js"), `export const meta = { name: "shell", description: "Exercise Pi Bash", tools: ["bash"] };
-const result = await activity("bash", { command: "printf CHECK_OK", timeout: 2 });
-try { await activity("bash", { command: "printf BLOCKED" }); } catch (e) { return result.content[0].text + " / " + e.message; }
+const result = await tools.bash({ command: "printf CHECK_OK", timeout: 2 });
+try { await tools.bash({ command: "printf BLOCKED" }); } catch (e) { return result.content[0].text + " / " + e.message; }
 throw new Error("Expected Bash policy to block");`);
     },
     uiContext: { setWidget() {}, async select(title) {
@@ -684,68 +818,56 @@ throw new Error("Expected Bash policy to block");`);
   assert.deepEqual(errors, []);
 });
 
-test("a saved workflow passes Bash output to attached standalone delegation through Pi", { timeout: 10_000 }, async (t) => {
+test("a saved workflow applies Bash policy and records a managed subagent", { timeout: 10_000 }, async (t) => {
   const seen = [];
   const launched = [];
-  const shown = Promise.withResolvers();
+  let manager;
   const { session, errors } = await startSession(t, (pi) => {
-    registerSubagents(pi, async ({ task, onProgress }) => {
+    registerWorkflows(pi, async ({ task }) => {
       launched.push(task);
-      onProgress({ kind: "provider" });
-      await shown.promise;
       return { status: "completed", text: `REVIEWED: ${task}` };
     });
-    registerWorkflows(pi);
-    pi.on("tool_call", (event) => {
-      if (event.toolName !== "subagent") return;
-      seen.push([event.parentToolCallId, event.input.attachedOnly]);
-      if (event.input.task === "blocked") return { block: true, reason: "Delegation policy refused" };
+    pi.on("tool_call", ({ toolName, input, parentToolCallId }) => {
+      if (toolName !== "bash") return;
+      seen.push([parentToolCallId, input.command]);
+      if (input.command === "printf BLOCKED") return { block: true, reason: "Bash policy refused" };
     });
   }, {
     call: { name: "workflow_run", arguments: { name: "review" } },
-    tools: ["workflow_run", "bash", "subagent"],
+    tools: ["workflow_run", "bash"],
+    createSessionManager: (cwd) => manager = SessionManager.create(cwd, cwd),
     async prepare(cwd) {
-      await mkdir(join(cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
-      await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "agents", "wf-reviewer.md"), "---\nname: wf-reviewer\ndescription: Workflow fixture\n---\nReview check results.\n");
-      const workflowDir = join(cwd, ".pi", "extensions", "pi-factorio", "workflows");
+      const root = join(cwd, ".pi", "extensions", "pi-factorio");
+      await mkdir(join(root, "agents"), { recursive: true });
+      await writeFile(join(root, "agents", "wf-reviewer.md"), "---\nname: wf-reviewer\ndescription: Workflow fixture\n---\nReview check results.\n");
+      const workflowDir = join(root, "workflows");
       await mkdir(workflowDir, { recursive: true });
       await writeFile(join(workflowDir, "review.js"), `export const meta = { name: "review", description: "Review a check", tools: ["bash", "subagent"] };
-const check = await activity("bash", { command: "printf CHECK_OK" });
-const child = { agent: "wf-reviewer", task: check.content[0].text, attachedOnly: false };
-let failures = [];
-for (const overrides of [{ timeoutMs: 25 }, { task: "blocked" }]) {
-  try { await activity("subagent", { ...child, ...overrides }); } catch (error) { failures.push(error.message); }
-}
-const review = await activity("subagent", child);
-return [review.content[0].text, ...failures].join("\\n");`);
+const check = await tools.bash({ command: "printf CHECK_OK" });
+let failure = "";
+try { await tools.bash({ command: "printf BLOCKED" }); } catch (error) { failure = error.message; }
+const [review] = await tools.subagent({ tasks: [{ key: "review", agent: "wf-reviewer", task: check.content[0].text }] });
+return review.value + " / " + failure;`);
     },
     uiContext: { setWidget() {}, async select(title) {
       assert.match(title, /Pi activity grants: bash, subagent\./);
       return "Run workflow";
     } },
   });
-  const unsubscribe = session.subscribe((event) => {
-    if (event.type === "tool_execution_update" && event.toolName === "workflow_run"
-      && event.partialResult?.details?.card?.rows.some((row) => row.label === "wf-reviewer" && row.progress === "Waiting for provider")
-      && event.partialResult.details.card.runningChildren?.count === 1
-      && event.partialResult.details.card.runningChildren.progress === "Waiting for provider") shown.resolve();
-  });
-  // Keep the process alive for the card's deliberately unreferenced refresh timer.
-  let timedOut = false;
-  const failSafe = setTimeout(() => { timedOut = true; shown.resolve(); }, 3_000);
-  try { await session.prompt("Run review"); }
-  finally { clearTimeout(failSafe); unsubscribe(); }
-  assert.equal(timedOut, false, "the outer card receives its nested standalone child's live progress");
+  await session.prompt("Run review");
   const result = session.messages.find(({ role }) => role === "toolResult");
   assert.match(result.content[0].text, /REVIEWED: CHECK_OK/);
-  assert.match(result.content[0].text, /cannot set a wait limit/);
-  assert.match(result.content[0].text, /Delegation policy refused/);
+  assert.match(result.content[0].text, /Bash policy refused/);
   assert.deepEqual(launched, ["CHECK_OK"]);
-  assert.deepEqual(seen, Array.from({ length: 3 }, () => ["workflow_call", true]));
+  assert.deepEqual(seen, [["workflow_call", "printf CHECK_OK"], ["workflow_call", "printf BLOCKED"]]);
+  const records = (await readFile(workspaceJournalPath(manager.getCwd(), result.details.runId), "utf8"))
+    .trim().split("\n").map(JSON.parse);
+  assert.equal(records.filter(({ kind, record }) => kind === "agent" && record.kind === "start").length, 1);
+  assert.equal(records.filter(({ kind, record }) => kind === "agent" && record.kind === "settled").length, 1);
   assert.deepEqual(errors, []);
 });
 
-test("both workflow delegation paths use the caller's questionnaire and reject unavailable grants", { timeout: 10_000 }, async (t) => {
+test("managed workflow subagents use the caller's questionnaire and reject unavailable grants", { timeout: 10_000 }, async (t) => {
   const launches = [];
   const calls = [];
   const dialogs = [];
@@ -768,22 +890,21 @@ test("both workflow delegation paths use the caller's questionnaire and reject u
     });
   }, {
     call: { name: "workflow_run", arguments: args },
-    tools: ["workflow_run", "subagent", "questionnaire"],
+    tools: ["workflow_run", "questionnaire"],
     async prepare(cwd) {
       const root = join(cwd, ".pi", "extensions", "pi-factorio");
       for (const dir of ["agents", "workflows"]) await mkdir(join(root, dir), { recursive: true });
       for (const [agent, tool] of [["ready", "questionnaire"], ["old", "ask"]]) {
         await writeFile(join(root, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Ask fixture\ntools: [${tool}]\ndefaultContext: fresh\nextensions: []\n---\nAsk the caller.\n`);
       }
-      await writeFile(join(root, "workflows", "choices.js"), `export const meta = { name: "choices", description: "Ask through delegated agents", tools: ["agent", "subagent"] };
-let outcomes = [];
-for (const [tool, task] of [["agent", "Workflow agent choice?"], ["subagent", "Standalone child choice?"]]) {
+      await writeFile(join(root, "workflows", "choices.js"), `export const meta = { name: "choices", description: "Ask through managed agents", tools: ["subagent"] };
+const run = async (key, task) => {
   try {
-    const result = await activity(tool, { agent: args.agent, task, ...(tool === "agent" ? { key: "choose" } : {}) });
-    outcomes.push(result.value ?? result.content?.[0]?.text ?? result.message);
-  } catch (error) { outcomes.push(error.message); }
-}
-return outcomes.join("\\n");`);
+    const [result] = await tools.subagent({ tasks: [{ key, agent: args.agent, task }] });
+    return result.value ?? result.message;
+  } catch (error) { return error.message; }
+};
+return [await run("workflow-choice", "Workflow agent choice?"), await run("child-choice", "Managed subagent choice?")].join("\\n");`);
     },
     uiContext: {
       setWidget() {}, async select() { return "Run workflow"; },
@@ -800,11 +921,10 @@ return outcomes.join("\\n");`);
   });
   const latest = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
   await session.prompt("Run both delegation paths");
-  assert.match(latest().content[0].text, /Workflow agent choice\?: Blue\s+Standalone child choice\?: Blue/);
-  assert.deepEqual(launches, ["Workflow agent choice?", "Standalone child choice?"]);
+  assert.match(latest().content[0].text, /Workflow agent choice\?: Blue\s+Managed subagent choice\?: Blue/);
+  assert.deepEqual(launches, ["Workflow agent choice?", "Managed subagent choice?"]);
   assert.deepEqual(calls.map(([prompt]) => prompt), launches);
-  assert.equal(calls[0][1], "workflow_call");
-  assert.ok(calls[1][1] && calls[1][1] !== "workflow_call", "the standalone child retains its own nested caller ID");
+  assert.deepEqual(calls.map(([, parent]) => parent), ["workflow_call", "workflow_call"]);
   assert.equal(dialogs.length, 2);
   assert.ok(dialogs.every((text) => text.includes("↑↓ navigate • Enter select • Esc cancel")));
 
@@ -828,7 +948,7 @@ test("a workflow-owned agent can delegate locally, but recoverable runs refuse n
     }
     const delegate = parentTools.find(({ name }) => name === "subagent");
     assert.ok(delegate);
-    const result = await delegate.invoke({ agent: "leaf", task: "leaf task" }, signal);
+    const result = await delegate.invoke({ tasks: [{ agent: "leaf", task: "leaf task" }] }, signal);
     assert.equal(result.isError, false);
     return { status: "completed", text: result.result.content[0].text };
   }), {
@@ -847,8 +967,8 @@ test("a workflow-owned agent can delegate locally, but recoverable runs refuse n
     uiContext: { setWidget() {}, async select() { return "Run workflow"; } },
   });
   async function save(recoverable) {
-    await writeFile(join(directory, "tree.js"), `export const meta = { name: "tree", description: "Run a tree", recoverable: ${recoverable}, tools: ["agent"] };
-return await activity("agent", { key: "caller", agent: "caller", task: "caller task" });`);
+    await writeFile(join(directory, "tree.js"), `export const meta = { name: "tree", description: "Run a tree", recoverable: ${recoverable}, tools: ["subagent"] };
+return await tools.subagent({ tasks: [{ key: "caller", agent: "caller", task: "caller task" }] });`);
   }
   const latest = () => session.messages.filter(({ role }) => role === "toolResult").at(-1);
   await session.prompt("Run the tree");
@@ -863,8 +983,8 @@ return await activity("agent", { key: "caller", agent: "caller", task: "caller t
 
 test("an isolated ordinary draft uses the named recording through the agent bridge", { timeout: 10_000, skip: process.platform !== "linux" }, async (t) => {
   const recordings = [];
-  const source = `export const meta = { name: "inline-instance", description: "Use a named instance", isolated: true, tools: ["agent"] };
-return await activity("agent", { key: "job", agent: "worker", instance: "bob", task: "Review the parser", context: "fresh" });`;
+  const source = `export const meta = { name: "inline-instance", description: "Use a named instance", isolated: true, tools: ["subagent"] };
+return await tools.subagent({ tasks: [{ key: "job", agent: "worker", instance: "bob", task: "Review the parser", context: "fresh" }] });`;
   const { session, errors } = await startSession(t, (pi) => registerWorkflows(pi, async ({ recording }) => {
     assert.ok(recording.persistent);
     recordings.push(recording.attempt());
@@ -889,13 +1009,13 @@ return await activity("agent", { key: "job", agent: "worker", instance: "bob", t
 
 test("the main Pi model can validate a draft without running its body", { timeout: 10_000 }, async (t) => {
   const { session, errors } = await startSession(t, registerWorkflows, {
-    call: { name: "workflow_validate", arguments: { source: `export const meta = { name: "draft", description: "Draft", tools: ["agent"] };\nthrow new Error("NOT EXECUTED");` } },
+    call: { name: "workflow_validate", arguments: { source: `export const meta = { name: "draft", description: "Draft", tools: ["subagent"] };\nthrow new Error("NOT EXECUTED");` } },
   });
   await session.prompt("Validate the draft");
   const result = session.messages.find(({ role }) => role === "toolResult");
   assert.equal(result.toolName, "workflow_validate");
   assert.equal(result.details.valid, true);
-  assert.deepEqual(result.details.grants, ["agent"]);
+  assert.deepEqual(result.details.grants, ["subagent"]);
   assert.deepEqual(errors, []);
 });
 
@@ -975,15 +1095,15 @@ test("real Pi workflow agents validate outputs, resume checkpoints, and replay o
     if (previousNoProxy === undefined) delete process.env.NO_PROXY;
     else process.env.NO_PROXY = previousNoProxy;
   });
-  const source = `export const meta = { name: "agents", description: "Parallel review", recoverable: true, agentReplay: true, tools: ["agent", "bash"], phases: ["Review", "Check"] };
+  const source = `export const meta = { name: "agents", description: "Parallel review", recoverable: true, agentReplay: true, tools: ["subagent", "bash"], phases: ["Review", "Check"] };
 const outputSchema = { type: "object", properties: { review: { type: "string" }, count: { type: "integer" } }, required: ["review", "count"], additionalProperties: false };
-const run = (key, schema) => activity("agent", { key, agent: key === "beta" ? "workflow-beta" : "workflow-reviewer", task: key, ...(key === "beta" ? { cwd: "beta-dir" } : {}), ...schema });
+const run = async (key, schema) => (await tools.subagent({ tasks: [{ key, agent: key === "beta" ? "workflow-beta" : "workflow-reviewer", task: key, ...(key === "beta" ? { cwd: "beta-dir" } : {}), ...schema }] }))[0];
 phase("Review");
 const [typed, text] = await Promise.all([run("alpha", { outputSchema }), run("beta")]);
 phase("Check");
 const prose = await run("gamma", { outputSchema });
 if (prose.status !== "failed" || !prose.message.includes("structured_output")) throw new Error("Prose must not succeed");
-const check = await activity("bash", { command: "printf DIRECT" });
+const check = await tools.bash({ command: "printf DIRECT" });
 return { typed: typed.value, text: text.value, direct: check.content[0].text };`;
   const call = { name: "workflow_run", arguments: { name: "agents" } };
   let manager;
@@ -1113,9 +1233,9 @@ return { typed: typed.value, text: text.value, direct: check.content[0].text };`
   policy.length = 0;
 
   await writeFile(workspaceJournalPath(cwd, result.details.runId), initialJournal);
-  const replayCall = { name: "workflow_replay_agent", arguments: { runId: result.details.runId, key: "alpha" } };
+  const replayCall = { name: "workflow_replay", arguments: { runId: result.details.runId, key: "alpha" } };
   const selective = await startSession(t, configure, {
-    directory: cwd, tools: ["workflow_replay_agent", "read", "bash"], call: replayCall,
+    directory: cwd, tools: ["workflow_replay", "read", "bash"], call: replayCall,
     uiContext: noDialogs,
     createSessionManager: () => SessionManager.open(file),
   });
@@ -1143,7 +1263,7 @@ return { typed: typed.value, text: text.value, direct: check.content[0].text };`
   assert.deepEqual(selective.errors, []);
   await writeFile(definition, (await readFile(definition, "utf8")).replace("\nCHANGED INSTRUCTIONS\n", ""));
 
-  const phaseCall = { name: "workflow_replay_phase", arguments: { runId: result.details.runId } };
+  const phaseCall = { name: "workflow_replay", arguments: { runId: result.details.runId } };
   policy.length = 0;
   visits.length = 0;
   let phaseSelections = 0;
@@ -1186,9 +1306,13 @@ return { typed: typed.value, text: text.value, direct: check.content[0].text };`
       await picker.session.waitForIdle();
     } finally { unsubscribe(); }
   }
-  // Direct calls with no selected phase cannot fall back to a model guess.
+  // Direct calls must provide exactly one target and cannot fall back to a model guess.
   await picker.session.prompt("Try to replay without supporting details");
-  assert.match(lastPhase().content[0].text, /Supply the exact phase title/);
+  assert.match(lastPhase().content[0].text, /Pass exactly one replay target/);
+  phaseCall.arguments = { runId: result.details.runId, key: "alpha", phase: "Review" };
+  await picker.session.prompt("Try to pass two replay targets");
+  assert.match(lastPhase().content[0].text, /Pass exactly one replay target/);
+  phaseCall.arguments = { runId: result.details.runId };
   phaseCall.arguments.phase = "Check";
   await launchPhasePicker();
   assert.match(lastPhase().content[0].text, /without model-supplied overrides/);
@@ -1221,8 +1345,8 @@ return { typed: typed.value, text: text.value, direct: check.content[0].text };`
   visits.length = 0;
   policy.length = 0;
   bothArrived = Promise.withResolvers();
-  const draft = source.replace("recoverable: true, agentReplay: true, tools: [\"agent\", \"bash\"]", "isolated: true, tools: [\"agent\"]")
-    .split('const check = await activity("bash"')[0] + '\nreturn { typed: typed.value, text: text.value, host: typeof process };';
+  const draft = source.replace("recoverable: true, agentReplay: true, tools: [\"subagent\", \"bash\"]", "isolated: true, tools: [\"subagent\"]")
+    .split('const check = await tools.bash(')[0] + '\nreturn { typed: typed.value, text: text.value, host: typeof process };';
   const inline = await startSession(t, configure, {
     directory: cwd, tools,
     call: { name: "workflow_run", arguments: { source: draft } },
@@ -1240,9 +1364,9 @@ return { typed: typed.value, text: text.value, direct: check.content[0].text };`
   assert.deepEqual(policy, []);
   assert.deepEqual(inline.errors, []);
 
-  await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "workflows", "pure.js"), `export const meta = { name: "pure", description: "Tool-free recovery", recoverable: true, tools: ["agent", "bash"] };
-await activity("bash", {command: "printf PURE_PREFIX"});
-return (await activity("agent", {key: "pure", agent: "workflow-pure", task: "recoverable-pure"})).value;`);
+  await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "workflows", "pure.js"), `export const meta = { name: "pure", description: "Tool-free recovery", recoverable: true, tools: ["subagent", "bash"] };
+await tools.bash({command: "printf PURE_PREFIX"});
+return (await tools.subagent({ tasks: [{ key: "pure", agent: "workflow-pure", task: "recoverable-pure" }] }))[0].value;`);
   let pureManager;
   const pure = await startSession(t, configure, {
     directory: cwd, tools, uiContext, call: { name: "workflow_run", arguments: { name: "pure" } },
@@ -1275,8 +1399,8 @@ return (await activity("agent", {key: "pure", agent: "workflow-pure", task: "rec
   const agents = SessionManager.open(pureCheckpoint).getEntries().filter(({ data }) => data?.kind === "agent").map(({ data }) => data.record);
   assert.deepEqual(agents.map(({ kind, attempt, recovered }) => [kind, attempt, recovered]), [["start", 1, undefined], ["start", 2, true], ["settled", 2, undefined]]);
 
-  await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "workflows", "stall.js"), `export const meta = { name: "stall", description: "Test model stalls", recoverable: true, tools: ["agent"] };
-const run = key => activity("agent", { key, agent: "workflow-pure", task: key });
+  await writeFile(join(cwd, ".pi", "extensions", "pi-factorio", "workflows", "stall.js"), `export const meta = { name: "stall", description: "Test model stalls", recoverable: true, tools: ["subagent"] };
+const run = async key => (await tools.subagent({ tasks: [{ key, agent: "workflow-pure", task: key }] }))[0];
 return await Promise.all([run("stall-once"), run("stall-always")]);`);
   let stallManager;
   const stalled = await startSession(t, configure, {
@@ -1403,7 +1527,7 @@ test("aborting the real Pi caller aborts the workflow tool and waits for its cle
       },
     });
     registerWorkflowFixture(pi, async (_id, _params, signal, _update, ctx) => {
-      outcomes.push(await workflow.run({ tool: "fixture_slow", input: {} }, {
+      outcomes.push(await runWorkflow((_input, { activity }) => activity("fixture_slow", {}), {}, {
         dispatch: createPiToolDispatcher(ctx, ["fixture_slow"]), signal,
       }));
       return emptyResult;
@@ -1419,7 +1543,8 @@ test("aborting the real Pi caller aborts the workflow tool and waits for its cle
     assert.deepEqual(outcomes, []);
     cleanup.resolve();
     await stopping;
-    assert.deepEqual(outcomes, [{ status: "cancelled", reason }]);
+    assert.equal(outcomes[0].status, "cancelled");
+    if (outcomes[0].status === "cancelled") assert.equal(outcomes[0].reason, reason);
     assert.deepEqual(errors, []);
   } finally {
     cleanup.resolve();

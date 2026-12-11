@@ -8,7 +8,9 @@ export const TODO_ENTRY = "factorio.todo.v1";
 const MAX_ID = Number.MAX_SAFE_INTEGER - 1;
 const id = Type.Integer({ minimum: 1, maximum: MAX_ID });
 const ids = Type.Array(id);
-const status = Type.Union([Type.Literal("pending"), Type.Literal("in_progress"), Type.Literal("completed"), Type.Literal("deleted")]);
+const status = Type.Union([Type.Literal("pending"), Type.Literal("in_progress"), Type.Literal("completed"), Type.Literal("deleted")], {
+  description: "Update can set pending, in_progress, or completed. Use delete to remove a task. List can filter deleted tasks with includeDeleted: true.",
+});
 const action = Type.Union([Type.Literal("create"), Type.Literal("update"), Type.Literal("list"), Type.Literal("get"), Type.Literal("delete"), Type.Literal("clear")]);
 const subject = Type.String({ minLength: 1, description: "Short imperative task name, e.g. 'Test replay'." });
 const fields = {
@@ -112,6 +114,7 @@ function parse(input: unknown): TodoParams {
   const params = input as TodoParams;
   const extra = Object.keys(params).find((key) => key !== "action" && !actions[params.action].includes(key));
   if (extra) throw new Error(`${params.action} does not accept ${extra}.`);
+  if (params.action === "update" && params.status === "deleted") throw new Error("Use action: delete to remove a task.");
   return params;
 }
 
@@ -134,9 +137,9 @@ function reaches(tasks: ReadonlyMap<number, TodoTask>, starts: number[], target:
   return false;
 }
 const transitions: Record<Status, readonly Status[]> = {
-  pending: ["pending", "in_progress", "completed", "deleted"],
-  in_progress: ["in_progress", "pending", "completed", "deleted"],
-  completed: ["completed", "deleted"], deleted: ["deleted"],
+  pending: ["pending", "in_progress", "completed"],
+  in_progress: ["in_progress", "pending", "completed"],
+  completed: ["completed"], deleted: ["deleted"],
 };
 const unique = (values: number[]) => [...new Set(values)];
 function optional<K extends "description" | "activeForm" | "owner" | "blockedBy" | "metadata">(task: Task, key: K, value: Task[K]): void {

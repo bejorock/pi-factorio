@@ -9,13 +9,13 @@ function fixture(draftId) {
   const tools = new Map();
   registerWorkflowStatus({ registerTool: (definition) => { tools.set(definition.name, definition); }, on: (_event, handler) => { shutdown = handler; } }, () => draftId);
   const tool = tools.get("factorio_workflow_status");
-  const agentTool = tools.get("factorio_workflow_agent_status");
+  assert.equal(tools.has("factorio_workflow_agent_status"), false);
   assert.ok([...tools.values()].every((definition) => definition.exposure === "model-only"));
   const sessionManager = SessionManager.inMemory();
-  const call = (input = {}, signal) => (input.agentKey ? agentTool : input.runId ? tool : tools.get("list_factorio_workflow_runs")).execute("status", input, signal, undefined, { sessionManager });
+  const call = (input = {}, signal) => (input.runId ? tool : tools.get("list_factorio_workflow_runs")).execute("status", input, signal, undefined, { sessionManager });
   const append = (id, data, type = "factorio.workflow.v1") => sessionManager.appendCustomEntry(type, { id, session: sessionManager.getSessionId(), at: Date.now(), ...data });
   const start = (name, type) => { const id = randomUUID(); append(id, { kind: "start", name }, type); return id; };
-  return { sessionManager, call, append, start, shutdown, tool, agentTool };
+  return { sessionManager, call, append, start, shutdown, tool };
 }
 
 test("status returns only recent workflow metadata from the current branch and never writes", async () => {
@@ -44,12 +44,11 @@ test("status returns only recent workflow metadata from the current branch and n
 
 test("the status schema and error explain how to recover from passing a draft ID", async () => {
   const draftId = randomUUID();
-  const { call, start, tool, agentTool } = fixture(draftId);
+  const { call, start, tool } = fixture(draftId);
   const runId = start("Inline execution");
   assert.match(tool.parameters.properties.runId.description, /Never use a draft ID/);
   assert.deepEqual(tool.parameters.required, ["runId"]);
-  assert.deepEqual(agentTool.parameters.required, ["runId", "agentKey"]);
-  assert.match(agentTool.parameters.properties.agentKey.description, /not a profile name/);
+  assert.match(tool.parameters.properties.agentKey.description, /not a profile name/);
   const wrong = await call({ runId: draftId });
   assert.equal(wrong.isError, true);
   assert.match(wrong.content[0].text, /Draft ID, used only by workflow_save.*list_factorio_workflow_runs/);

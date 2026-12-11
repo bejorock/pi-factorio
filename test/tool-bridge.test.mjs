@@ -18,10 +18,11 @@ function connect(t, invoke) {
   const post = (value) => sendJsonl(child, { version: BRIDGE_VERSION, ...value }, BRIDGE_FRAME_BYTES);
   readJsonl(child, BRIDGE_FRAME_BYTES, (record) => {
     messages.push(record);
-    if (record.type === "init") void post({ type: "ready" });
+    if (record.type === "init") void post({ type: "loaded" });
+    if (record.type === "check_startup") void post({ type: "ready" });
     if (record.type === "result") listeners.get(record.id)?.(record.result);
   }, (err) => failed.resolve(err));
-  serveParentTools(parent, { instructions: "Fixture", parentTools: [{ ...spec, invoke }] }, lifetime.signal, ready.resolve, failed.resolve);
+  const bridge = serveParentTools(parent, { instructions: "Fixture", parentTools: [{ ...spec, invoke }] }, lifetime.signal, () => bridge.checkStartup(), ready.resolve, failed.resolve);
   t.after(() => { lifetime.abort(); parent.destroy(); child.destroy(); });
   return {
     ready: ready.promise, failed: failed.promise, abort: () => lifetime.abort(), disconnect: () => parent.destroy(), messages,
@@ -46,7 +47,7 @@ test("per-child request IDs stay isolated; unknown tool and replay cannot dispat
   const y = b.call(1, "echo", { value: "b" });
   right.resolve(ok("reply b"));
   assert.equal((await y).content[0].text, "reply b");
-  assert.equal(a.messages.length, 1);
+  assert.deepEqual(a.messages.map(({ type }) => type), ["init", "check_startup"]);
   left.resolve(ok("reply a"));
   assert.equal((await x).content[0].text, "reply a");
   assert.equal((await a.call(2, "no_grant", {})).isError, true);
@@ -68,7 +69,7 @@ test("channel abort and disconnect cancel active requests; late responses are no
     await aborted;
     completed.resolve(ok("late"));
     await new Promise(setImmediate);
-    assert.deepEqual(connection.messages.map(({ type }) => type), ["init"]);
+    assert.deepEqual(connection.messages.map(({ type }) => type), ["init", "check_startup"]);
   }
 });
 

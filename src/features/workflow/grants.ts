@@ -1,5 +1,6 @@
-export const supportedPiTools = ["read", "bash", "ls", "find", "grep", "subagent", "workflow_state"] as const;
-const supported = new Set<string>([...supportedPiTools, "agent"]);
+import { WORKFLOW_SUBAGENT } from "./tool-api.ts";
+
+const supported = new Set<string>(["read", "bash", "ls", "find", "grep", WORKFLOW_SUBAGENT, "workflow_state"]);
 const defaultGrants = ["read"] as const;
 
 /** Omitted tools preserve the original read grant; [] grants nothing. */

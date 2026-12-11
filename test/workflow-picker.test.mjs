@@ -47,13 +47,12 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
   const list = (overrides = {}) => catalog.execute("catalog", {}, undefined, undefined, { ...ctx, ...overrides });
   const result = await list();
   assert.deepEqual(result.details, { workflows: [{ name: "example", description: "Example choice", mode: "host", tools: [] }], skipped: 2 });
-  assert.match(result.content[0].text, /workflow_validate_saved.*workflow_run/);
+  assert.match(result.content[0].text, /workflow_validate\(\{name\}\).*workflow_run/);
   assert.doesNotMatch(result.content[0].text, /return args|old\.js/);
   assert.match((await list({ isProjectTrusted: () => false })).content[0].text, /trusted/);
   assert.match((await list({ cwd: oldDirectory })).content[0].text, /No runnable saved Factorio workflows/);
   const required = {
-    workflow_validate: ["source"], workflow_validate_saved: ["name"],
-    workflow_resume: ["runId"], workflow_relaunch: ["runId"], workflow_edit_rerun: ["runId"],
+    workflow_resume: ["runId"], workflow_relaunch: ["runId"], workflow_edit_rerun: ["runId"], workflow_replay: ["runId"],
   };
   for (const [name, keys] of Object.entries(required)) {
     const { parameters } = tools.get(name);
@@ -64,6 +63,8 @@ test("picker discovers safe scripts, binds args and source, and cannot launch tw
   assert.equal(tool.parameters.required, undefined);
   assert.equal(tool.parameters.additionalProperties, false);
   assert.ok(!tools.has("workflow_run_inline"), "saved and inline sources use the same launcher without an alias");
+  assert.ok(!tools.has("workflow_validate_saved"), "saved and inline sources use the same validator without an alias");
+  assert.deepEqual(Object.keys(tools.get("workflow_validate").parameters.properties).sort(), ["name", "source"]);
   assert.ok(!tools.has("workflow_status"), "do not shadow the legacy extension's workflow history tool");
   const pick = async () => {
     await command.handler("", ctx);

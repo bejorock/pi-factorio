@@ -1,3 +1,5 @@
+import { WORKFLOW_SUBAGENT } from "./tool-api.ts";
+
 export interface ActivityRequest {
   readonly sequence: number;
   readonly name: string;
@@ -49,7 +51,7 @@ export async function runWorkflow<Input, Output>(
     if (!open) return Promise.reject(new Error("Workflow context is no longer active."));
     if (signal.aborted) return Promise.reject(signal.reason);
     if (typeof name !== "string" || !name.trim()) return Promise.reject(new Error("Activity name is required."));
-    const agent = (name === "agent" || name === "agent_group") && dispatchAgent;
+    const agent = name === WORKFLOW_SUBAGENT;
     const phase = getActivityPhase?.();
     const request = { sequence: agent ? ++agentSequence : ++sequence, name, input, ...(phase === undefined ? {} : { phase }) };
 
@@ -57,7 +59,9 @@ export async function runWorkflow<Input, Output>(
     const call = Promise.resolve().then(async () => {
       signal.throwIfAborted();
       try {
-        return await (agent || dispatch)(request, signal);
+        if (!agent) return await dispatch(request, signal);
+        if (!dispatchAgent) throw new Error("tools.subagent requires the workflow's agent dispatcher.");
+        return await dispatchAgent(request, signal);
       } finally {
         signal.throwIfAborted();
       }

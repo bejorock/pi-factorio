@@ -440,16 +440,23 @@ test("Pi Notes use the connected scope, keep preconditions, and replay an uncert
   assert.equal(hub.notes.get(key).text, start);
   const hubSession = hub.primary.session;
   assert.match(hubSession, uuidv4, "the first successful Notes write created the agent's session");
-  assert.equal((await f.invoke("todo", { action: "create", subject: "Shares the Notes work session" })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "create", subject: "Shares the Notes work session" })).isError, false);
   await until(() => hub.records.size === 1, "Todo reaches the same agent work session");
   assert.equal(hub.writes().at(-1).session, hubSession);
   const first = await notes({ action: "read", key, offset: 1, limit: 1 });
   assert.match(textOf(first), /# Test\r\n$/);
   assert.equal(first.details.nextOffset, 2);
-  const { entryId, etag: originalTag } = first.details;
-  const second = await notes({ action: "read", key, offset: 2, limit: 1, entryId, etag: originalTag });
+  const { ref } = first.details;
+  const second = await notes({ action: "read", ref, offset: first.details.nextOffset, limit: 1 });
   assert.match(textOf(second), /Status: draft\n$/);
-  const edit = { action: "edit", key, entryId, etag: originalTag, edits: [{ oldText: "Status: draft", newText: "Status: ready" }] };
+  const edits = [{ oldText: "Status: draft", newText: "Status: ready" }];
+  const beforeObsolete = hub.requests.length;
+  for (const removed of [{ action: "read_whole", key }, { action: "read_page", entryId: ref.entryId },
+    { action: "edit", key, entryId: ref.entryId, etag: ref.etag, edits }, { action: "edit", edits }]) {
+    assert.equal((await notes(removed)).isError, true);
+  }
+  assert.equal(hub.requests.length, beforeObsolete, "removed action/argument forms do not dispatch to the Hub");
+  const edit = { action: "edit", ref, edits };
   hub.loseNoteResponse = true;
   const uncertain = await notes(edit);
   assert.ok(uncertain.isError);
@@ -461,7 +468,8 @@ test("Pi Notes use the connected scope, keep preconditions, and replay an uncert
   assert.equal((await notes({ action: "retry", requestId })).isError, false);
   assert.equal(hub.notes.get(key).saves, 2, "replay did not create another version");
   assert.match(textOf(await notes(edit)), /etag changed/i);
-  assert.match(textOf(await notes({ action: "read_whole", key })), /Status: ready\n$/);
+  assert.match(textOf(await notes({ action: "read", key })), /Status: ready\n$/);
+  assert.equal(route(hub.requests.at(-1)), `GET ${notesPath}/object?scope=session&key=R%26D+%2B100%25.md`);
 
   const count = hub.requests.length;
   await f.session.reload();
@@ -469,7 +477,7 @@ test("Pi Notes use the connected scope, keep preconditions, and replay an uncert
   assert.equal(f.statuses.get(badge), "[dim:Hub: Disconnected]");
   assert.ok(!f.session.getActiveToolNames().includes("notes"));
   assert.ok(!f.session.getAllTools().some(({ name }) => name === "notes"));
-  const offline = await f.invoke("todo", { action: "create", subject: "After reload is local" });
+  const offline = await f.invoke("task_update", { action: "create", subject: "After reload is local" });
   assert.equal(offline.isError, false);
   assert.equal(hub.requests.length, count);
   assert.ok(!f.declared.at(-1).includes("notes"));
@@ -566,7 +574,7 @@ test("Pi pages a Notes reference by stable ID and never combines revisions", { t
   assert.equal(second.details.nextOffset, null);
   assert.ok(textOf(second).endsWith("Step two\nLast line"));
   const beforePublish = hub.requests.length;
-  assert.match(textOf(await notes({ action: "publish", scope: "project", key: "copy.md", entryId: draft.id, etag: first.details.etag })), /review the source/i);
+  assert.match(textOf(await notes({ action: "publish", scope: "project", key: "copy.md", entryId: draft.id, etag: first.details.etag })), /read the whole source/i);
   assert.equal(hub.requests.length, beforePublish, "partial reads cannot witness a full publication");
   object.text = original.replace("Step two", "Another revision");
   const stale = await notes({ action: "read", ref: first.details.ref, offset: first.details.nextOffset });
@@ -605,7 +613,7 @@ test("Notes provides copy-ready Wiki links that survive rename and mirror in exi
   assert.equal(handoffLink, `[Open handoff note](${href})`);
   assert.equal(humanHref, `${hub.origin}${href}`);
   const previous = "Run the integration tests next.";
-  const todo = (args) => invoke("todo", args);
+  const todo = (args) => invoke("task_update", args);
   await todo({ action: "create", subject: "Verify the migration", description: previous });
   const { description } = (await todo({ action: "get", id: 1 })).details.tasks[0];
   assert.equal(description, previous);
@@ -658,28 +666,34 @@ test("paired Wiki publishes one reviewed revision, preserves history, and isolat
   const secret = (await ok({ action: "create", key: "private.md", text: "Runbook: private draft" })).details;
   await f.command("status"); assert.ok(f.notices.at(-1).includes(`${hub.origin}/board?agent=${hub.primary.id}&session=${hub.primary.session}`));
   const publish = { action: "publish", scope: "project", key: "runbook.md", entryId: draft.id, etag: draft.etag };
-  await rejected(publish, /Review the source/);
-  await ok({ action: "read_whole", key: "runbook.md" });
+  await rejected(publish, /Read the whole source/);
+  const reviewed = (await ok({ action: "read", key: "runbook.md" })).details;
   const copy = (await ok(publish)).details;
   assert.notEqual(copy.id, draft.id); assert.equal(copy.humanHref, `${hub.origin}${wikiHref(copy.id)}`);
   await rejected(publish, /exists already|ETag changed/i);
-  await ok({ action: "edit", key: "runbook.md", entryId: draft.id, etag: draft.etag, edits: [{ oldText: "first", newText: "second" }] });
+  await ok({ action: "edit", ref: reviewed.ref, edits: [{ oldText: "first", newText: "second" }] });
   await rejected(publish, /source changed/i);
-  const current = (await ok({ action: "read_page", entryId: draft.id })).details;
+  const current = (await ok({ action: "read", entryId: draft.id })).details;
   const versions = (await ok({ action: "history", entryId: draft.id })).details;
   assert.deepEqual(versions.versions.map((v) => v.sequence), ["2", "1"]);
   assert.ok(versions.versions.every((v) => v.savedByLabel && v.humanHref === `${hub.origin}${wikiHref(draft.id)}/versions/${v.versionId}`));
   const older = (await ok({ action: "history", entryId: draft.id, before: "2" })).details.versions;
   assert.deepEqual(older.map((v) => v.versionId), [versions.versions[1].versionId]);
   const versionId = older[0].versionId;
-  assert.ok(textOf(await ok({ action: "read_page", entryId: draft.id, versionId })).endsWith("first version\r\n"));
+  const beforeInvalidRead = hub.requests.length;
+  await rejected({ action: "read", entryId: draft.id, versionId, limit: 1 }, /omit offset and limit/);
+  assert.equal(hub.requests.length, beforeInvalidRead);
+  const savedVersion = await ok({ action: "read", ref: reviewed.ref, versionId });
+  assert.ok(textOf(savedVersion).endsWith("first version\r\n"));
+  assert.equal(savedVersion.details.versionId, versionId);
+  assert.equal(savedVersion.details.ref, undefined, "a historical read does not return a mutable current reference");
   const named = { ...publish, scope: "workspace", workspaceRef: hub.primary.workspaceRef, versionId };
   await rejected({ ...named, workspaceRef: randomUUID() }, /granted named workspace/);
   assert.equal((await ok({ action: "mkdir", scope: "workspace", workspaceRef: named.workspaceRef, key: "Guides/" })).details.key, "Guides/");
   const versionCopy = (await ok({ ...named, key: "Guides/runbook.md" })).details;
   assert.equal(versionCopy.etag, draft.etag); assert.notEqual(versionCopy.id, copy.id);
   const replace = { ...publish, etag: current.etag, destEntryId: copy.id, destEtag: copy.etag };
-  await rejected(replace, /distinct destination/); await ok({ action: "read_page", entryId: copy.id });
+  await rejected(replace, /distinct destination/); await ok({ action: "read", entryId: copy.id });
   const saved = (await ok(replace)).details; assert.equal(saved.id, copy.id); assert.equal(saved.etag, current.etag);
   await rejected({ action: "archive", entryId: copy.id, etag: copy.etag, archived: true }, /etag changed/i);
   let cursor; const visible = new Set();
@@ -699,12 +713,12 @@ test("paired Wiki publishes one reviewed revision, preserves history, and isolat
   assert.equal(hub.requests.length, beforeEdit);
   await ok({ action: "archive", entryId: copy.id, etag: saved.etag, archived: true });
   assert.equal((await ok({ action: "search", scope: "project", query: "Runbook" })).details.results.length, 0);
-  assert.ok(textOf(await ok({ action: "read_page", entryId: copy.id })).endsWith("second version\r\n"));
+  assert.ok(textOf(await ok({ action: "read", entryId: copy.id })).endsWith("second version\r\n"));
   await ok({ action: "archive", entryId: copy.id, etag: saved.etag, archived: false });
   await f.command("disconnect"); const other = hub.register(); f.ui.token = other.token; await f.command("connect");
   const hits = (await ok({ action: "search", query: "Runbook" })).details;
   assert.equal(hits.totalCount, 1); assert.deepEqual(hits.results.map((v) => [v.entryId, v.scope, v.humanHref]), [[copy.id, "project", saved.humanHref]]);
-  for (const entryId of [secret.id, draft.id, versionCopy.id]) await rejected({ action: "read_page", entryId }, /not found|grant/i);
+  for (const entryId of [secret.id, draft.id, versionCopy.id]) await rejected({ action: "read", entryId }, /not found|grant/i);
   assert.equal(other.session, undefined, "pairing, searching and reading never create a work session");
   assert(hub.requests.every(({ path }) => path.startsWith("/api/agent/v1/")), "browser links never receive authenticated requests");
 });
@@ -714,13 +728,13 @@ test("uncertain or failed Todo sync leaves local state and reconciles the same I
   const f = await piFixture(t, hub);
   await f.command("connect");
   hub.loseTodoResponse = true;
-  const local = await f.invoke("todo", { action: "create", subject: "Commits despite lost response" });
+  const local = await f.invoke("task_update", { action: "create", subject: "Commits despite lost response" });
   assert.equal(local.isError, false);
   await until(() => hub.records.size === 1 && f.statuses.get(badge) === "[success:Hub: Connected]", "reconciled lost Todo response");
   assert.equal(hub.writes().length, 1);
   const [row] = hub.records.values();
   hub.override = (hit, res) => { if (hit.path.startsWith(todosPath)) { fail(res, 503); return true; } };
-  assert.equal((await f.invoke("todo", { action: "update", id: 1, status: "in_progress" })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "update", id: 1, status: "in_progress" })).isError, false);
   await until(() => f.statuses.get(badge) === "[warning:Hub: Sync issue]", "unavailable amber state");
   assert.equal(hub.records.get(row.id).status, "todo");
   const pendingPut = hub.writes().at(-1);
@@ -732,7 +746,7 @@ test("uncertain or failed Todo sync leaves local state and reconciles the same I
   await until(() => f.statuses.get(badge) === "[success:Hub: Connected]", "recovered green state");
   const remote = hub.records.get(row.id);
   hub.records.set(row.id, { ...remote, title: "Elsewhere", version: remote.version + 1 });
-  assert.equal((await f.invoke("todo", { action: "delete", id: 1 })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "delete", id: 1 })).isError, false);
   await until(() => f.statuses.get(badge) === "[warning:Hub: Sync issue]", "conflict amber state");
   assert.equal(hub.records.get(row.id).title, "Elsewhere");
   assert.equal(hub.requests.at(-1).method, "DELETE");
@@ -774,7 +788,7 @@ test("no token is sent to a redirect or exposed in returned data; 401 drops the 
   assert.ok(!f.session.getActiveToolNames().includes("notes"));
   assert.ok(!textOf(read).includes(hub.token));
   const count = hub.requests.length;
-  assert.equal((await f.invoke("todo", { action: "create", subject: "Offline after rejected credentials" })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "create", subject: "Offline after rejected credentials" })).isError, false);
   const client = new HubClient(parseHubAddress(hub.origin), hub.token, () => {});
   client.close();
   await assert.rejects(client.listTodos(), /cancelled/);
@@ -784,7 +798,7 @@ test("no token is sent to a redirect or exposed in returned data; 401 drops the 
 test("pairing reports old or disabled deployments without retrying another API or writing", { timeout: 20_000 }, async (t) => {
   const hub = await mockHub(t);
   const f = await piFixture(t, hub);
-  assert.equal((await f.invoke("todo", { action: "create", subject: "Keeps working without v1" })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "create", subject: "Keeps working without v1" })).isError, false);
   const probe = await fetch(hub.origin);
   assert.equal(probe.status, 404);
   await probe.text();
@@ -802,7 +816,7 @@ test("pairing reports old or disabled deployments without retrying another API o
   }
   assert.equal(hub.primary.session, undefined);
   assert.equal(hub.records.size, 0);
-  assert.equal((await f.invoke("todo", { action: "list" })).details.tasks.length, 1);
+  assert.equal((await f.invoke("task_update", { action: "list" })).details.tasks.length, 1);
 });
 
 test("ambiguous workspace assignment does not create a session, and the local Todo survives", { timeout: 20_000 }, async (t) => {
@@ -815,7 +829,7 @@ test("ambiguous workspace assignment does not create a session, and the local To
     fail(res, 409, "agent_workspace_ambiguous");
     return true;
   };
-  assert.equal((await f.invoke("todo", { action: "create", subject: "Waiting for an unambiguous workspace" })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "create", subject: "Waiting for an unambiguous workspace" })).isError, false);
   await until(() => f.statuses.get(badge) === "[warning:Hub: Sync issue]", "visible assignment issue");
   assert.match(f.notices.at(-1), /more than one assigned workspace/);
   assert.equal(hub.primary.session, undefined);
@@ -833,7 +847,7 @@ test("ambiguous workspace assignment does not create a session, and the local To
 test("an independent registration at the same Hub does not reuse another agent's Todo IDs", { timeout: 20_000 }, async (t) => {
   const hub = await mockHub(t);
   const f = await piFixture(t, hub);
-  await f.invoke("todo", { action: "create", subject: "Same checklist, different registration" });
+  await f.invoke("task_update", { action: "create", subject: "Same checklist, different registration" });
   await f.command("connect");
   await until(() => f.statuses.get(badge) === "[success:Hub: Connected]", "first agent's checklist");
   await f.command("disconnect");
@@ -856,7 +870,7 @@ test("an independent registration at the same Hub does not reuse another agent's
 
 test("clear persists selected deletes, retries the exact version after rotation, and leaves unrelated Done rows", { timeout: 20_000 }, async (t) => {
   const hub = await mockHub(t), f = await piFixture(t, hub);
-  const todo = async (args) => { const v = await f.invoke("todo", args); assert.equal(v.isError, false, textOf(v)); };
+  const todo = async (args) => { const v = await f.invoke("task_update", args); assert.equal(v.isError, false, textOf(v)); };
   const independent = { id: randomUUID(), title: "Other work", status: "done", version: 7 };
   hub.records.set(independent.id, independent);
   await todo({ action: "create", tasks: [{ subject: "Build" }, { subject: "Check" }] });
@@ -915,7 +929,7 @@ test("preview rows are recognized by credential and birth once; old deletions st
   assert.equal(hub.records.size, 2); assert.equal(hub.records.get(previewId(1)).description, "Now shared");
   assert.equal(hub.records.get(previewId(2)).version, 3); assert.equal(hub.records.get(previewId(2)).status, "done");
   await f.command("disconnect"); f.ui.token = hub.rotate(); await f.command("connect");
-  assert.equal((await f.invoke("todo", { action: "clear" })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "clear" })).isError, false);
   await until(() => hub.records.size === 1, "only adopted, live row cleared after rotation");
   assert.deepEqual([...hub.records.keys()], [previewId(2)]);
 });
@@ -945,7 +959,7 @@ test("disconnect aborts an in-flight mirror write and never dispatches queued wr
     settled.resolve();
     return true;
   };
-  assert.equal((await f.invoke("todo", { action: "create", tasks: [{ subject: "First" }, { subject: "Queued" }] })).isError, false);
+  assert.equal((await f.invoke("task_update", { action: "create", tasks: [{ subject: "First" }, { subject: "Queued" }] })).isError, false);
   await started.promise;
   assert.match(f.statuses.get(badge), /Syncing 2/);
   await f.command("disconnect");
@@ -954,7 +968,7 @@ test("disconnect aborts an in-flight mirror write and never dispatches queued wr
   await settled.promise;
   assert.equal(hub.writes().length, 1);
   assert.equal(f.statuses.get(badge), "[dim:Hub: Disconnected]");
-  const local = await f.invoke("todo", { action: "list" });
+  const local = await f.invoke("task_update", { action: "list" });
   assert.equal(local.details.tasks.length, 2);
   assert.equal(hub.writes().length, 1);
   assert.ok(!f.declared.at(-1).includes("notes"));

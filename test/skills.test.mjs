@@ -47,9 +47,10 @@ test("Factorio delegation guidance describes tool use without a separate user-re
   const checkGuidance = (text, location) => {
     for (const gate of requestGates) assert.doesNotMatch(text, gate, location);
   };
-  const delegationTools = tools.filter(({ name }) => name === "subagent" || name === "subagent_run" || name.startsWith("workflow_") || name === "list_factorio_workflows");
-  assert.ok(delegationTools.some(({ name }) => name === "subagent_run"));
+  const delegationTools = tools.filter(({ name }) => name === "subagent" || name.startsWith("workflow_") || name === "list_factorio_workflows");
+  assert.ok(delegationTools.some(({ name }) => name === "subagent"));
   assert.ok(delegationTools.some(({ name }) => name === "workflow_run"));
+  assert.equal(tools.some(({ name }) => name === "subagent_run"), false, "legacy subagent_run alias must not be registered");
   for (const { name, description, promptSnippet, promptGuidelines, parameters } of delegationTools) {
     checkGuidance(JSON.stringify({ description, promptSnippet, promptGuidelines, parameters }), name);
   }
@@ -111,8 +112,8 @@ test("the profile reference lists each supported YAML key and its example is dis
   const frontmatter = reference("subagents", "frontmatter");
   assert.deepEqual(tableKeys(frontmatter), [
     "allowOverride", "completionGuard", "defaultContext", "defaultReads", "description", "extensions", "fallbackModels",
-    "inheritProjectContext", "inheritSkills", "maxSubagentDepth", "memory", "model", "modelCategory", "name", "package", "skill", "skillPath",
-    "skills", "subagentOnlyExtensions", "systemPromptMode", "thinking", "timeoutMs", "toolBudget", "tools", "turnBudget",
+    "inheritProjectContext", "inheritSkills", "maxSubagentDepth", "memory", "model", "modelCategory", "name", "package",
+    "skillPath", "skills", "subagentOnlyExtensions", "systemPromptMode", "thinking", "timeoutMs", "toolBudget", "tools", "turnBudget",
   ].sort());
   const [profile] = codeExamples(frontmatter, "markdown");
   const [groupProfile] = codeExamples(reference("workflows", "recovery"), "markdown");
@@ -144,13 +145,16 @@ test("the profile reference lists each supported YAML key and its example is dis
   }
 });
 
-test("the inline validation example sends only source even though the script declares a name", async () => {
+test("the unified workflow validator accepts source and exposes no saved-validation alias", async () => {
   let validator;
+  const tools = [];
   await piFactorio({
     registerCommand() {}, registerFlag() {},
-    registerTool(tool) { if (tool.name === "workflow_validate") validator = tool; },
+    registerTool(tool) { tools.push(tool); if (tool.name === "workflow_validate") validator = tool; },
     events: { on: () => () => {} }, on() {},
   });
+  assert.equal(tools.filter(({ name }) => name === "workflow_validate").length, 1);
+  assert.equal(tools.some(({ name }) => name === "workflow_validate_saved"), false, "saved scripts share workflow_validate");
   const [json] = codeExamples(reference("workflows", "calls"), "json");
   const args = JSON.parse(json);
   assert.deepEqual(Object.keys(args), ["source"]);
@@ -161,7 +165,7 @@ test("the inline validation example sends only source even though the script dec
   assert.equal(result.details.meta.name, "preview");
   const mixed = await validator.execute("skill-example", { ...args, name: "preview" }, undefined, undefined, ctx);
   assert.equal(mixed.details.valid, false);
-  assert.match(mixed.details.diagnostics[0].message, /only source.*workflow_validate_saved/);
+  assert.match(mixed.details.diagnostics[0].message, /exactly one of source.*name/);
 });
 
 test("the workflow references cover metadata and their examples compile and join results", async () => {
@@ -170,7 +174,7 @@ test("the workflow references cover metadata and their examples compile and join
     "agentReplay", "description", "isolated", "name", "parallelRelaunch", "phases", "recoverable", "tools",
   ]);
   const [starter] = codeExamples(skills.workflows.text, "js");
-  const [state, parallel, structured] = codeExamples(authoring, "js");
+  const [state, structured] = codeExamples(authoring, "js");
   const stateWorkflow = compileIsolatedWorkflow(state);
   assert.deepEqual(stateWorkflow.grants, ["workflow_state"]);
   const operations = [];
@@ -187,29 +191,30 @@ test("the workflow references cover metadata and their examples compile and join
   ]);
   const [group] = codeExamples(reference("workflows", "recovery"), "js");
   assert.deepEqual(compileIsolatedWorkflow(starter).grants, ["read"]);
-  const parallelWorkflow = compileIsolatedWorkflow(parallel);
-  assert.deepEqual(parallelWorkflow.grants, ["agent"]);
-  assert.deepEqual(compileIsolatedWorkflow(structured).grants, ["agent"]);
-  const jobs = [];
-  const output = await parallelWorkflow.compiled.run({ agent: "example", first: "One", second: "Two" }, {
+  const structuredWorkflow = compileIsolatedWorkflow(`export const meta = { name: "test", description: "Structured example", isolated: true, tools: ["subagent"] };\n${structured}`);
+  assert.deepEqual(structuredWorkflow.grants, ["subagent"]);
+  const output = await structuredWorkflow.compiled.run({ agent: "example" }, {
     dispatch: () => assert.fail("the example should not call a direct Pi tool"),
-    dispatchAgent: ({ input }) => {
-      jobs.push(input.key);
-      return { status: "completed", value: input.task.split("\n").at(-1) };
+    dispatchAgent: ({ name, input }) => {
+      assert.equal(name, "subagent");
+      assert.equal(input.tasks.length, 1);
+      const [task] = input.tasks;
+      assert.equal(task.key, "review");
+      assert.deepEqual(task.outputSchema.required, ["verdict"]);
+      return [{ status: "completed", value: { verdict: "pass" } }];
     },
   });
-  assert.deepEqual(jobs, ["summary-0", "summary-1"]);
-  assert.deepEqual(output, { status: "completed", value: ["One", "Two"] });
+  assert.deepEqual(output, { status: "completed", value: "pass" });
   const { compiled, grants } = compileIsolatedWorkflow(group);
-  assert.deepEqual(grants, ["agent"]);
+  assert.deepEqual(grants, ["subagent"]);
   assert.equal(compiled.meta.parallelRelaunch, true);
   const groups = [];
   const report = await compiled.run({ reviewer: "note-summarizer", a: "One", b: "Two" }, {
     dispatch: () => assert.fail("the relaunch example should not call a direct Pi tool"),
     dispatchAgent: ({ name, input }) => {
-      assert.equal(name, "agent_group");
-      groups.push(input.map(({ key }) => key));
-      return input.map(({ task }) => ({ status: "completed", value: task }));
+      assert.equal(name, "subagent");
+      groups.push(input.tasks.map(({ key }) => key));
+      return input.tasks.map(({ task }) => ({ status: "completed", value: task }));
     },
   });
   assert.deepEqual(groups, [["review-a", "review-b"], ["report"]]);

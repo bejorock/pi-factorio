@@ -25,6 +25,7 @@ async function setup(t, run, { allowed = true, journal, isolated = false } = {})
   return { agents, controller, cwd, dir };
 }
 
+// Most tests exercise the managed per-job path and its recorded replay shape.
 const request = (key, values) => ({ sequence: 1, name: "agent", input: { key, agent: "suite-reviewer", task: "Review this file", ...values } });
 const outputSchema = { type: "object", properties: { count: { type: "integer" } }, required: ["count"], additionalProperties: false };
 
@@ -56,7 +57,7 @@ test("a manually restarted named workflow job reopens the same conversation afte
   }, { journal });
   snapshot = join(cwd, "snapshot.jsonl");
   await writeFile(snapshot, "");
-  const final = agents.dispatch(request("job", { instance: "bob", context: "fresh", overrides: { tools: ["read", "bash"] } }), controller.signal);
+  const final = agents.replay(request("job", { instance: "bob", context: "fresh", overrides: { tools: ["read", "bash"] } }), controller.signal);
   await Promise.race([started.promise, final.then(() => assert.fail("job finished before restart"))]);
   assert.equal(agents.canControl("job", 1, "restart"), true);
   assert.equal(agents.control("job", 1, "restart"), true);
@@ -76,9 +77,9 @@ test("workflow recovery records only explicitly empty grants as tool-free", asyn
     launches.push(options);
     return { status: "completed", text: "done" };
   }, { journal: { recoverable: true, recordedAgents: [], commitAgent(record) { records.push(record); } } });
-  await agents.dispatch(request("defaults", { agent: "suite-defaults" }), controller.signal);
-  await agents.dispatch(request("empty"), controller.signal);
-  await agents.dispatch(request("profile", { agent: "suite-profile" }), controller.signal);
+  await agents.replay(request("defaults", { agent: "suite-defaults" }), controller.signal);
+  await agents.replay(request("empty"), controller.signal);
+  await agents.replay(request("profile", { agent: "suite-profile" }), controller.signal);
   assert.deepEqual(launches.map(({ useDefaultTools }) => useDefaultTools), [true, undefined, undefined]);
   assert.deepEqual(records.filter(({ kind }) => kind === "start").map(({ toolFree }) => toolFree), [undefined, true, true]);
   const { model, thinking, systemPromptMode, timeoutMs } = launches[2];
@@ -95,7 +96,7 @@ test("workflow overrides affect checkpoint identity and a locked profile cannot 
     return { status: "completed", text: "done" };
   }, { journal: { recoverable: true, recordedAgents: [], capturesAgentInputs: true, commitAgent(record) { records.push(record); } } });
   await writeFile(join(dir, "locked.md"), "---\nname: suite-locked\ndescription: fixture\ntools: []\nallowOverride: false\n---\nOriginal instructions.\n");
-  const dispatch = (key, values) => agents.dispatch(request(key, values), controller.signal);
+  const dispatch = (key, values) => agents.replay(request(key, values), controller.signal);
   await assert.rejects(dispatch("locked", { agent: "suite-locked", overrides: { instructions: "Do something else" } }), /allowOverride: false.*Remove `overrides`/);
   assert.deepEqual(records, []);
   assert.deepEqual(launches, []);
@@ -120,7 +121,7 @@ test("workflow overrides affect checkpoint identity and a locked profile cannot 
     recoverable: true, recordedAgents: records.filter(({ key }) => key === "overridden"),
   }, signal, true);
   t.after(() => resume.close());
-  await assert.rejects(resume.dispatch(request("overridden", { agent: "suite-profile", overrides: { ...overrides, turnBudget: { maxTurns: 3 } } }), signal), /changed since checkpoint/);
+  await assert.rejects(resume.replay(request("overridden", { agent: "suite-profile", overrides: { ...overrides, turnBudget: { maxTurns: 3 } } }), signal), /changed since checkpoint/);
 });
 
 test("isolated overrides cannot add local tools, extension code, or new prompt file access", async (t) => {
@@ -130,7 +131,7 @@ test("isolated overrides cannot add local tools, extension code, or new prompt f
     return { status: "completed", text: "done" };
   }, { isolated: true });
   await writeFile(join(dir, "narrow.md"), "---\nname: suite-narrow\ndescription: Fixture\ntools: [read]\nextensions: []\n---\nFixture.\n");
-  const dispatch = (key, overrides, agent = "suite-reviewer") => agents.dispatch(request(key, { agent, overrides }), controller.signal);
+  const dispatch = (key, overrides, agent = "suite-reviewer") => agents.replay(request(key, { agent, overrides }), controller.signal);
   await assert.rejects(dispatch("tool", { tools: ["write"] }), /overrides.tools may only remove/);
   await assert.rejects(dispatch("extension", { extensions: ["new.mjs"] }), /overrides.extensions may only remove/);
   await assert.rejects(dispatch("memory", { memory: { scope: "user", path: ".sensitive" } }), /overrides.memory cannot select a new file/);
@@ -150,7 +151,7 @@ test("workflow agents with extension startup code are never recorded as tool-fre
   }, { journal: { recordedAgents: [], commitAgent(record) { records.push(record); } } });
   await writeFile(join(dir, "..", "local.ts"), "export default () => {};\n");
   await writeFile(join(dir, "local.md"), "---\nname: suite-local\ndescription: Fixture\ntools: []\nextensions: [local.ts]\n---\nFixture.\n");
-  assert.deepEqual(await agents.dispatch(request("local", { agent: "suite-local" }), controller.signal), { status: "completed", value: "done" });
+  assert.deepEqual(await agents.replay(request("local", { agent: "suite-local" }), controller.signal), { status: "completed", value: "done" });
   assert.deepEqual(launches[0].extensions, [{ path: join(dir, "..", "local.ts"), sha256: launches[0].extensions[0].sha256 }]);
   assert.match(launches[0].extensions[0].sha256, /^[0-9a-f]{64}$/);
   assert.equal(records.find(({ kind }) => kind === "start").toolFree, undefined);
@@ -163,8 +164,8 @@ test("recoverable workflows refuse a fork profile unless the call explicitly sta
     return { status: "completed", text: "done" };
   }, { journal: { recoverable: true, recordedAgents: [], commitAgent() {} } });
   await writeFile(join(dir, "fork.md"), "---\nname: suite-fork\ndescription: Fixture\ntools: []\ndefaultContext: fork\n---\nFixture.\n");
-  await assert.rejects(agents.dispatch(request("fork", { agent: "suite-fork" }), controller.signal), /require context: "fresh"/);
-  await agents.dispatch(request("fresh", { agent: "suite-fork", context: "fresh" }), controller.signal);
+  await assert.rejects(agents.replay(request("fork", { agent: "suite-fork" }), controller.signal), /require context: "fresh"/);
+  await agents.replay(request("fresh", { agent: "suite-fork", context: "fresh" }), controller.signal);
   assert.equal(launches.length, 1);
   assert.equal(launches[0].parentContext, undefined);
 });
@@ -173,7 +174,7 @@ test("bad output schemas are refused before creating attempts or committing jour
   const { agents, controller } = await setup(t, () => assert.fail("invalid schema launched a child"), {
     journal: { recordedAgents: [], commitAgent() { assert.fail("invalid schema reached the journal"); } },
   });
-  const dispatch = (outputSchema) => agents.dispatch(request("invalid", { outputSchema }), controller.signal);
+  const dispatch = (outputSchema) => agents.replay(request("invalid", { outputSchema }), controller.signal);
   await assert.rejects(dispatch(true), /must be a JSON Schema object/);
   await assert.rejects(dispatch({ type: "integer", minimun: 0 }), /unknown keyword/);
   await assert.rejects(dispatch({ type: "array", items: { $ref: "https://example.invalid/schema" } }), /does not support \$ref/);
@@ -192,7 +193,7 @@ test("structured values are checked without coercion before journal settlement",
     assert.ok(outputSchema);
     return { status: "completed", text: "never used", value: values.shift() };
   }, { journal: { recordedAgents: [], commitAgent(record) { records.push(record); } } });
-  const dispatch = (key, schema) => agents.dispatch(request(key, { outputSchema: schema }), controller.signal);
+  const dispatch = (key, schema) => agents.replay(request(key, { outputSchema: schema }), controller.signal);
   assert.match((await dispatch("wrong-type", outputSchema)).message, /\/value\/count must be integer/);
   assert.match((await dispatch("extra", outputSchema)).message, /additional properties/);
   assert.match((await dispatch("oversize", { type: "string" })).message, /exceeds 48 KiB/);
@@ -217,32 +218,32 @@ test("the output schema is fingerprinted and replays must satisfy it before new 
     return agents;
   };
   const first = register([], launch);
-  assert.deepEqual(await first.dispatch(request("review", { outputSchema }), signal), { status: "completed", value: { count: 3 } });
+  assert.deepEqual(await first.replay(request("review", { outputSchema }), signal), { status: "completed", value: { count: 3 } });
   const [start, settled] = records;
   const noRun = () => assert.fail("checkpoint unexpectedly launched a child");
   const changed = register([start, settled], noRun);
   const changedSchema = { ...outputSchema, properties: { count: { type: "number" } } };
-  await assert.rejects(changed.dispatch(request("review", { outputSchema: changedSchema }), signal), /changed since checkpoint/);
+  await assert.rejects(changed.replay(request("review", { outputSchema: changedSchema }), signal), /changed since checkpoint/);
   const corrupt = register([start, { ...settled, payload: '{"status":"completed","value":{"count":"3"}}' }], noRun);
-  await assert.rejects(corrupt.dispatch(request("review", { outputSchema }), signal), /invalid structured output in its checkpoint/);
+  await assert.rejects(corrupt.replay(request("review", { outputSchema }), signal), /invalid structured output in its checkpoint/);
   assert.match(corrupt.failure().message, /invalid structured output/);
-  await assert.rejects(corrupt.dispatch(request("new-work"), signal), /invalid structured output/);
+  await assert.rejects(corrupt.replay(request("new-work"), signal), /invalid structured output/);
   assert.equal(records.length, 2);
 });
 
 test("workflow-owned agent activities require a grant, a stable unique key, and an attached definition", async (t) => {
   const run = () => assert.fail("disallowed or malformed job launched");
   const disabled = await setup(t, run, { allowed: false });
-  await assert.rejects(disabled.agents.dispatch(request("test"), disabled.controller.signal), /Declare "agent"/);
+  await assert.rejects(disabled.agents.replay(request("test"), disabled.controller.signal), /Declare "subagent"/);
   const { agents, controller } = await setup(t, run);
-  const dispatch = (key, values) => agents.dispatch(request(key, values), controller.signal);
+  const dispatch = (key, values) => agents.dispatch({ name: "subagent", sequence: 1, input: { tasks: [request(key, values).input] } }, controller.signal);
   await assert.rejects(dispatch("invalid key"), /key must be unique/);
   await assert.rejects(dispatch("invalid-input", { timeoutMs: 1 }), /key must be unique/);
   await assert.rejects(dispatch("supervised", { agent: "suite-supervised" }), /attached-only/);
   await assert.rejects(dispatch("supervised"), /already submitted/);
 });
 
-test("an uncaught script error drains sixteen attached agents without starting queued children", async (t) => {
+test("an uncaught script error drains sixteen attached agents without starting queued children", { timeout: 5000 }, async (t) => {
   const full = Promise.withResolvers();
   const cleaned = Promise.withResolvers();
   let launched = 0;
@@ -255,14 +256,22 @@ test("an uncaught script error drains sixteen attached agents without starting q
     await cleaned.promise;
     return { status: "cancelled", text: "Cancelled" };
   }, { journal: { recordedAgents: [], commitAgent(record) { records.push(record); } } });
-  const compiled = compileWorkflow(`export const meta = { name: "cancel", description: "Check queue cleanup" };
-    for (let i = 0; i < 20; i++) void activity("agent", { key: "agent-" + i, agent: "suite-reviewer", task: "Review" });
-    await activity("barrier", null);
+  const compiled = compileWorkflow(`export const meta = { name: "cancel", description: "Check queue cleanup", tools: ["read", "subagent"] };
+    void tools.subagent({ tasks: Array.from({ length: 20 }, (_, i) => ({ key: "agent-" + i, agent: "suite-reviewer", task: "Review" })) });
+    await tools.read({ path: "barrier" });
     throw new Error("Script stopped");`);
   let finished = false;
-  const running = compiled.run(null, { dispatch: () => full.promise, dispatchAgent: agents.dispatch, signal: controller.signal }).then((result) => { finished = true; return result; });
+  const running = compiled.run(null, {
+    dispatch: (_request, signal) => new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      void full.promise.then(resolve);
+    }),
+    dispatchAgent: agents.dispatch,
+    signal: controller.signal,
+  }).then((result) => { finished = true; return result; });
+  t.after(() => { cleaned.resolve(); controller.abort(); });
   try {
-    await full.promise;
+    await Promise.race([full.promise, running.then((result) => assert.fail(`No full wave: ${result.error}`))]);
     await new Promise(setImmediate);
     assert.equal(cancelled, 16);
     assert.equal(finished, false);

@@ -60,7 +60,7 @@ test("subagent runs shows open tasks once and transitions to workspace history w
   let current = { runId: "live-batch", attached: true, resultsReady: false, tasks: [{
     agent: "architect", status: "running", taskIndex: 0, historyId: run.id, instance: "bob", model: "provider/primary",
   }] };
-  const ui = harness(cwd, (dir) => dir === cwd ? current : undefined);
+  const ui = harness(cwd, (dir) => dir === cwd && current ? [current] : []);
   const opened = ui.open();
   t.after(ui.shutdown);
   assert.match(ui.draw(), /\[Open\] architect \[bob\].*running.*provider\/primary/);
@@ -92,7 +92,7 @@ test("subagent runs shows open tasks once and transitions to workspace history w
 test("subagent runs remains empty without records and does not open outside a trusted terminal", async (t) => {
   const cwd = realpathSync(await mkdtemp(join(tmpdir(), "factorio-runs-empty-")));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const ui = harness(cwd, () => undefined);
+  const ui = harness(cwd, () => []);
   await ui.open({ mode: "rpc" });
   await ui.open({ isProjectTrusted: () => false });
   assert.match(ui.notices[0], /terminal UI/);

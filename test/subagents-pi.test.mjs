@@ -25,12 +25,16 @@ function toolDelta(name, args, id = `call_${name}`) {
   return { role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] };
 }
 function call(res, name, args, id) {
+  if (name === "subagent" && !args.tasks) {
+    const { timeoutMs, ...task } = args;
+    args = { ...(timeoutMs !== undefined && { timeoutMs }), tasks: [task] };
+  }
   chunk(res, toolDelta(name, args, id));
   chunk(res, {}, "tool_calls");
 }
 
 const scenarios = [
-  { name: "real Pi declares only the two-field chat launcher and runs a locked profile", basic: true },
+  { name: "real Pi declares only the task-array subagent tool and runs a locked profile", basic: true },
   { name: "real parent and child Pi: native read and caller questionnaire", checkProgress: true },
   { name: "real parallel Pi children queue Ask and get only their own reply in input order", parallel: true },
   { name: "real Pi exposes ask_supervisor only to the granted child and resumes it under wait", supervised: true },
@@ -46,7 +50,7 @@ const scenarios = [
   { name: "real Pi does not try a fallback model after a child tool ran", fallbackModel: true, afterTool: true },
   { name: "real nested Pi routes supervisor to its immediate caller and Ask to the root", nesting: true },
   { name: "real Pi connects only selected child MCP servers and calls their granted tools", childMcp: true },
-  { name: "real Pi inherits personal extensions when omitted and suppresses them for an empty list", ambientExtensions: true },
+  { name: "real Pi waits for a late personal tool and suppresses discovery for an empty extension list", ambientExtensions: true },
   { name: "real Pi loads explicit extensions only in the child and rejects missing custom tools", childExtensions: true },
   { name: "real Pi distinguishes omitted, empty, null and explicit child tools", toolDefaults: true },
   { name: "real Pi enforces child tool and turn budgets", budgets: true },
@@ -152,15 +156,15 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       if (basic) {
         if (!child) {
-          assert.ok(!names.includes("subagent"));
-          const launcher = tools.find(({ function: { name } }) => name === "subagent_run").function.parameters;
-          assert.deepEqual(Object.keys(launcher.properties), ["agent", "task"]);
-          assert.deepEqual(launcher.required, ["agent", "task"]);
+          const launcher = tools.find(({ function: { name } }) => name === "subagent").function.parameters;
+          assert.deepEqual(Object.keys(launcher.properties), ["timeoutMs", "continueFrom", "attachedOnly", "tasks"]);
+          assert.deepEqual(launcher.required, ["tasks"]);
           assert.equal(launcher.additionalProperties, false);
+          assert.deepEqual(launcher.properties.tasks.items.required, ["agent", "task"]);
           if (last.role === "tool") {
             assert.equal(textOf(last), "READ FIXTURE");
             answer(res, "PARENT FINISHED");
-          } else call(res, "subagent_run", { agent: "fixture", task: firstTask });
+          } else call(res, "subagent", { tasks: [{ agent: "fixture", task: firstTask }] });
         } else if (last.role !== "tool") {
           assert.deepEqual(names, ["read"]);
           assert.equal(textOf(last), firstTask);
@@ -570,12 +574,15 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["grep", "subagent", "questionnaire", "local_fixture"] }));
     await mkdir(join(agentDir, "extensions"));
     await writeFile(join(agentDir, "extensions", "ambient.ts"), `export default (pi) => {
-      for (const name of ["local_fixture", "subagent", "questionnaire"]) pi.registerTool({
+      const register = (name) => pi.registerTool({
         name, label: name, description: "Personal fixture", parameters: { type: "object", properties: {} },
         async execute() { return { content: [{ type: "text", text: "AMBIENT CHILD RESULT" }], details: {} }; },
       });
+      register("subagent");
+      register("questionnaire");
+      pi.on("session_start", () => { setTimeout(() => register("local_fixture"), 150); });
     };`);
-    for (const [agent, config] of Object.entries({ fixture: "", empty: "extensions: []\n" })) {
+    for (const [agent, config] of Object.entries({ fixture: "tools: [grep, local_fixture]\n", empty: "extensions: []\n" })) {
       await writeFile(join(profileRoot, "agents", `${agent}.md`), `---\nname: ${agent}\ndescription: Ambient fixture\ndefaultContext: fresh\n${config}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
     }
   } else if (childExtensions) {
@@ -631,7 +638,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     };`);
     await writeFile(join(profileRoot, "agents", "fixture.md"), "---\nname: fixture\ndescription: Real Pi progress fixture\ntools: [questionnaire, read]\nextensions: []\nsubagentOnlyExtensions: [progress-fixture.ts]\ndefaultContext: fresh\n---\nFACTORIO_CHILD_INSTRUCTIONS\n");
   } else {
-    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "questionnaire" : supervised ? "ask_supervisor, questionnaire" : forkCwd ? "read" : "questionnaire, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskill: profile-fixture\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
+    await writeFile(join(profileRoot, "agents", "fixture.md"), `---\nname: fixture\ndescription: Real Pi fixture\ntools: ${timedWait ? "questionnaire" : supervised ? "ask_supervisor, questionnaire" : forkCwd ? "read" : "questionnaire, read"}\ndefaultContext: ${forkCwd ? "fork" : "fresh"}\n${forkCwd ? "inheritProjectContext: true\ninheritSkills: 'true'\nskills: [profile-fixture]\nmemory: { scope: project, path: MEMORY.md }\n" : ""}---\nFACTORIO_CHILD_INSTRUCTIONS\n`);
   }
   const helper = join(fixture, "parent.ts");
   await writeFile(helper, `export default function (pi) {
@@ -647,8 +654,8 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
   const parent = spawn(process.execPath, [resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
     "--mode", "rpc", "--no-session", "--offline", "--approve", "--no-extensions", "--no-mcp", "--no-context-files",
     "--no-skills", "--no-prompt-templates", "--no-themes",
-    ...(basic ? ["--no-builtin-tools"] : ["--no-tools", "--tools", supervised || timedWait
-      ? "subagent,subagent_reply,subagent_wait,questionnaire" : "subagent,questionnaire,fixture_echo,read"]),
+    "--no-tools", "--tools", basic ? "subagent" : supervised || timedWait
+      ? "subagent,subagent_reply,subagent_wait,questionnaire" : "subagent,questionnaire,fixture_echo,read",
     "--model", "factoriofixture/fixture", "-e", resolve("src/index.ts"), "-e", helper], {
     cwd: fixture, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
       ...(watchdog && { FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS: "700", ...(watchdog === "hard" && { FACTORIO_SUBAGENT_GENERATION_HARD_TIMEOUT_MS: "1200" }), FACTORIO_SUBAGENT_SHELL_TIMEOUT_SECONDS: "1" }) }, stdio: ["pipe", "pipe", "pipe"],
@@ -724,7 +731,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
       && partialResult?.details?.tasks?.[0]?.status === "waiting_for_supervisor"));
   }
   if (basic) {
-    assert.deepEqual(outcomes.map(({ toolName, isError }) => [toolName, isError]), [["subagent_run", false]]);
+    assert.deepEqual(outcomes.map(({ toolName, isError }) => [toolName, isError]), [["subagent", false]]);
     assert.equal(outcomes[0].result.content[0].text, "READ FIXTURE");
     assert.equal(outcomes[0].result.details.model, "factoriofixture/fixture");
     assert.ok(records.some((record) => record.type === "tool_execution_update" && record.partialResult?.details.tasks?.[0]?.model === "factoriofixture/fixture"), "live card receives the confirmed model");
@@ -759,7 +766,7 @@ for (const scenario of scenarios) test(scenario.name, { timeout: 25_000 }, async
     assert.deepEqual((await readFile(mcpMarker, "utf8")).trim().split("\n"), ["selected", "selected"]);
   } else if (ambientExtensions) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
-    assert.deepEqual(outer.result.details.results.map(({ text }) => text), ["AMBIENT CHILD COMPLETE", "NO AMBIENT CODE"]);
+    assert.deepEqual(outer.result.details.results?.map(({ text }) => text), ["AMBIENT CHILD COMPLETE", "NO AMBIENT CODE"], JSON.stringify(outer.result));
   } else if (childExtensions) {
     const outer = outcomes.find(({ toolName }) => toolName === "subagent");
     assert.match(outer.result.content[0].text, /CHILD EXTENSION COMPLETE/);

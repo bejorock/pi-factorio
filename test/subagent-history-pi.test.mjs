@@ -67,15 +67,15 @@ test("real Pi reopens standalone transcripts, blocks interrupted tool work, and 
         return;
       }
       if (last.role === "tool") response(res, { role: "assistant", content: "PARENT DONE" }, "stop");
-      else if (text(last) === "Record") call(res, "subagent", { agent: "pure", task: "ORIGINAL TASK" });
-      else if (text(last) === "Interrupt") call(res, "subagent", { agent: "effect", task: "EFFECTFUL WORK" });
-      else if (text(last) === "Interrupt Pure") call(res, "subagent", { agent: "pure", task: "PURE INTERRUPTED TASK" });
-      else if (text(last) === "Continue Pure") call(res, "subagent", { agent: "pure", task: "NEW TASK AFTER INTERRUPTION", continueFrom: pureInterruptionId });
+      else if (text(last) === "Record") call(res, "subagent", { tasks: [{ agent: "pure", task: "ORIGINAL TASK" }] });
+      else if (text(last) === "Interrupt") call(res, "subagent", { tasks: [{ agent: "effect", task: "EFFECTFUL WORK" }] });
+      else if (text(last) === "Interrupt Pure") call(res, "subagent", { tasks: [{ agent: "pure", task: "PURE INTERRUPTED TASK" }] });
+      else if (text(last) === "Continue Pure") call(res, "subagent", { tasks: [{ agent: "pure", task: "NEW TASK AFTER INTERRUPTION" }], continueFrom: pureInterruptionId });
       else if (text(last) === "History") call(res, "subagent_history", {});
-      else if (text(last) === "Unsafe") call(res, "subagent", { agent: "effect", task: "DO NOT RUN", continueFrom: unsafe });
+      else if (text(last) === "Unsafe") call(res, "subagent", { tasks: [{ agent: "effect", task: "DO NOT RUN" }], continueFrom: unsafe });
       else {
         assert.equal(text(last), "Continue");
-        call(res, "subagent", { agent: "pure", task: "NEW TASK", continueFrom: resume });
+        call(res, "subagent", { tasks: [{ agent: "pure", task: "NEW TASK" }], continueFrom: resume });
       }
     } catch (error) { failure = error; res.end(); interrupted.resolve(); pureInterrupted.resolve(); }
   });

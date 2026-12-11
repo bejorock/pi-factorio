@@ -55,15 +55,13 @@ export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, mosh
   });
 
   const definition: ToolDefinition<typeof todoParameters> = {
-    name: "todo",
-    exposure: moshiCompatibility ? "codemode" : "direct",
-    // Pi can restore a previously active codemode tool on reload; leave it callable but not declared.
-    prepareLoadout: moshiCompatibility ? () => ({ hiddenDeclarations: ["todo"] }) : undefined,
+    name: MOSHI_TODO_TOOL,
+    exposure: "direct",
     label: "Todo",
     description: "Track concrete work on the current session branch. create: pass subject or tasks[]; update: pass id and changed fields, such as status; list: pass view compact for a short in-progress, ready and blocked summary, or full for all matching tasks; get/delete: pass id; clear: reset the whole list. Delete keeps a tombstone.",
     promptSnippet: guidance.promptSnippet ?? "Track concrete multi-step work and report current progress",
     promptGuidelines: guidance.promptGuidelines ?? [
-      "Use todo for concrete multi-step work or a user-requested checklist; skip trivial tasks and long-term project planning.",
+      "Use task_update for concrete multi-step work or a user-requested checklist; skip trivial tasks and long-term project planning.",
       'Use list with view: "compact" to see active, ready and blocked work. Choose the next task yourself. Use get or the full list when you need more detail.',
       "Mark a task in_progress before starting and completed when it is actually finished. Keep one foreground task in progress and never mark unverified or blocked work completed.",
       'Use update with id and status, for example {"action":"update","id":3,"status":"in_progress","activeForm":"testing replay"}.',
@@ -116,10 +114,4 @@ export function registerTodos(pi: ExtensionAPI, observe?: TodoViewObserver, mosh
     },
   };
   pi.registerTool(definition);
-  if (moshiCompatibility) pi.registerTool({
-    ...definition,
-    name: MOSHI_TODO_TOOL,
-    exposure: "model-only",
-    description: `Factorio Todo with Moshi checklist display. ${definition.description}`,
-  });
 }

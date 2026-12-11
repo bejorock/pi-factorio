@@ -17,7 +17,7 @@ export class MissingChildToolError extends Error {
 }
 
 export const HUMAN_QUESTION_TOOL = "questionnaire";
-export const reservedChildTools = ["subagent", "subagent_run", "subagent_wait", "subagent_reply", "list_agents", "structured_output", "workflow_run", "workflow_resume", "workflow_edit_rerun", "workflow_relaunch", "workflow_save", "workflow_status", "factorio_workflow_status", "factorio_workflow_agent_status", "list_factorio_workflows", "list_factorio_workflow_runs", "workflow_validate", "workflow_validate_saved", "workflow_replay_agent", "workflow_replay_phase", "workflow_state"];
+export const reservedChildTools = ["subagent", "subagent_wait", "subagent_reply", "list_agents", "structured_output", "workflow_run", "workflow_resume", "workflow_edit_rerun", "workflow_relaunch", "workflow_save", "factorio_workflow_status", "list_factorio_workflows", "list_factorio_workflow_runs", "workflow_validate", "workflow_replay", "workflow_state"];
 
 export type ToolSpec = { name: string; description: string; parameters: TSchema };
 export type ParentTool = ToolSpec & {
@@ -32,14 +32,17 @@ export function serveParentTools(
   pipe: Duplex,
   config: { instructions: string; turnBudget?: TurnBudget; toolBudget?: ToolBudget; mcp?: ChildMcp[]; systemPromptMode?: "replace"; requiredExtensionTools?: readonly string[]; parentTools: ParentTool[]; outputSchema?: Record<string, unknown>; permissions?: ChildPermissionScope },
   signal: AbortSignal,
-  ready: () => void,
+  onLoaded: () => void,
+  onReady: () => void,
   fail: (error: Error) => void,
-): () => Promise<void> {
+) {
   const tools = new Map(config.parentTools.map((tool) => [tool.name, tool]));
   const send = (value: RecordObject) => sendJsonl(pipe, value, BRIDGE_FRAME_BYTES);
   let current: { id: number; controller: AbortController } | undefined;
   const pending = new Set<Promise<void>>();
   let lastId = 0;
+  let loaded = false;
+  let checking = false;
   let started = false;
   pipe.on("close", () => {
     current?.controller.abort();
@@ -48,9 +51,16 @@ export function serveParentTools(
   readJsonl(pipe, BRIDGE_FRAME_BYTES, (record) => {
     if (signal.aborted) return;
     if (record.version !== BRIDGE_VERSION) throw new Error("Unsupported child tool protocol");
-    if (record.type === "ready" && !started) {
+    if (record.type === "loaded" && !loaded) {
+      loaded = true;
+      onLoaded();
+      return;
+    }
+    if (record.type === "ready" && checking && !started) {
       if (config.permissions && record.permissionsReady !== true) { fail(new MissingChildToolError("Factorio permissions")); return; }
-      started = true; ready(); return;
+      started = true;
+      onReady();
+      return;
     }
     if (record.type === "permissions_unavailable" && !started && config.permissions) {
       fail(new MissingChildToolError("Factorio permissions")); return;
@@ -109,5 +119,12 @@ export function serveParentTools(
     permissions: config.permissions,
     tools: config.parentTools.map(({ name, description, parameters }) => ({ name, description, parameters })),
   }).catch(fail);
-  return async () => { await Promise.allSettled(pending); };
+  return {
+    checkStartup() {
+      if (signal.aborted || !loaded || checking) return;
+      checking = true;
+      void send({ version: BRIDGE_VERSION, type: "check_startup" }).catch(fail);
+    },
+    async drain() { await Promise.allSettled(pending); },
+  };
 }

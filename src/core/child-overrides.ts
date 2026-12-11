@@ -19,7 +19,6 @@ export const childOverridesSchema = Type.Object({
   defaultContext: Type.Optional(Type.Union([Type.Literal("fresh"), Type.Literal("fork")])),
   inheritProjectContext: Type.Optional(Type.Boolean()),
   inheritSkills: Type.Optional(Type.Boolean()),
-  skill: Type.Optional(list()),
   skills: Type.Optional(list()),
   skillPath: Type.Optional(list()),
   defaultReads: Type.Optional(list()),
@@ -68,7 +67,6 @@ export function readChildOverrides(value: unknown): ChildOverrides | undefined {
     const error = Value.Errors(childOverridesSchema, raw)[0];
     throw new Error(`Invalid overrides${error?.instancePath?.replaceAll("/", ".") ?? ""}: ${error?.message ?? "use supported profile settings; name and allowOverride cannot be changed"}.`);
   }
-  if (raw.skill !== undefined && raw.skills !== undefined) throw new Error("Invalid overrides: use skill or skills, not both.");
   if (raw.instructions !== undefined && (!raw.instructions.trim() || Buffer.byteLength(raw.instructions) > instructionBytes || raw.instructions.includes("\0"))) {
     throw new Error("overrides.instructions must be non-blank text of at most 32 KiB without NUL characters.");
   }
@@ -77,8 +75,7 @@ export function readChildOverrides(value: unknown): ChildOverrides | undefined {
     // Omitted keys are untouched. Null intentionally clears memory or category.
     return Object.fromEntries(Object.keys(raw).map((key) => {
       if (key === "instructions") return [key, raw.instructions];
-      const field = key === "skill" ? "skills" : key as keyof AgentSettings;
-      return [field, parsed[field]];
+      return [key, parsed[key as keyof AgentSettings]];
     }));
   } catch (error) {
     throw new Error(`Invalid overrides: ${error instanceof Error ? error.message : "invalid profile settings"}`);

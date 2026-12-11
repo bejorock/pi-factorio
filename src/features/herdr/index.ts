@@ -5,8 +5,8 @@ import type { TodoCounts } from "../todos/events.ts";
 import { createHerdrReporter, findHerdrTarget, type HerdrPresentation } from "./metadata.ts";
 
 const waitingForAnswer = "Waiting for your answer";
-const workflows = new Set(["workflow_run", "workflow_resume", "workflow_edit_rerun", "workflow_relaunch", "workflow_replay_agent", "workflow_replay_phase"]);
-const subagents = new Set(["subagent_run", "subagent", "subagent_wait"]);
+const workflows = new Set(["workflow_run", "workflow_resume", "workflow_edit_rerun", "workflow_relaunch", "workflow_replay"]);
+const subagents = new Set(["subagent", "subagent_wait"]);
 const childStages = new Set([
   "Starting", "Waiting for provider", "Generating response", "Waiting for human", "Waiting for supervisor", "Retrying provider",
   "Compacting context", "Processing tool result", "Finishing", "Running tool",
@@ -40,7 +40,7 @@ function toolDetail(name: string): string {
     case "write": return "Writing files";
     case "edit": return "Editing files";
     case "grep": case "find": case "ls": return "Searching files";
-    case "todo": case "task_update": return "Using Todos";
+    case "task_update": return "Using Todos";
     default: return workflows.has(name) ? "Running workflow" : subagents.has(name) ? "Running subagents" : "Running tool";
   }
 }

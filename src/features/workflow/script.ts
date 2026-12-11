@@ -3,6 +3,8 @@ import { parse } from "acorn";
 import type { Expression, Node, Program } from "acorn";
 import { runWorkflow } from "./engine.ts";
 import type { WorkflowContext, WorkflowOptions, WorkflowResult } from "./engine.ts";
+import { resolveWorkflowGrants } from "./grants.ts";
+import { createWorkflowTools, WORKFLOW_SUBAGENT } from "./tool-api.ts";
 
 export interface WorkflowMetadata {
   readonly name: string;
@@ -33,22 +35,10 @@ export interface CompiledWorkflow {
 
 type ScriptBody = (
   args: unknown,
-  activity: WorkflowContext["activity"],
+  tools: ReturnType<typeof createWorkflowTools>,
   phase: (title: string) => void,
   signal: AbortSignal,
-  state?: ReturnType<typeof scriptState>,
 ) => Promise<unknown>;
-
-function scriptState(activity: WorkflowContext["activity"]) {
-  return Object.freeze({
-    get: (key: string) => activity("workflow_state", { op: "get", key }),
-    set: (key: string, value: unknown, { expectedRevision }: { expectedRevision?: number | null } = {}) =>
-      activity("workflow_state", { op: "set", key, value, ...(expectedRevision !== undefined && { expectedRevision }) }),
-    delete: (key: string, { expectedRevision }: { expectedRevision?: number | null } = {}) =>
-      activity("workflow_state", { op: "delete", key, ...(expectedRevision !== undefined && { expectedRevision }) }),
-    list: (options: { prefix?: string; after?: string; limit?: number } = {}) => activity("workflow_state", { ...options, op: "list" }),
-  });
-}
 
 export function parseWorkflow(source: string, filename = "workflow.js") {
   let program: Program;
@@ -112,6 +102,7 @@ export function parseWorkflow(source: string, filename = "workflow.js") {
   for (const entry of tools?.elements ?? []) {
     const name = literalText(entry?.type === "SpreadElement" ? undefined : entry, "Workflow tool name");
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) return invalid(`Invalid workflow tool name: ${name}.`, entry ?? undefined);
+    if (name === "agent" || name === "agent_group") return invalid(`Workflow tool "${name}" was removed; declare "subagent" and call tools.subagent({ tasks: [...] }).`, entry ?? undefined);
     if (toolNames.has(name)) return invalid(`Duplicate workflow tool: ${name}.`, entry ?? undefined);
     toolNames.add(name);
   }
@@ -121,13 +112,13 @@ export function parseWorkflow(source: string, filename = "workflow.js") {
   if (isolated && (isolated.type !== "Literal" || typeof isolated.value !== "boolean")) return invalid("Workflow isolated must be a boolean literal.", isolated);
   const agentReplay = fields.get("agentReplay");
   if (agentReplay && (agentReplay.type !== "Literal" || typeof agentReplay.value !== "boolean")) return invalid("Workflow agentReplay must be a boolean literal.", agentReplay);
-  if (agentReplay?.value === true && (recoverable?.value !== true || isolated?.value === true || !toolNames.has("agent"))) {
-    return invalid('agentReplay requires a saved, recoverable workflow with the "agent" grant.', agentReplay);
+  if (agentReplay?.value === true && (recoverable?.value !== true || isolated?.value === true || !toolNames.has(WORKFLOW_SUBAGENT))) {
+    return invalid('agentReplay requires a saved, recoverable workflow with the "subagent" grant.', agentReplay);
   }
   const parallelRelaunch = fields.get("parallelRelaunch");
   if (parallelRelaunch && (parallelRelaunch.type !== "Literal" || typeof parallelRelaunch.value !== "boolean")) return invalid("Workflow parallelRelaunch must be a boolean literal.", parallelRelaunch);
-  if (parallelRelaunch?.value === true && (isolated?.value !== true || recoverable?.value !== true || toolNames.size !== 1 || !toolNames.has("agent"))) {
-    return invalid('parallelRelaunch requires an isolated, recoverable workflow with only the "agent" grant.', parallelRelaunch);
+  if (parallelRelaunch?.value === true && (isolated?.value !== true || recoverable?.value !== true || toolNames.size !== 1 || !toolNames.has(WORKFLOW_SUBAGENT))) {
+    return invalid('parallelRelaunch requires an isolated, recoverable workflow with only the "subagent" grant.', parallelRelaunch);
   }
   if (toolNames.has("workflow_state") && (recoverable?.value !== true || agentReplay?.value === true || parallelRelaunch?.value === true)) {
     return invalid('workflow_state requires recoverable: true and cannot be combined with selective replay or relaunch.', tools);
@@ -151,14 +142,16 @@ export function parseWorkflow(source: string, filename = "workflow.js") {
 export function compileWorkflow(source: string, filename = "workflow.js"): CompiledWorkflow {
   const { meta, body } = parseWorkflow(source, filename);
   if (meta.isolated) throw new Error("Isolated workflows require the isolated runtime.");
+  const grants = resolveWorkflowGrants(meta.tools);
   const script = compileFunction(
-    `return async (args, activity, phase, signal${meta.tools?.includes("workflow_state") ? ", state" : ""}) => {\n"use strict";\n${body}\n};`,
+    `return async (args, tools, phase, signal) => {\n"use strict";\n${body}\n};`,
     [], { filename, lineOffset: -2 },
   )() as ScriptBody;
-  return wrapWorkflow(meta, script);
+  return wrapWorkflow(meta, (input, dispatch, phase, signal) => script(input, createWorkflowTools(grants, dispatch), phase, signal));
 }
 
-export function wrapWorkflow(meta: WorkflowMetadata, script: ScriptBody): CompiledWorkflow {
+type RunBody = (args: unknown, dispatch: WorkflowContext["activity"], phase: (title: string) => void, signal: AbortSignal) => Promise<unknown>;
+export function wrapWorkflow(meta: WorkflowMetadata, script: RunBody): CompiledWorkflow {
   const titles = new Set(meta.phases);
   return Object.freeze({
     meta,
@@ -194,7 +187,7 @@ export function wrapWorkflow(meta: WorkflowMetadata, script: ScriptBody): Compil
         try {
           publish("running");
           signal.throwIfAborted();
-          return await script(input, activity, phase, signal, meta.tools?.includes("workflow_state") ? scriptState(activity) : undefined);
+          return await script(input, activity, phase, signal);
         } finally {
           open = false;
         }

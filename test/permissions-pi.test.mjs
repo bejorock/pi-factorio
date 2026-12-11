@@ -57,11 +57,11 @@ async function start(t, { trusted = true, user = userRules, project = projectRul
     const grant = name === "worker" ? "write" : "read";
     await put(join(files, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Permission integration fixture\nmodel: permissionfixture/fixture\ntools: [${grant}]\nextensions: []\ndefaultContext: fresh\n---\n${profileMarker} ${name}\n`);
   }
-  await put(join(files, "workflows", "review.js"), `export const meta = { name: "review", description: "Verify policy on both workflow routes", tools: ["read", "agent"] };
-const good = await activity("read", { path: "readable.txt" });
+  await put(join(files, "workflows", "review.js"), `export const meta = { name: "review", description: "Check direct tool and child policies", tools: ["read", "subagent"] };
+const good = await tools.read({ path: "readable.txt" });
 let blocked;
-try { await activity("read", { path: "blocked.txt" }); } catch (error) { blocked = error.message; }
-const child = await activity("agent", { key: "leaf", agent: "worker", task: "CHILD WRITE", cwd: "inner" });
+try { await tools.read({ path: "blocked.txt" }); } catch (error) { blocked = error.message; }
+const [child] = await tools.subagent({ tasks: [{ key: "leaf", agent: "worker", task: "CHILD WRITE", cwd: "inner" }] });
 return [good.content[0].text, blocked, child.value ?? child.message].join(" | ");`);
   const requests = [];
   let failure;
@@ -85,7 +85,7 @@ return [good.content[0].text, blocked, child.value ?? child.message].join(" | ")
       if (last.role !== "tool") {
         if (job === "ROOT WRITE" || job === "CHILD WRITE") next = tool("write", { path: target, content: allowed });
         else if (job === "ROOT DENY") next = tool("write", { path: "never.txt", content: "MUST NOT WRITE" });
-        else if (job === "DO CHILD") next = tool("subagent", { agent: "worker", task: "CHILD WRITE", cwd: "inner" });
+        else if (job === "DO CHILD") next = tool("subagent", { tasks: [{ agent: "worker", task: "CHILD WRITE", cwd: "inner" }] });
         else if (job === "WORKFLOW") next = tool("workflow_run", { name: "review" });
         else if (job !== "CHECK LOADOUT") throw new Error(`Unexpected fixture task ${job}`);
       }

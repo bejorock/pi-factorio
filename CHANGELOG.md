@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.7.0]
+
+- **Subagents:** Independent standalone batches can overlap under a shared four-worker limit. `/subagent-runs` shows all open batches.
+- **Workflows:** Saved and inline scripts use the same tool API. Delegated jobs are recorded as part of the workflow and return results in input order.
+- **Child startup and recovery:** Subagents wait for granted extension tools before the first model prompt. When `extensions` is omitted, new recoverable workflows discover the same personal extensions as ordinary children. Recovery checks the selection, Pi version, entry files, and package manifests; it does not check transitive imports.
+
+### Breaking changes and migration
+
+Update saved workflows, agent profiles, tool grants, and permission rules before upgrading. Removed names and call shapes have no aliases.
+
+| Before | Use in 0.7.0 |
+| --- | --- |
+| `subagent_run` or a single top-level `subagent` task | `subagent({ tasks: [{ agent, task }] })` |
+| `activity(name, input)` in a workflow script | `tools.<name>(input)`; declare the tool in `meta.tools` |
+| Workflow `agent`, `agent_group`, or `activity("subagent", ...)` | Declare `subagent` and call `tools.subagent({ tasks: [...] })`; each task needs a stable `key` |
+| Workflow `state.get`, `state.set`, `state.delete`, `state.list` | `tools.workflow_state({ op, ... })` |
+| `workflow_validate_saved({ name })` | `workflow_validate({ name })`; use `{ source }` for inline scripts |
+| `factorio_workflow_agent_status({ runId, agentKey })` | `factorio_workflow_status({ runId, agentKey })` |
+| `workflow_replay_agent` and `workflow_replay_phase` | `workflow_replay({ runId, key })` or `workflow_replay({ runId, phase })` |
+| `todo` and an update with `status: "deleted"` | `task_update` in Pi and Moshi; use `action: "delete"` to remove a task |
+| Notes `read_whole` or `read_page` | `notes({ action: "read", ... })`; add `offset` or `limit` for lines, or `versionId` for a saved revision. Use the current read's `ref` to edit a draft. |
+| Agent profile or override `skill` | `skills` |
+
+Validate migrated workflow scripts and start a fresh run; changed scripts cannot resume old checkpoints. Existing run history is not rewritten. Set `extensions: []` on intentionally tool-free children to keep personal extensions out.
+
 ## [0.6.0]
 
 - **Agent task and Notes reads:** Todo list groups ready and blocked work and names unfinished prerequisites. Use `view: "compact"` for a bounded summary without changing full list results. Notes search returns references for stable-ID reads and revision-checked draft edits. On an updated Hub, page through a note by that reference without mixing revisions. Notes results also supply Markdown handoff links that can be copied into Todo descriptions.

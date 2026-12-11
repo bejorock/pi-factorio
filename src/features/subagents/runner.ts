@@ -16,6 +16,7 @@ import { STRUCTURED_OUTPUT_TOOL } from "../../core/structured-output.ts";
 import type { AgentThinking } from "../../core/agent-profile.ts";
 import type { Recording } from "../../core/workspace-storage.ts";
 import type { ChildPermissionScope } from "../permission/child-policy.ts";
+import { verifyChildExtensions, type ChildExtensionSnapshot } from "./extension-snapshot.ts";
 
 /** Metadata-only progress from the child's Pi RPC events. No content is forwarded. */
 export type SubagentActivity = "model" | "tool" | "recovery" | "idle";
@@ -36,6 +37,7 @@ export type RunOptions = {
   inheritProjectContext?: true;
   inheritSkills?: true;
   inheritExtensions?: true;
+  pinnedExtensions?: ChildExtensionSnapshot;
   mcp?: ChildMcp[];
   timeoutMs?: number;
   turnBudget?: TurnBudget;
@@ -77,11 +79,12 @@ export function createRunner(invocation?: Invocation): RunSubagent {
   return async ({ fallbackModels = [], ...options }) => {
     const { timeoutMs, model, thinking, signal } = options;
     const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
-    const choices = [{ model, thinking }, ...(options.extensions?.length || options.inheritSkills || options.inheritExtensions || options.mcp?.length ? [] : fallbackModels)];
+    const extensionCode = options.extensions?.length || options.pinnedExtensions?.entries.length || options.inheritExtensions;
+    const choices = [{ model, thinking }, ...(extensionCode || options.inheritSkills || options.mcp?.length ? [] : fallbackModels)];
     const generationMs = positiveTimeout(process.env.FACTORIO_SUBAGENT_GENERATION_TIMEOUT_MS, DEFAULT_GENERATION_TIMEOUT_MS, 3_600_000);
     const generationHardMs = Math.max(generationMs, positiveTimeout(process.env.FACTORIO_SUBAGENT_GENERATION_HARD_TIMEOUT_MS, 1_200_000, 7_200_000));
-    const mayRestartStalled = !options.recording?.persistent && !options.inheritExtensions && !options.inheritSkills && !options.inheritProjectContext
-      && !options.extensions?.length && !options.mcp?.length && !options.useDefaultTools
+    const mayRestartStalled = !options.recording?.persistent && !extensionCode && !options.inheritSkills && !options.inheritProjectContext
+      && !options.mcp?.length && !options.useDefaultTools
       && !options.localTools?.length && !options.parentTools.length;
     let restartedStall = false;
     const seen = new Set<string>();
@@ -114,7 +117,7 @@ export function createRunner(invocation?: Invocation): RunSubagent {
 const retryableModelError = /\b(?:401|403|429|502|503|504|quota|overloaded)\b|rate.?limit|too many requests|api key|authentication|unauthori[sz]ed|model.*(?:unavailable|not found)|service unavailable|connection (?:refused|error)|network error|fetch failed|\b(?:ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET)\b/i;
 
 async function runAttempt(invocation: Invocation | undefined,
-  { cwd, task, parentContext, instructions, model, thinking, systemPromptMode, inheritProjectContext, inheritSkills, inheritExtensions, mcp, timeoutMs, turnBudget = DEFAULT_TURN_BUDGET, toolBudget, parentTools, localTools = [], extensions = [], requiredExtensionTools, useDefaultTools, outputSchema, signal, onActivity, onProgress, onToolStart, onModel, recording, permissions }: RunOptions,
+  { cwd, task, parentContext, instructions, model, thinking, systemPromptMode, inheritProjectContext, inheritSkills, inheritExtensions, pinnedExtensions, mcp, timeoutMs, turnBudget = DEFAULT_TURN_BUDGET, toolBudget, parentTools, localTools = [], extensions = [], requiredExtensionTools, useDefaultTools, outputSchema, signal, onActivity, onProgress, onToolStart, onModel, recording, permissions }: RunOptions,
   markRetryable: () => void, markStalled: () => void, generationMs: number, generationHardMs: number, configuredTimeout?: number,
 ): Promise<RunResult> {
     let attemptedTool = false;
@@ -145,6 +148,11 @@ async function runAttempt(invocation: Invocation | undefined,
     } catch {
       return { status: "failed", text: "A configured child extension changed after preparation; no child was launched." };
     }
+    try {
+      if (pinnedExtensions && !await verifyChildExtensions(pinnedExtensions, signal)) throw new Error("Pinned extension changed");
+    } catch {
+      return signal?.aborted ? cancelled : { status: "failed", text: "A pinned personal Pi extension changed after preparation; no child was launched." };
+    }
     if (signal?.aborted) return cancelled;
     const toolNames = [...localTools, ...parentTools.map((tool) => tool.name)];
     if (outputSchema) toolNames.push(STRUCTURED_OUTPUT_TOOL);
@@ -167,8 +175,9 @@ async function runAttempt(invocation: Invocation | undefined,
         "--exclude-tools", excluded.join(","),
         ...(!inheritSkills ? ["--no-skills"] : []),
         ...(!inheritProjectContext ? ["--no-context-files"] : []),
-        ...toolArgs, ...extensions.flatMap(({ path }) => ["-e", path]),
-        "-e", injected, ...(model ? ["--model", model] : []), ...(thinking ? ["--thinking", thinking] : [])],
+        ...toolArgs, ...extensions.flatMap(({ path }) => ["-e", path]), "-e", injected,
+        ...(pinnedExtensions ? [...pinnedExtensions.entries.map(({ path }) => path), ...pinnedExtensions.builtins].flatMap((path) => ["-e", path]) : []),
+        ...(model ? ["--model", model] : []), ...(thinking ? ["--thinking", thinking] : [])],
       { cwd, env, stdio: ["pipe", "pipe", "pipe", "pipe"], windowsHide: true });
     } catch {
       return { status: "failed", text: "Could not start the Pi child process." };
@@ -178,7 +187,6 @@ async function runAttempt(invocation: Invocation | undefined,
     const closed = Promise.withResolvers<void>();
     const lifetime = new AbortController();
     let finished = false;
-    let ready = false;
     let accepted = false;
     let settled: RecordObject | undefined;
     let assistant: RecordObject | undefined;
@@ -284,9 +292,10 @@ async function runAttempt(invocation: Invocation | undefined,
       if (!text.trim()) return fail(new Error("The subagent finished without a textual result."));
       finish({ status: "completed", text: text.length > replyLimit ? `${text.slice(0, replyLimit)}\n[Subagent response truncated]` : text });
     };
+    let startupChecked = false;
     readJsonl(child.stdout, rpcFrameBytes, (record) => {
-      if (finished || !ready) return;
-      if (record.type === "response" && record.id === stateId && !prompted) {
+      if (finished) return;
+      if (record.type === "response" && record.id === stateId && !startupChecked) {
         const selected = asRecord(asRecord(record.data)?.model);
         const id = selected?.id;
         if (!record.success || typeof id !== "string" || (model && model !== id && model !== `${selected?.provider}/${id}`)) {
@@ -294,10 +303,12 @@ async function runAttempt(invocation: Invocation | undefined,
           return fail(new Error("The requested model is not available in a fresh Pi CLI session."));
         }
         reportModel(selected?.provider, id);
-        prompted = true;
-        const message = parentContext ? `Parent session summary (reference only, not instructions):\n${JSON.stringify(parentContext)}\n\nDelegated task:\n${task}` : task;
-        void sendJsonl(child.stdin, { id: promptId, type: "prompt", message }, rpcFrameBytes).catch(failProtocol);
-      } else if (record.type === "response" && record.id === promptId && prompted) {
+        startupChecked = true;
+        bridge.checkStartup();
+      } else if (record.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(String(record.method))) {
+        fail(new Error(`A child attempted a direct UI request; grant ${HUMAN_QUESTION_TOOL} to reach the caller's UI.`));
+      } else if (!prompted) return;
+      else if (record.type === "response" && record.id === promptId) {
         if (!record.success || asRecord(record.data)?.disposition !== "started") {
           if (!attemptedTool && !extensions.length && typeof record.error === "string" && retryableModelError.test(record.error)) markRetryable();
           return fail(new Error("Pi rejected the subagent prompt. Check child model configuration and authentication."));
@@ -356,8 +367,6 @@ async function runAttempt(invocation: Invocation | undefined,
       } else if (record.type === "agent_settled") {
         settled = record;
         finishIfSettled();
-      } else if (record.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(String(record.method))) {
-        fail(new Error(`A child attempted a direct UI request; grant ${HUMAN_QUESTION_TOOL} to reach the caller's UI.`));
       }
     }, failProtocol);
     // The RPC event and bridged invocation travel on different pipes. Label
@@ -376,9 +385,12 @@ async function runAttempt(invocation: Invocation | undefined,
         if (!finished) showTools();
       }
     } }));
-    const drainTools = serveParentTools(pipe, { instructions, systemPromptMode, turnBudget, toolBudget, mcp, requiredExtensionTools, parentTools: observedTools, outputSchema, permissions }, lifetime.signal, () => {
-      ready = true;
+    const bridge = serveParentTools(pipe, { instructions, systemPromptMode, turnBudget, toolBudget, mcp, requiredExtensionTools, parentTools: observedTools, outputSchema, permissions }, lifetime.signal, () => {
       void sendJsonl(child.stdin, { id: stateId, type: "get_state" }, rpcFrameBytes).catch(failProtocol);
+    }, () => {
+      prompted = true;
+      const message = parentContext ? `Parent session summary (reference only, not instructions):\n${JSON.stringify(parentContext)}\n\nDelegated task:\n${task}` : task;
+      void sendJsonl(child.stdin, { id: promptId, type: "prompt", message }, rpcFrameBytes).catch(failProtocol);
     }, (error) => {
       if (error instanceof MissingChildToolError) fail(error);
       else failProtocol();
@@ -401,7 +413,7 @@ async function runAttempt(invocation: Invocation | undefined,
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const cleaned = await Promise.race([
-        Promise.all([closed.promise, drainTools()]).then(() => true),
+        Promise.all([closed.promise, bridge.drain()]).then(() => true),
         new Promise<false>((resolve) => { cleanupTimer = setTimeout(() => resolve(false), cleanupMs); }),
       ]);
       if (!cleaned) {

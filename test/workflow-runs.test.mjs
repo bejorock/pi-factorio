@@ -90,7 +90,7 @@ test("workflow-runs lists workspace history across branches and excludes standal
   await open;
 });
 
-test("active detail follows phase, pending activity and final status without polling or cancellation", async (t) => {
+test("active detail follows phase, pending activity and final status without polling or cancellation", { timeout: 5_000 }, async (t) => {
   const h = await setup(t);
   let dispatches = 0;
   const first = Promise.withResolvers(), second = Promise.withResolvers();
@@ -100,20 +100,27 @@ test("active detail follows phase, pending activity and final status without pol
     started[i].resolve();
     return await [first.promise, second.promise][i];
   };
-  await h.save(`phase("Gather"); await activity("read", { path: "private path" });\nphase("Review"); await activity("subagent", { agent: "PRIVATE_AGENT", task: "PRIVATE_TASK" });`);
+  await h.save(`phase("Gather"); await tools.read({ path: "private path" });\nphase("Review"); await tools.grep({ pattern: "PRIVATE_PATTERN" });`, ["read", "grep"]);
   const run = h.run();
-  await started[0].promise;
+  const launchFailed = run.then((result) => assert.fail(`Tool never reached fixture: ${result.content[0].text}`));
+  await Promise.race([started[0].promise, launchFailed]);
   const open = h.show();
+  t.after(async () => {
+    const aborted = { result: { content: [] }, isError: false };
+    first.resolve(aborted); second.resolve(aborted);
+    h.shutdown();
+    await Promise.all([open, run]);
+  });
   assert.match(h.text(), /live — running[\s\S]*Current phase: Gather[\s\S]*#1 read — running/);
   const renders = h.holder.renders;
   first.resolve({ result: { content: [{ type: "text", text: "PRIVATE_PAYLOAD" }] }, isError: false });
-  await started[1].promise;
+  await Promise.race([started[1].promise, launchFailed]);
   await Promise.resolve();
   assert.ok(h.holder.renders > renders);
-  assert.match(h.text(), /Current phase: Review[\s\S]*#2 subagent — running · Review[\s\S]*#1 read — completed/);
+  assert.match(h.text(), /Current phase: Review[\s\S]*#2 grep — running · Review[\s\S]*#1 read — completed/);
   second.resolve({ result: { content: [] }, isError: false });
   assert.equal((await run).details.status, "completed");
-  assert.match(h.text(), /live — completed[\s\S]*#2 subagent — completed/);
+  assert.match(h.text(), /live — completed[\s\S]*#2 grep — completed/);
   assert.doesNotMatch(h.text(), /PRIVATE|private path|interrupted/);
   h.key("\x1b[D");
   assert.match(h.text(), /› completed — live/);
@@ -133,7 +140,7 @@ test("workflow cards show active Pi tools and agent stages, then replace progres
   const profiles = join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents");
   await mkdir(profiles, { recursive: true });
   await writeFile(join(profiles, "reviewer.md"), "---\nname: reviewer\ndescription: Test agent\ntools: []\nextensions: []\n---\nInstructions\n");
-  await h.save('phase("Gather"); await activity("read", {path:"PRIVATE PATH"}); phase("Review"); return await activity("agent", {key:"review", agent:"reviewer", task:"PRIVATE TASK"});', ["read", "agent"]);
+  await h.save('phase("Gather"); await tools.read({path:"PRIVATE PATH"}); phase("Review"); return await tools.subagent({ tasks: [{key:"review", agent:"reviewer", task:"PRIVATE TASK"}] });', ["read", "subagent"]);
   const updates = [];
   const run = h.run((update) => updates.push(update));
   const waitRow = async (label, progress, phase) => {
@@ -170,7 +177,7 @@ test("lists workflow agents in submission order and inspects one across out-of-o
   });
   await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
   await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nPRIVATE INSTRUCTIONS\n");
-  await h.save(`await Promise.all(Array.from({length:17}, (_, i) => activity("agent", { key: "item-" + i, agent: "reviewer", task: "PRIVATE TASK " + i })));`, ["agent"]);
+  await h.save(`await tools.subagent({ tasks: Array.from({length:17}, (_, i) => ({ key: "item-" + i, agent: "reviewer", task: "PRIVATE TASK " + i })) });`, ["subagent"]);
   const run = h.run();
   await started.promise;
   const open = h.show();
@@ -211,7 +218,7 @@ test("workflow transcript browser groups recordings and filters the selected age
   const dir = join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents");
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "reviewer.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
-  await h.save(`await Promise.all([activity("agent", {key:"alpha",agent:"reviewer",task:"ALPHA RESPONSE"}),activity("agent", {key:"beta",agent:"reviewer",task:"BETA RESPONSE"})]);`, ["agent"]);
+  await h.save(`await tools.subagent({ tasks: [{key:"alpha",agent:"reviewer",task:"ALPHA RESPONSE"},{key:"beta",agent:"reviewer",task:"BETA RESPONSE"}] });`, ["subagent"]);
   assert.equal((await h.run()).details.status, "completed");
   const open = h.show();
   t.after(h.shutdown);
@@ -239,14 +246,14 @@ test("groups agents by phase, skips headings, and filters live and historical ro
   await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
   await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
   await h.save(`
-    const submit = (key, task) => activity("agent", { key, task, agent: "reviewer" });
+    const submit = (key, task) => tools.subagent({ tasks: [{ key, task, agent: "reviewer" }] });
     const unphased = submit("unphased", "Done");
     phase("Gather"); const first = submit("first", "Done");
     phase("Review"); const running = submit("pending", "Hold");
     phase("Gather"); const last = submit("last", "Fail");
-    await Promise.all([unphased, first, running, last]);`, ["agent"]);
+    await Promise.all([unphased, first, running, last]);`, ["subagent"]);
   const run = h.run();
-  await launched.promise;
+  await Promise.race([launched.promise, run.then((result) => assert.fail(`Agents never started: ${result.content[0].text}`))]);
   await tick();
   const panel = h.show();
   t.after(async () => {
@@ -292,7 +299,7 @@ test("opt-in terminal preview shows bounded task, tool names and output without 
   const h = await setup(t, async (options) => { started.resolve(options); return stop.promise; });
   await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
   await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\ntools: [read]\n---\nPRIVATE INSTRUCTIONS\n");
-  await h.save(`await activity("agent", { key: "inspect", agent: "reviewer", task: "VIEW TASK\\x1b[31m\\u202e" });`, ["agent"]);
+  await h.save(`await tools.subagent({ tasks: [{ key: "inspect", agent: "reviewer", task: "VIEW TASK\\x1b[31m\\u202e" }] });`, ["subagent"]);
   const run = h.run();
   const { parentTools, localTools, onToolStart } = await Promise.race([started.promise, run.then((result) => assert.fail(result.content[0].text))]);
   assert.deepEqual(parentTools, []);
@@ -328,7 +335,7 @@ test("stall warnings follow live model progress, not tools, recovery, or the jou
   const h = await setup(t, (options) => { attempts++; started.resolve(options); return result.promise; });
   await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
   await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nReview the fixture.\n");
-  await h.save(`await activity("agent", { key: "review", agent: "reviewer", task: "Review" });`, ["agent"]);
+  await h.save(`await tools.subagent({ tasks: [{ key: "review", agent: "reviewer", task: "Review" }] });`, ["subagent"]);
   const run = h.run();
   const child = await started.promise;
   const panel = h.show();
@@ -420,7 +427,7 @@ test("pause holds a later Pi tool until resumed", { timeout: 5_000 }, async (t) 
     else secondStarted.resolve();
     return { result: { content: [] }, isError: false };
   };
-  await h.save('await activity("read", {}); await activity("read", {});', ["read"]);
+  await h.save('await tools.read({}); await tools.read({});', ["read"]);
   const run = h.run();
   const firstSignal = await firstStarted.promise;
   const open = h.show();
@@ -452,7 +459,7 @@ test("whole-run stop aborts a running Pi tool and does not admit work held by pa
     await release.promise;
     return { result: { content: [] }, isError: false };
   };
-  await h.save('await activity("read", {}); await activity("read", {});', ["read"]);
+  await h.save('await tools.read({}); await tools.read({});', ["read"]);
   const run = h.run();
   await started.promise;
   const open = h.show();
@@ -479,7 +486,7 @@ test("agent controls act immediately, show attempts, and never affect a sibling 
   });
   await mkdir(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents"), { recursive: true });
   await writeFile(join(h.ctx.cwd, ".pi", "extensions", "pi-factorio", "agents", "test.md"), "---\nname: reviewer\ndescription: Test agent\n---\nInstructions\n");
-  await h.save('return await Promise.all([activity("agent", {key:"first", agent:"reviewer", task:"ONE"}), activity("agent", {key:"second", agent:"reviewer", task:"TWO"})]);', ["agent"]);
+  await h.save('return await tools.subagent({ tasks: [{key:"first", agent:"reviewer", task:"ONE"}, {key:"second", agent:"reviewer", task:"TWO"}] });', ["subagent"]);
   const run = h.run();
   await started[1].promise;
   const open = h.show();

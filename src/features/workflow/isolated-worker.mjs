@@ -1,10 +1,10 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
 
-const { args, entry: sourceEntry, filename, maxBytes, limits, phases: declared, grants, recoverable, sequentialAgentsOnly } = workerData;
+const { args, entry: sourceEntry, filename, maxBytes, limits, phases: declared, grants, recoverable, serialError } = workerData;
 const phaseTitles = new Set(declared);
 const granted = new Set(grants);
-const usage = { read: { calls: 0, pending: 0 }, workflow_state: { calls: 0, pending: 0 }, agent: { calls: 0, pending: 0 }, agent_group: { calls: 0, pending: 0 } };
+const usage = Object.fromEntries(grants.map((name) => [name, { calls: 0, pending: 0 }]));
 const cpuMs = 500;
 const wasm = await newQuickJSWASMModuleFromVariant(import("@jitl/quickjs-wasmfile-release-sync"));
 // This worker is disposable. The parent terminates it after the result, on abort,
@@ -48,9 +48,9 @@ async function run() {
     const raw = vm.getString(json);
     if (Buffer.byteLength(raw) > maxBytes) throw new Error("Activity input exceeds 64 KiB.");
     const count = usage[tool];
-    if ((sequentialAgentsOnly || tool === "agent_group") && count.pending) {
+    if (serialError && count.pending) {
       overlap = true;
-      throw new Error(tool === "agent_group" ? "Await each agent group before starting another." : "Edited reruns must await each agent before starting another.");
+      throw new Error(serialError);
     }
     if (count.calls >= limits[tool].calls || count.pending >= limits[tool].pending) throw new Error("Isolated workflow activity limit reached.");
     count.calls++;
@@ -59,7 +59,7 @@ async function run() {
     const promise = vm.newPromise();
     pending.set(id, { promise, tool });
     const message = { type: "activity", name: tool, id, json: raw };
-    if (sequentialAgentsOnly || tool === "agent_group") nextActivity = message;
+    if (serialError) nextActivity = message;
     else parentPort.postMessage(message);
     return promise.handle;
   });
@@ -92,7 +92,7 @@ async function run() {
     const dispatch = __hostActivity, phase = __hostPhase, stringify = JSON.stringify, parse = JSON.parse, GuestError = Error;
     const args = parse(__input);
     delete globalThis.__hostActivity; delete globalThis.__hostPhase; delete globalThis.__input;
-    const activity = async (name, input) => {
+    const call = async (name, input) => {
       const json = stringify(input);
       if (typeof name !== "string" || name.length > 64 || typeof json !== "string" || json.length > ${maxBytes}) throw new GuestError("Invalid activity input.");
       let result;
@@ -100,13 +100,9 @@ async function run() {
       catch (error) { throw new GuestError(typeof error === "string" ? error : error?.message ?? "Pi activity failed."); }
       return parse(result);
     };
-    const state = Object.freeze({
-      get: key => activity("workflow_state", { op: "get", key }),
-      set: (key, value, { expectedRevision } = {}) => activity("workflow_state", { op: "set", key, value, expectedRevision }),
-      delete: (key, { expectedRevision } = {}) => activity("workflow_state", { op: "delete", key, expectedRevision }),
-      list: (options = {}) => activity("workflow_state", { ...options, op: "list" }),
-    });
-    return entry(args, activity, phase, state).then(value => stringify(value ?? null), error => {
+    const tools = Object.create(null);
+    for (const name of ${JSON.stringify(grants)}) tools[name] = (input) => call(name, input);
+    return entry(args, Object.freeze(tools), phase).then(value => stringify(value ?? null), error => {
       throw typeof error === "string" ? error : typeof error?.message === "string" ? error.message.slice(0, 400) : "Isolated workflow failed.";
     });
   })(${sourceEntry})`;
@@ -132,7 +128,7 @@ async function run() {
       if (jobs.error) { jobs.error.dispose(); throw fail(); }
       ran = jobs.value;
     } while (ran === 64);
-    if (overlap) throw new Error(granted.has("agent_group") ? "Await each agent group before starting another." : "Edited reruns must await each agent before starting another.");
+    if (overlap) throw new Error(serialError);
     if (interrupted || remaining <= 0) { interrupted = true; throw fail(); }
     const state = vm.getPromiseState(evaluation.value);
     if (state.type === "rejected") {

@@ -20,7 +20,8 @@ async function setup(t) {
     if (data.kind === rejectEntry) throw new Error("disk full");
     return manager.appendCustomEntry(type, data);
   } };
-  const open = (id, { source = "review source", args = { check: true }, recoverable = true, agentReplay = false, expectedInterrupted = [] } = {}) => openJournal(pi, ctx, "review", source, args, recoverable, id, agentReplay, expectedInterrupted);
+  const open = (id, { source = "review source", args = { check: true }, recoverable = true, agentReplay = false, expectedInterrupted = [], extensionDigest } = {}) =>
+    openJournal(pi, ctx, "review", source, args, recoverable, id, agentReplay, expectedInterrupted, undefined, false, extensionDigest);
   const openReplay = (plan, source = "review source") => openAgentReplayJournal(pi, ctx, plan, source);
   return { ctx, open, openReplay, reject: (kind) => { rejectEntry = kind; }, restart: () => { manager = SessionManager.open(manager.getSessionFile()); } };
 }
@@ -59,7 +60,7 @@ test("journal survives opening the session on disk and reuses success without di
 
 test("a direct subagent retry requires matching preflight, durable intent and a remaining attempt", async (t) => {
   const h = await setup(t);
-  const job = { sequence: 1, name: "subagent", input: { agent: "worker", task: "Write report" }, phase: "Check" };
+  const job = { sequence: 1, name: "subagent", input: { tasks: [{ agent: "worker", task: "Write report" }] }, phase: "Check" };
   const original = h.open();
   const exitAfterStart = async (run, kind) => {
     const started = Promise.withResolvers();
@@ -299,19 +300,22 @@ test("separate Pi session handles cannot claim the same journal concurrently or 
 
 test("preflight writes no workflow entries and the lock recheck is authoritative", async (t) => {
   const h = await setup(t);
-  const run = h.open();
+  const extensionDigest = "a".repeat(64);
+  const run = h.open(undefined, { extensionDigest });
   await run.dispatch(() => "first")(request(1), signal);
   run.release();
   h.restart();
   const file = h.ctx.sessionManager.getSessionFile();
   const before = await readFile(file, "utf8");
-  preflightWorkflowResume(h.ctx, "review", "review source", { check: true }, true, run.id, false);
+  const preflight = preflightWorkflowResume(h.ctx, "review", "review source", { check: true }, true, run.id, false);
+  assert.deepEqual(preflight, { interrupted: [], extensionDigest });
+  assert.throws(() => h.open(run.id, { extensionDigest: "b".repeat(64) }), /extension selection changed during resume preflight/);
   assert.equal(await readFile(file, "utf8"), before);
-  const competing = h.open(run.id);
-  assert.throws(() => h.open(run.id), /already owns this session/);
+  const competing = h.open(run.id, { extensionDigest });
+  assert.throws(() => h.open(run.id, { extensionDigest }), /already owns this session/);
   competing.recordStop();
   competing.release();
-  assert.throws(() => h.open(run.id), /explicitly stopped workflow cannot resume/);
+  assert.throws(() => h.open(run.id, { extensionDigest }), /explicitly stopped workflow cannot resume/);
 });
 
 test("an unverifiable legacy marker is not removed or overwritten", async (t) => {
@@ -353,9 +357,9 @@ test("SIGKILL releases the journal claim without repeating a confirmed effect", 
 
 test("phase belongs to the activity call site and only opted-in scripts retain outputs", async (t) => {
   const h = await setup(t);
-  const script = compileWorkflow(`export const meta = {name:"phase", description:"label", phases:["One","Two"]};
-phase("One"); const first = activity("bash", {});
-phase("Two"); await first; return await activity("bash", {});`);
+  const script = compileWorkflow(`export const meta = {name:"phase", description:"label", phases:["One","Two"], tools:["bash"]};
+phase("One"); const first = tools.bash({ command: "true" });
+phase("Two"); await first; return await tools.bash({ command: "true" });`);
   const run = h.open(undefined, { recoverable: false });
   let sequence = 0;
   const result = await script.run({}, { dispatch: run.dispatch(() => {

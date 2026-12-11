@@ -58,33 +58,29 @@ require('node:module').syncBuiltinESMExports();
 `);
   const scripts = join(factorio(a), "workflows");
   await mkdir(scripts, { recursive: true });
-  await writeFile(join(scripts, "check.js"), `export const meta = { name: "check", description: "Run one child", tools: ["agent"] };
-return await activity("agent", { key: "worker", agent: "worker", task: "WORKFLOW CHILD TASK" });\n`);
-  await writeFile(join(scripts, "direct.js"), `export const meta = { name: "direct", description: "Use the Pi subagent activity", tools: ["subagent"] };
-return await activity("subagent", { agent: "worker", task: "WORKFLOW CHILD TASK" });\n`);
-  await writeFile(join(scripts, "interrupted.js"), `export const meta = { name: "interrupted", description: "Run an interruptible child", tools: ["agent"] };
-return await activity("agent", { key: "worker", agent: "worker", task: "INTERRUPTED CHILD TASK" });\n`);
-  await writeFile(join(scripts, "named.js"), `export const meta = { name: "named", description: "Share a named session", tools: ["agent"] };
-const [named, ordinary] = await Promise.all([
-  activity("agent", { key: "bob", agent: "worker", instance: "bob", task: args.task, context: "fork" }),
-  activity("agent", { key: "ordinary", agent: "worker", task: "NAMED EPHEMERAL" })
-]);
+  await writeFile(join(scripts, "check.js"), `export const meta = { name: "check", description: "Run one child", tools: ["subagent"] };
+return await tools.subagent({ tasks: [{ key: "worker", agent: "worker", task: "WORKFLOW CHILD TASK" }] });\n`);
+  await writeFile(join(scripts, "interrupted.js"), `export const meta = { name: "interrupted", description: "Run an interruptible child", tools: ["subagent"] };
+return await tools.subagent({ tasks: [{ key: "worker", agent: "worker", task: "INTERRUPTED CHILD TASK" }] });\n`);
+  await writeFile(join(scripts, "named.js"), `export const meta = { name: "named", description: "Share a named session", tools: ["subagent"] };
+const [named, ordinary] = await tools.subagent({ tasks: [
+  { key: "bob", agent: "worker", instance: "bob", task: args.task, context: "fork" },
+  { key: "ordinary", agent: "worker", task: "NAMED EPHEMERAL" }
+] });
 if (named.status !== "completed") throw new Error(named.message ?? named.status);
 return { named, ordinary };\n`);
-  await writeFile(join(scripts, "workflow-only-instance.js"), `export const meta = { name: "workflow-only instance", description: "Create a named conversation", tools: ["agent"] };
-return await activity("agent", { key: "worker", agent: "worker", instance: "workflow-only", task: "WORKFLOW CHILD TASK" });\n`);
+  await writeFile(join(scripts, "workflow-only-instance.js"), `export const meta = { name: "workflow-only instance", description: "Create a named conversation", tools: ["subagent"] };
+return await tools.subagent({ tasks: [{ key: "worker", agent: "worker", instance: "workflow-only", task: "WORKFLOW CHILD TASK" }] });\n`);
   await writeFile(join(scripts, "subagent-false.js"), `export const meta = { name: "instance check", description: "Check named launch", tools: ["subagent"] };
-return await activity("subagent", { agent: "worker", instance: "bob", task: args.task });\n`);
-  for (const activity of ["agent", "subagent"]) {
-    await writeFile(join(scripts, `fault-${activity}.js`), `export const meta = { name: "fault ${activity}", description: "Test checkpoints", tools: ["${activity}"], recoverable: true };
-const call = (key, task) => activity("${activity}", { ${activity === "agent" ? 'key,' : ''} agent: "worker", ...(args.named ? { instance: "bob" } : {}), task });
+return await tools.subagent({ tasks: [{ key: "bob", agent: "worker", instance: "bob", task: args.task }] });\n`);
+  await writeFile(join(scripts, "fault-subagent.js"), `export const meta = { name: "fault subagent", description: "Test checkpoints", tools: ["subagent"], recoverable: true };
+const call = (key, task) => tools.subagent({ tasks: [{ key, agent: "worker", ...(args.named ? { instance: "bob" } : {}), task }] });
 let first;
-try { first = args.structured ? await activity("agent", { key: "first", agent: "worker", ...(args.named ? { instance: "bob" } : {}), task: args.task, outputSchema: { type: "string" } }) : await call("first", args.task); }
+try { [first] = args.structured ? await tools.subagent({ tasks: [{ key: "first", agent: "worker", ...(args.named ? { instance: "bob" } : {}), task: args.task, outputSchema: { type: "string" } }] }) : await call("first", args.task); }
 catch (error) { if (!args.continueOnError) throw error; first = { status: "failed", message: error.message }; }
-if (args.requireSuccess && ${activity === "agent"} && first.status !== "completed") throw new Error(first.message ?? first.status);
+if (args.requireSuccess && first.status !== "completed") throw new Error(first.message ?? first.status);
 if (args.next) await call("next", "WORKFLOW CHILD TASK");
 return first;\n`);
-  }
   const requests = [];
   const summaries = [];
   const calls = new Map();
@@ -253,6 +249,11 @@ return first;\n`);
     });
     return {
       call(prompt, name, args = {}) {
+        if (name === "subagent" && !args.tasks) {
+          const { timeoutMs, continueFrom, ...task } = args;
+          args = { ...(timeoutMs !== undefined && { timeoutMs }), ...(continueFrom !== undefined && { continueFrom }),
+            tasks: [task] };
+        }
         calls.set(prompt, { name, arguments: args });
         pending = { name, ...Promise.withResolvers() };
         output = undefined;
@@ -341,23 +342,16 @@ test("ordinary workflow runs and their child sessions are inspectable from a new
   const id = completed.details.runId;
   historyId(id);
   await assertChildTranscript(join(runRoot(a, "workflows"), id), "WORKFLOW CHILD TASK", "WORKFLOW CHILD RESULT", a);
-  const [inA, inB] = await Promise.all([
-    launch(a).call("Workflow history A", "list_factorio_workflow_runs"), launch(b).call("Workflow history B", "list_factorio_workflow_runs"),
+  const inA = launch(a);
+  const inB = launch(b);
+  const [historyA, historyB] = await Promise.all([
+    inA.call("Workflow history A", "list_factorio_workflow_runs"), inB.call("Workflow history B", "list_factorio_workflow_runs"),
   ]);
-  assert.ok(inA.details.runs.some((run) => run.runId === id && run.status === "completed"
+  assert.ok(historyA.details.runs.some((run) => run.runId === id && run.status === "completed"
     && run.directory === `.pi/extensions/pi-factorio/runs/workflows/${id}/`));
-  assert.deepEqual(inB.details.runs, [], "workspace B cannot see workspace A's history");
-});
-
-test("the Pi subagent activity stores its child under the workflow, not standalone history", { timeout: 25_000 }, async (t) => {
-  const { a, launch } = await fixture(t);
-  const caller = launch(a);
-  const completed = await caller.call("Run direct workflow", "workflow_run", { name: "direct" });
-  assert.equal(completed.details.status, "completed", text(completed.content));
-  await assertChildTranscript(join(runRoot(a, "workflows"), completed.details.runId), "WORKFLOW CHILD TASK", "WORKFLOW CHILD RESULT", a);
-  const history = await caller.call("Inspect standalone history", "subagent_history");
-  assert.deepEqual(history.details.runs, []);
-  await caller.stop();
+  assert.deepEqual((await inA.call("Standalone history remains separate", "subagent_history")).details.runs, []);
+  assert.deepEqual(historyB.details.runs, [], "workspace B cannot see workspace A's history");
+  await Promise.all([inA.stop(), inB.stop()]);
 });
 
 test("an interrupted ordinary workflow leaves a journal and child transcript", { timeout: 25_000 }, async (t) => {
@@ -437,7 +431,7 @@ test("named standalone instances serialize across Pi processes without blocking 
   await reopened.stop();
 });
 
-test("standalone and both ordinary workflow activity forms share a named Pi session", { timeout: 35_000, skip: process.platform !== "linux" }, async (t) => {
+test("standalone and managed workflow subagents share a named Pi session", { timeout: 35_000, skip: process.platform !== "linux" }, async (t) => {
   const { a, launch, namedHeld, namedRelease, requests, summaries } = await fixture(t);
   const first = launch(a);
   const waiting = first.call("Block Bob in standalone", "subagent", { agent: "worker", instance: "bob", task: "NAMED FIRST" });
@@ -479,7 +473,7 @@ test("a fresh Pi discovers named conversations created only by workflows without
   await Promise.all([same.stop(), other.stop()]);
 });
 
-for (const activity of ["agent", "subagent"]) for (const named of [false, true]) for (const wrote of [false, true]) {
+for (const activity of ["subagent"]) for (const named of [false, true]) for (const wrote of [false, true]) {
   test(`${activity} ${named ? "persistent" : "fresh"}: explicit resume ${wrote ? "after a file write" : "during generation with tool grants"} without confirmation`, { timeout: 25_000, skip: named && process.platform !== "linux" }, async (t) => {
     const { a, held, released, launch, parentFile, requests } = await fixture(t, { workerTools: ["write"] });
     const caller = launch(a, parentFile);
@@ -517,12 +511,12 @@ for (const activity of ["agent", "subagent"]) for (const named of [false, true])
   });
 }
 
-for (const activity of ["agent", "subagent"]) for (const named of [false, true]) {
-  for (const boundary of ["before-start", "before-result", "after-result", "failed-start", "failed-result"]) {
+for (const activity of ["subagent"]) for (const named of [false, true]) {
+  for (const boundary of ["before-result", "after-result", "failed-result"]) {
     test(`${activity} ${named ? "persistent" : "fresh"}: ${boundary}`, { timeout: 25_000, skip: named && process.platform !== "linux" }, async (t) => {
       const { a, launch, parentFile, requests } = await fixture(t, { workerTools: ["write"] });
       const failing = boundary.startsWith("failed");
-      const point = boundary === "after-result" ? "next" : boundary.endsWith("start") ? activity === "agent" ? "start" : "activity" : "settled";
+      const point = boundary === "after-result" ? "next" : boundary.endsWith("start") ? "activity" : "settled";
       const caller = launch(a, parentFile, { point, mode: failing ? "throw" : "kill" });
       const args = { named, task: "STANDALONE CHILD TASK", next: true };
       const input = { name: `fault-${activity}`, args };
@@ -533,13 +527,13 @@ for (const activity of ["agent", "subagent"]) for (const named of [false, true])
         const failed = await pending;
         assert.equal(failed.details.status, "failed", text(failed.content));
         assert.match(text(failed.content), /could not .*journal/i);
-        assert.equal(starts(), boundary === "failed-start" ? 0 : 1);
+        assert.equal(starts(), 1);
         assert.equal(nexts(), 0);
         return caller.stop();
       }
       await assert.rejects(pending, /SIGKILL/);
       await caller.stop("SIGKILL");
-      assert.equal(starts(), boundary === "before-start" ? 0 : 1);
+      assert.equal(starts(), 1);
       assert.equal(nexts(), 0);
       const reopened = launch(a, parentFile);
       const { details: { runs: [run] } } = await reopened.call("Find interrupted run", "list_factorio_workflow_runs");
@@ -598,7 +592,7 @@ for (const named of [false, true]) {
     assert.deepEqual(requests.map(({ task }) => task), ["STALL CHILD TASK", "INSPECT WITHOUT EDITS"]);
     await caller.stop();
   });
-  for (const path of ["standalone", "agent", "subagent"]) for (const afterTool of [false, true]) {
+  for (const path of ["standalone", "subagent"]) for (const afterTool of [false, true]) {
     test(`${kind} ${path}: primary provider failure ${afterTool ? "after a write does not switch models" : "uses the configured fallback"}`, { timeout: 25_000, skip: named && process.platform !== "linux" }, async (t) => {
       const { a, launch, parentFile, requests } = await fixture(t, { workerTools: ["read", "write", "bash"], fallback: afterTool ? "after-tool" : true });
       const caller = launch(a, parentFile);
@@ -617,7 +611,7 @@ for (const named of [false, true]) {
       await caller.stop();
     });
   }
-  for (const path of ["standalone", "agent", "subagent"]) {
+  for (const path of ["standalone", "subagent"]) {
     const invoke = (caller, prompt, task, extra) => path === "standalone"
       ? caller.call(prompt, "subagent", { agent: "worker", ...(named && { instance: "bob" }), task })
       : caller.call(prompt, "workflow_run", { name: `fault-${path}`, args: { named, task, requireSuccess: true, ...extra } });
@@ -662,10 +656,9 @@ for (const named of [false, true]) {
       if (path !== "standalone") {
         const { details: { runs: [run] } } = await caller.call("Read the failed workflow status", "list_factorio_workflow_runs");
         const entries = (await readFile(join(runRoot(a, "workflows"), run.runId, "journal.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
-        if (path === "subagent") {
-          assert.equal(entries.filter(({ kind }) => kind === "activity").length, 1);
-          assert.equal(entries.some(({ kind }) => kind === "settled"), false, "an unconfirmed tool call is not a settled failure");
-        } else assert.ok(entries.some(({ kind, record }) => kind === "agent" && record.kind === "uncertain"));
+        assert.ok(entries.some(({ kind, record }) => kind === "agent" && record.kind === "start"));
+        assert.ok(entries.some(({ kind, record }) => kind === "agent" && record.kind === "uncertain"), "an unconfirmed tool call records unknown effects");
+        assert.equal(entries.some(({ kind }) => kind === "settled"), false, "an unconfirmed tool call is not a settled failure");
       }
       await cleanup();
       await caller.stop();
@@ -699,7 +692,7 @@ for (const named of [false, true]) {
   test(`${kind}: invalid structured output, denied tool and truncated response cannot pass unnoticed`, { timeout: 20_000, skip: named && process.platform !== "linux" }, async (t) => {
     const { a, launch, parentFile } = await fixture(t, { workerTools: ["read", "bash"] });
     const caller = launch(a, parentFile);
-    const invalid = await caller.call("Reject prose for a structured task", "workflow_run", { name: "fault-agent", args: { named, task: "INVALID STRUCTURED OUTPUT", structured: true } });
+    const invalid = await caller.call("Reject prose for a structured task", "workflow_run", { name: "fault-subagent", args: { named, task: "INVALID STRUCTURED OUTPUT", structured: true } });
     assert.match(text(invalid.content), /did not finish with a valid standalone structured_output/i);
     const who = { agent: "worker", ...(named && { instance: "bob" }) };
     const denied = await caller.call("Call a tool not granted to the child", "subagent", { ...who, task: "DENIED CHILD WRITE" });

@@ -85,14 +85,9 @@ export function registerWorkflowStatus(pi: ExtensionAPI, currentDraftId: (cwd: s
   });
   pi.registerTool({
     name: "factorio_workflow_status", label: "Factorio workflow status", exposure: "model-only",
-    description: "Inspect one prior Factorio run by exact Run ID. Use list_factorio_workflow_runs first if you do not have an ID. Not a way to find or test saved workflow scripts.",
-    parameters: Type.Object({ runId: runIdParam }, exact), ...toolCard("Factorio workflow status", undefined, statusReport),
-    async execute(_id, { runId }, signal, _update, ctx) { return inspect(runId, undefined, signal, ctx); },
-  });
-  pi.registerTool({
-    name: "factorio_workflow_agent_status", label: "Factorio workflow agent status", exposure: "model-only",
-    description: "Inspect one recorded agent attempt. Get the exact activity key from factorio_workflow_status, not from the agent profile list.",
-    parameters: Type.Object({ runId: runIdParam, agentKey: agentKeyParam }, exact), ...toolCard("Factorio workflow agent status", ({ agentKey }) => typeof agentKey === "string" ? agentKey : undefined, statusReport),
+    description: "Inspect a Factorio run by exact Run ID. Omit agentKey for the run summary, or pass a recorded key to inspect that agent's latest attempt. Find Run IDs with list_factorio_workflow_runs.",
+    parameters: Type.Object({ runId: runIdParam, agentKey: Type.Optional(agentKeyParam) }, exact),
+    ...toolCard("Factorio workflow status", ({ agentKey }) => typeof agentKey === "string" ? agentKey : undefined, statusReport),
     async execute(_id, { runId, agentKey }, signal, _update, ctx) { return inspect(runId, agentKey, signal, ctx); },
   });
 }

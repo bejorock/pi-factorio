@@ -1,8 +1,8 @@
 # Todo
 
-Factorio’s `todo` tool tracks concrete work on the current Pi session branch. Ask Pi to make a checklist, or pass `{"action":"create","tasks":[{"subject":"Test the parser"},{"subject":"Document the parser"}]}` to the tool. See the [agent guide](../../../skills/factorio-todos/SKILL.md) for the complete call shape and dependency rules.
+Factorio’s `task_update` tool tracks concrete work on the current Pi session branch. Ask Pi to make a checklist, or pass `{"action":"create","tasks":[{"subject":"Test the parser"},{"subject":"Document the parser"}]}` to `task_update`. Use `action: "delete"` to remove a task; `update` is for other changes. See the [agent guide](../../../skills/factorio-todos/SKILL.md) for the call shape and dependency rules.
 
-`todo list` groups in-progress, ready, blocked, and finished work. `list` and `get` name the unfinished prerequisites and add `details.readiness` entries with the item ID, state, and `waitingOn` list. A completed prerequisite no longer blocks; a deleted prerequisite stays blocked until the dependency is removed or replaced. Readiness is not a stored status and does not select a task or change the checklist.
+`task_update({ action: "list" })` groups in-progress, ready, blocked, and finished work. `list` and `get` name the unfinished prerequisites and add `details.readiness` entries with the item ID, state, and `waitingOn` list. A completed prerequisite no longer blocks; a deleted prerequisite stays blocked until the dependency is removed or replaced. Readiness is not a stored status and does not select a task or change the checklist.
 
 For a short model-facing view, use `{"action":"list","view":"compact"}`. It shows up to five rows per open group, up to three blockers per row, and counts instead of completed or deleted rows. Filters still apply. `get` returns the full task; use `view: "full"` (or omit `view`) for all matching tasks and the usual structured result. These options do not change the widget, Moshi checklist, or Hub sync.
 
@@ -28,7 +28,7 @@ Each real change appends one `factorio.todo.v1` custom entry to Pi's current bra
 
 ## Moshi Chat View
 
-Install or update the [stock Moshi Pi hook](https://getmoshi.app/docs/chat-view-pi) with `moshi-hook install --target pi` and restart Pi in a Moshi-connected terminal. In `/factorio-config` → **Todo integrations** → **Moshi checklists**, select **On**, then `/reload`. Disable `pi-tasks` first if installed: it uses the same Moshi-recognized `task_update` tool name. Factorio handles `task_update` with the same arguments and state as `todo`; callers using `ctx.executeTool("todo", …)` keep the existing name. `/todos` and the terminal widget are unchanged.
+Install or update the [stock Moshi Pi hook](https://getmoshi.app/docs/chat-view-pi) with `moshi-hook install --target pi` and restart Pi in a Moshi-connected terminal. In `/factorio-config` → **Todo integrations** → **Moshi checklists**, select **On**, then `/reload`. Disable `pi-tasks` if installed: both extensions register `task_update`. Factorio uses this name in chat and for nested calls regardless of the Moshi setting. `/todos` and the terminal widget are unchanged.
 
 On successful mutations or a `list` call, Factorio writes a display-only `pi-tasks:event` projection to the saved Pi transcript. It contains task names and statuses, not Todo descriptions, owners, metadata, or dependency links. Moshi reads this through its existing transcript gateway; the installed Moshi Pi hook maps the terminal to the transcript. There is no separate network call, no write-back from the checklist, and no projection for `--no-session`. This setting defaults to off. Turning it off stops writing new records; it does not remove existing transcript entries. Empty lists do not produce a checkbox card in Moshi 0.4.71. Factorio’s own branch snapshot remains authoritative and is not replaced by the projection.
 
@@ -38,7 +38,7 @@ On successful mutations or a `list` call, Factorio writes a display-only `pi-tas
 
 ## Switch from RPIV Todo
 
-Disable `@juicesharp/rpiv-todo` in Pi’s package configuration before using Factorio Todo, or remove it with `pi remove npm:@juicesharp/rpiv-todo` if it was installed at the default user scope. Then `/reload` or start a fresh Pi session. Both extensions use `todo` and `/todos`; do not enable both. Factorio does not change your configuration or import RPIV's old entries. The familiar task actions are based on the [RPIV Todo reference](https://github.com/juicesharp/rpiv-mono/blob/main/packages/rpiv-todo/docs/tool-schema.md), not an RPIV runtime dependency.
+Disable `@juicesharp/rpiv-todo` in Pi’s package configuration before using Factorio Todo, or remove it with `pi remove npm:@juicesharp/rpiv-todo` if it was installed at the default user scope. Then `/reload` or start a fresh Pi session. Both extensions use `/todos`; do not enable both. Factorio does not change your configuration or import RPIV's old entries. The familiar task actions are based on the [RPIV Todo reference](https://github.com/juicesharp/rpiv-mono/blob/main/packages/rpiv-todo/docs/tool-schema.md), not an RPIV runtime dependency.
 
 ## Observe Todo from another extension
 

@@ -10,6 +10,7 @@ import { HUMAN_QUESTION_TOOL, reservedChildTools, type ParentTool } from "../../
 import { selectorThinking, type AgentSettings, type AgentThinking } from "../../core/agent-profile.ts";
 import { readModelCategories, type ModelCategories } from "../../core/settings.ts";
 import { discoverAgents, type AgentDefinition } from "./agents.ts";
+import type { ChildExtensionSnapshot } from "./extension-snapshot.ts";
 import { prepareMcp } from "./mcp.ts";
 import type { RunOptions } from "./runner.ts";
 import { SUPERVISOR_ASK, supervisorControlTools } from "./supervisor.ts";
@@ -141,7 +142,7 @@ export async function loadChildPreparation(
   const catalog = new Map(definitions.agents.map((definition) => [definition.name, definition]));
   let categories: Promise<ModelCategories> | undefined;
   let piDefaults: SettingsManager | undefined;
-  return async ({ agent, task, cwd, context, overrides }: ChildTask, attachedOnly: boolean, position: number, defaultContext: "fresh" | "fork" = "fork", allowAmbientExtensions = true, caller?: ChildCaller) => {
+  return async ({ agent, task, cwd, context, overrides }: ChildTask, attachedOnly: boolean, position: number, defaultContext: "fresh" | "fork" = "fork", ambientExtensions: boolean | ChildExtensionSnapshot = true, caller?: ChildCaller) => {
     signal.throwIfAborted();
     const profile = catalog.get(agent);
     if (!profile) throw new Error(`No configured subagent named ${agent}. Run list_agents to see available definitions and errors.`);
@@ -161,7 +162,8 @@ export async function loadChildPreparation(
     const childCwd = await resolveChildCwd(caller?.cwd ?? ctx.cwd, cwd);
     signal.throwIfAborted();
     if (!childCwd) throw new Error(`Working directory for task ${position} (${agent}) is not an accessible directory.`);
-    const inheritExtensions = selected.extensions === undefined && allowAmbientExtensions;
+    const inheritExtensions = selected.extensions === undefined && ambientExtensions === true;
+    const pinnedExtensions = selected.extensions === undefined && typeof ambientExtensions === "object" ? ambientExtensions : undefined;
     const extensionPaths = [...(selected.extensions ?? []), ...(selected.subagentOnlyExtensions ?? [])];
     const extensions = extensionPaths.length ? await resolveExtensions(await realpath(selected.configRoot), extensionPaths,
       projectTrusted ? undefined : await realpath(ctx.cwd)) : [];
@@ -176,7 +178,8 @@ export async function loadChildPreparation(
         localTools.push(name);
         continue;
       }
-      if ((extensions.length || inheritExtensions) && name !== HUMAN_QUESTION_TOOL && !reservedChildTools.includes(name)) {
+      if ((extensions.length || inheritExtensions || pinnedExtensions?.entries.length || pinnedExtensions?.builtins.length)
+        && name !== HUMAN_QUESTION_TOOL && !reservedChildTools.includes(name)) {
         localTools.push(name);
         requiredExtensionTools.push(name);
         continue;
@@ -236,10 +239,12 @@ export async function loadChildPreparation(
       ...(localTools.length && { localTools }),
       ...(extensions.length && { extensions }),
       ...(inheritExtensions && { inheritExtensions: true }),
+      ...(pinnedExtensions && { pinnedExtensions }),
       ...(mcp.length && { mcp }),
       ...(requiredExtensionTools.length && { requiredExtensionTools }),
       ...(selected.tools === undefined && { useDefaultTools: true }),
     };
-    return { agent, supervised, fork, tools, options, delegation, toolFree: selected.tools?.length === 0 && extensions.length === 0 && !inheritExtensions && !selected.inheritSkills };
+    return { agent, supervised, fork, tools, options, delegation, toolFree: selected.tools?.length === 0 && extensions.length === 0
+      && !inheritExtensions && !pinnedExtensions?.entries.length && !selected.inheritSkills };
   };
 }

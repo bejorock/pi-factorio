@@ -36,7 +36,7 @@ test("finishing a caller cancels and drains its parked descendant", async () => 
       drained = true;
       return { status: "cancelled", text: "Cancelled" };
     }
-    const delegated = await parentTools.find(({ name }) => name === "subagent").invoke({ agent: "leaf", task: "leaf task" }, signal);
+    const delegated = await parentTools.find(({ name }) => name === "subagent").invoke({ tasks: [{ agent: "leaf", task: "leaf task" }] }, signal);
     assert.equal(delegated.result.details.status, "waiting_for_supervisor");
     const wait = parentTools.find(({ name }) => name === "subagent_wait");
     const timedWait = await wait.invoke({ runId: delegated.result.details.runId, timeoutMs: 10 }, signal);

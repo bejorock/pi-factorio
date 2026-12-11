@@ -38,7 +38,6 @@ function harness(cwd) {
   return { ctx, checks, emit: (name) => events.get(name).forEach((fn) => fn({}, ctx)),
     session: (id) => { session = id; }, trust: (value) => { trusted = value; },
     run: (params, signal) => call("workflow_run", params, signal), save: (params) => call("workflow_save", params),
-    validateSaved: (params) => call("workflow_validate_saved", params),
     validate: (params) => call("workflow_validate", params) };
 }
 
@@ -46,14 +45,14 @@ test("isolated JavaScript has no host globals or dynamic module access and canno
   const { compiled } = compileIsolatedWorkflow(draft(`
     const host = Function("return [typeof process, typeof require, typeof fetch, typeof WebAssembly, typeof __hostRead]")();
     let imported = true; try { await import("node:fs"); } catch { imported = false; }
-    let called = true; try { await activity("bash", {command:"echo nope"}); } catch { called = false; }
+    let called = true; try { await tools.bash({command:"echo nope"}); } catch { called = false; }
     return { host, imported, called, bootstrap: typeof read + ":" + typeof stringify };`));
   const result = await compiled.run(undefined, { dispatch: badDispatch });
   assert.deepEqual(result, { status: "completed", value: {
     host: Array(5).fill("undefined"), imported: false, called: false, bootstrap: "undefined:undefined",
   } });
   for (const source of [draft("return 1", '["bash"]'), draft("return 1").replace("isolated: true", "isolated: false")]) {
-    assert.throws(() => compileIsolatedWorkflow(source), /only support read, agent, and workflow_state|isolated: true/);
+    assert.throws(() => compileIsolatedWorkflow(source), /only support read, subagent, and workflow_state|isolated: true/);
   }
 });
 
@@ -83,7 +82,7 @@ test("isolated loops, self-replenishing jobs, idle promises, oversized output an
     assert.match(result.error.message, message);
   }
   let count = 0;
-  const { compiled } = compileIsolatedWorkflow(draft('for (let i=0;i<33;i++) await activity("read",{});'));
+  const { compiled } = compileIsolatedWorkflow(draft('for (let i=0;i<33;i++) await tools.read({});'));
   const limited = await compiled.run(undefined, { dispatch: () => ++count });
   assert.equal(limited.status, "failed");
   assert.match(limited.error.message, /activity limit/);
@@ -91,7 +90,7 @@ test("isolated loops, self-replenishing jobs, idle promises, oversized output an
 });
 
 test("abort wakes an isolated run pending a Pi tool and drains the host tool", async () => {
-  const { compiled } = compileIsolatedWorkflow(draft('return await activity("read", {});'));
+  const { compiled } = compileIsolatedWorkflow(draft('return await tools.read({});'));
   const controller = new AbortController();
   const entered = Promise.withResolvers();
   let drained = false;
@@ -107,29 +106,28 @@ test("abort wakes an isolated run pending a Pi tool and drains the host tool", a
 
 test("isolated agent fan-out reaches the agent dispatcher and joins in input order", async () => {
   const { compiled } = compileIsolatedWorkflow(draft(`
-    const answers = await Promise.all(args.map((key) => activity("agent", { key, agent: "reviewer", task: key })));
-    return answers.map(({ value }) => value);`, '["agent"]'));
+    const answers = await tools.subagent({ tasks: args.map((key) => ({ key, agent: "reviewer", task: key })) });
+    return answers.map(({ value }) => value);`, '["subagent"]'));
   const keys = Array.from({ length: 20 }, (_, i) => `job-${i}`);
-  const jobs = new Map();
+  let submitted;
   const allSubmitted = Promise.withResolvers();
   const result = compiled.run(keys, {
     dispatch: badDispatch,
     dispatchAgent(request) {
-      assert.equal(request.name, "agent");
-      assert.equal(request.sequence, jobs.size + 1);
-      const job = Promise.withResolvers();
-      jobs.set(request.input.key, job);
-      if (jobs.size === keys.length) allSubmitted.resolve();
-      return job.promise;
+      assert.equal(request.name, "subagent");
+      assert.equal(request.sequence, 1);
+      submitted = request.input.tasks.map(({ key }) => key);
+      allSubmitted.resolve();
+      return Promise.resolve(submitted.map((key) => ({ key, status: "completed", value: key })));
     },
   });
-  await Promise.race([allSubmitted.promise, result.then((outcome) => assert.fail(`Run ended before joining: ${outcome.error}`))]);
-  for (const key of [...keys].reverse()) jobs.get(key).resolve({ status: "completed", value: key });
+  await allSubmitted.promise;
+  assert.deepEqual(submitted, keys);
   assert.deepEqual(await result, { status: "completed", value: keys });
 });
 
-test("aborting inline fan-out drains all dispatched jobs", async () => {
-  const { compiled } = compileIsolatedWorkflow(draft(`return await Promise.all(["a", "b"].map(key => activity("agent", {key, agent: "reviewer", task: key})));`, '["agent"]'));
+test("aborting inline fan-out drains all dispatched calls", { timeout: 5000 }, async () => {
+  const { compiled } = compileIsolatedWorkflow(draft(`return await Promise.all(["a", "b"].map(key => tools.subagent({ tasks: [{key, agent: "reviewer", task: key}] })));`, '["subagent"]'));
   const controller = new AbortController();
   const entered = Promise.withResolvers();
   const cleanup = Promise.withResolvers();
@@ -157,7 +155,7 @@ test("inline source runs without a review or an approval dialog", async (t) => {
 test("completed drafts save exact bytes without a prompt, never overwrite and rerun in isolation", async (t) => {
   const cwd = await fixture(t);
   const h = harness(cwd);
-  const source = draft('return (await activity("read", {path: args.path})).content[0].text + ":" + typeof process;');
+  const source = draft('return (await tools.read({path: args.path})).content[0].text + ":" + typeof process;');
   assert.equal((await h.validate({ source })).details.valid, true);
   const run = await h.run({ source, args: { path: "secret-argument" } });
   assert.match(run.content[0].text, /READ RESULT:undefined/);
@@ -176,7 +174,7 @@ test("completed drafts save exact bytes without a prompt, never overwrite and re
   assert.equal(await readFile(target, "utf8"), source);
   assert.deepEqual(await readdir(dir), ["example.js"]);
   assert.equal((await h.save({ ...req, name: "second" })).isError, true);
-  assert.equal((await h.validateSaved({ name: "example" })).details.valid, true);
+  assert.equal((await h.validate({ name: "example" })).details.valid, true);
   assert.match((await h.run({ name: "example", args: { path: "fixture.txt" } })).content[0].text, /READ RESULT:undefined/);
   assert.deepEqual(h.checks, [["read", { path: "secret-argument" }], ["read", { path: "fixture.txt" }]]);
 });

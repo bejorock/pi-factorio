@@ -138,7 +138,7 @@ test("Herdr uses guarded pane display metadata for Pi, Factorio agents and commi
   h.fire("tool_execution_end", { toolCallId: "child" });
   h.fire("tool_execution_end", { toolCallId: "workflow" });
   next = activity("Subagent · Waiting for supervisor");
-  h.fire("tool_execution_start", { toolCallId: "subagent", toolName: "subagent_run" });
+  h.fire("tool_execution_start", { toolCallId: "subagent", toolName: "subagent" });
   h.fire("tool_execution_update", { toolCallId: "subagent", partialResult: { details: { tasks: [
     { status: "waiting_for_supervisor", agent: "PRIVATE AGENT" },
   ] } } });

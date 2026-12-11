@@ -27,7 +27,9 @@ pi install npm:pi-factorio
 
 Run `pi` from your project's directory, or type `/reload` if Pi is already open. In Pi, run `/factorio-status` to confirm Factorio loaded. For the examples below, select a model in Pi (use `/login` if you haven't set one up yet).
 
-If you already use [RPIV Todo](https://github.com/bejorock/pi-factorio/blob/main/src/features/todos/README.md#switch-from-rpiv-todo), disable it first: both extensions provide `todo` and `/todos`.
+Upgrading to 0.7.0? See the [migration guide](https://github.com/bejorock/pi-factorio/blob/main/CHANGELOG.md#breaking-changes-and-migration) for changes to scripts, profiles, and tool names.
+
+If you already use [RPIV Todo](https://github.com/bejorock/pi-factorio/blob/main/src/features/todos/README.md#switch-from-rpiv-todo), disable it first: both extensions provide `/todos`. If you use `pi-tasks`, disable it too: both extensions register `task_update`.
 
 ## Choose how Pi works
 
@@ -73,7 +75,7 @@ defaultContext: fresh
 Read the file named in the task and summarize it in three bullets. Do not modify files.
 ```
 
-Type `/subagents`, pick `reader`, and enter `Summarize README.md` (or name another file). You can also ask Pi in chat: “Use the `reader` subagent to summarize `README.md`.”
+Type `/subagents`, pick `reader`, and enter `Summarize README.md` (or name another file). From chat, Pi uses `subagent({ tasks: [{ agent: "reader", task: "Summarize README.md" }] })`. Add entries to the same list for independent jobs.
 
 ### Run a workflow
 
@@ -87,7 +89,7 @@ export const meta = {
   tools: ["read"],
 };
 
-const result = await activity("read", { path: args?.path ?? "README.md" });
+const result = await tools.read({ path: args?.path ?? "README.md" });
 return result.content[0]?.text.slice(0, 200);
 ```
 

@@ -3,10 +3,11 @@ import { parse } from "acorn";
 import { WORKFLOW_AGENT_LIMIT } from "./agent-scheduler.ts";
 import { workflowJson, WORKFLOW_JOURNAL_RECORD_BYTES as maxBytes } from "./journal-json.ts";
 import { parseWorkflow, wrapWorkflow } from "./script.ts";
+import { WORKFLOW_SUBAGENT } from "./tool-api.ts";
 
 export const MAX_DRAFT_BYTES = 16 * 1024;
-const limits = Object.freeze({ read: { calls: 32, pending: 8 }, workflow_state: { calls: 256, pending: 1 }, agent: { calls: WORKFLOW_AGENT_LIMIT, pending: WORKFLOW_AGENT_LIMIT },
-  agent_group: { calls: WORKFLOW_AGENT_LIMIT, pending: 1 } });
+const limits = Object.freeze({ read: { calls: 32, pending: 8 }, workflow_state: { calls: 256, pending: 1 },
+  [WORKFLOW_SUBAGENT]: { calls: WORKFLOW_AGENT_LIMIT, pending: WORKFLOW_AGENT_LIMIT } });
 type IsolatedActivity = keyof typeof limits;
 const wallMs = 15_000;
 
@@ -21,7 +22,7 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
   if (Buffer.byteLength(source) > MAX_DRAFT_BYTES) throw new Error("Isolated workflow source exceeds 16 KiB.");
   const { meta, body } = parseWorkflow(source, filename);
   if (!meta.isolated) throw new Error("Inline drafts must declare isolated: true in meta.");
-  const entry = `(async (args, activity, phase${meta.tools?.includes("workflow_state") ? ", state" : ""}) => { "use strict";\n${body}\n})`;
+  const entry = `(async (args, tools, phase) => { "use strict";\n${body}\n})`;
   try { parse(entry, { ecmaVersion: "latest", sourceType: "script", locations: true }); }
   catch (error) {
     if (error instanceof SyntaxError && "loc" in error) {
@@ -31,11 +32,12 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
     throw error;
   }
   const grants = Object.freeze([...(meta.tools ?? ["read"])]);
-  if (grants.some((tool) => tool !== "agent" && tool !== "read" && tool !== "workflow_state")) throw new Error("Isolated workflows only support read, agent, and workflow_state activities.");
-  if (sequentialAgentsOnly && (!meta.recoverable || grants.length !== 1 || grants[0] !== "agent")) {
-    throw new Error('Edited reruns require recoverable: true and only the "agent" grant.');
+  if (grants.some((tool) => !Object.hasOwn(limits, tool))) throw new Error("Isolated workflows only support read, subagent, and workflow_state.");
+  if (sequentialAgentsOnly && (!meta.recoverable || grants.length !== 1 || grants[0] !== WORKFLOW_SUBAGENT)) {
+    throw new Error('Edited reruns require recoverable: true and only the "subagent" grant.');
   }
-  const runtimeGrants = meta.parallelRelaunch ? ["agent_group"] : grants;
+  const serialError = meta.parallelRelaunch ? "Await each agent group before starting another."
+    : sequentialAgentsOnly ? "Edited reruns must await each agent before starting another." : undefined;
   const compiled = wrapWorkflow(meta, async (args, activity, phase, signal) => {
     signal.throwIfAborted();
     const worker = new Worker(new URL("./isolated-worker.mjs", import.meta.url), {
@@ -44,12 +46,12 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
       env: {}, execArgv: [], stderr: true, stdout: true,
       resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8 },
       workerData: { args: args === undefined ? "null" : workflowJson(args, true), entry, filename,
-        phases: meta.phases, grants: runtimeGrants, maxBytes, limits, recoverable: meta.recoverable === true, sequentialAgentsOnly },
+        phases: meta.phases, grants, maxBytes, limits, recoverable: meta.recoverable === true, serialError },
     });
     let live = true;
     let calls = 0;
     let phases = 0;
-    const byActivity = { read: { calls: 0, pending: 0 }, workflow_state: { calls: 0, pending: 0 }, agent: { calls: 0, pending: 0 }, agent_group: { calls: 0, pending: 0 } };
+    const byActivity = { read: { calls: 0, pending: 0 }, workflow_state: { calls: 0, pending: 0 }, [WORKFLOW_SUBAGENT]: { calls: 0, pending: 0 } };
     const terminal = Promise.withResolvers<unknown>();
     const fail = (error: unknown) => { live = false; terminal.reject(error); };
     const abort = () => fail(signal.reason);
@@ -85,22 +87,20 @@ export function compileIsolatedWorkflow(source: string, filename = "workflow-dra
             phase(msg.title);
             return;
           case "activity": {
-            if (!Object.hasOwn(limits, msg.name) || !runtimeGrants.includes(msg.name) || msg.id !== ++calls) {
+            if (!Object.hasOwn(limits, msg.name) || !grants.includes(msg.name) || msg.id !== ++calls) {
               throw new Error("Invalid or ungranted isolated workflow activity.");
             }
-            if (sequentialAgentsOnly && byActivity.agent.pending) {
-              throw new Error("Edited reruns must await each agent before starting another.");
-            }
+            if (serialError && byActivity[WORKFLOW_SUBAGENT].pending) throw new Error(serialError);
             const limit = limits[msg.name];
             const usage = byActivity[msg.name];
             if (++usage.calls > limit.calls || usage.pending >= limit.pending) throw new Error("Isolated workflow activity limit reached.");
             const input = decode(msg.json);
-            if ((msg.name === "agent" || msg.name === "agent_group") && usage.pending === 0) pauseClock();
+            if (msg.name === WORKFLOW_SUBAGENT && usage.pending === 0) pauseClock();
             usage.pending++;
             const reply = (result: { json: string } | { error: string }) => {
               usage.pending--;
               if (!live) return;
-              if ((msg.name === "agent" || msg.name === "agent_group") && usage.pending === 0) startClock();
+              if (msg.name === WORKFLOW_SUBAGENT && usage.pending === 0) startClock();
               worker.postMessage({ id: msg.id, ...result });
             };
             void activity(msg.name, input).then((value) => {

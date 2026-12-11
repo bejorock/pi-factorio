@@ -225,13 +225,13 @@ export class HubClient {
     });
   }
 
-  readNoteLines(scope: NoteScope, key: string, offset: number, limit: number, identity?: NoteIdentity, signal?: AbortSignal) {
+  readNoteLines(scope: NoteScope, key: string, offset: number, limit: number, signal?: AbortSignal) {
     return this.#request(`${v1}/notes/object/lines`, {
-      query: new URLSearchParams({ scope, key, offset: String(offset), limit: String(limit) }), headers: identity && conditional(identity), signal, statuses: [200],
+      query: new URLSearchParams({ scope, key, offset: String(offset), limit: String(limit) }), signal, statuses: [200],
       decode(text, headers) {
         const page = noteLinesSchema.parse(JSON.parse(text));
-        if (page.key !== key || (identity && page.id !== identity.id)) throw new Error();
-        return checkedLinePage(page, headers, offset, limit, identity?.etag);
+        if (page.key !== key) throw new Error();
+        return checkedLinePage(page, headers, offset, limit);
       },
     });
   }

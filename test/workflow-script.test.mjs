@@ -9,6 +9,7 @@ const header = `export const meta = {
   name: "preflight",
   description: 'Check the plan {then decide}',
   phases: ["Check", "Review"],
+  tools: ["read", "grep"],
 };`;
 
 function capture() {
@@ -23,13 +24,13 @@ function statuses(snapshots) {
 test("script body has top-level await and return; metadata is readable before the body runs", async () => {
   const workflow = compileWorkflow(`// Not a regex-based header: comments, braces and trailing commas work.\n${header}
     phase("Check");
-    const passed = await activity("check", args);
+    const passed = await tools.read({ path: args });
     if (!passed) return { checked: true };
     phase("Review");
-    return { review: await activity("review", args) };
+    return { review: await tools.grep({ pattern: args }) };
   `);
   assert.deepEqual(workflow.meta, {
-    name: "preflight", description: "Check the plan {then decide}", phases: ["Check", "Review"],
+    name: "preflight", description: "Check the plan {then decide}", phases: ["Check", "Review"], tools: ["read", "grep"],
   });
   const calls = [];
   const { snapshots, onProgress } = capture();
@@ -38,7 +39,7 @@ test("script body has top-level await and return; metadata is readable before th
     dispatch: ({ name, input }) => { calls.push([name, input]); return false; },
   });
   assert.deepEqual(result, { status: "completed", value: { checked: true } });
-  assert.deepEqual(calls, [["check", "task"]]);
+  assert.deepEqual(calls, [["read", { path: "task" }]]);
   assert.deepEqual(statuses(snapshots), [
     ["running", "pending", "pending"],
     ["running", "active", "pending"],
@@ -54,7 +55,7 @@ test("ordinary JavaScript control flow, JSON and caught activity errors work in 
     let count = 0;
     while (count < values.length) count++;
     let caught;
-    try { await activity("read", {path: "missing.txt"}); }
+    try { await tools.read({path: "missing.txt"}); }
     catch (error) { caught = error.message; }
     return JSON.stringify({values, count, caught});`;
   for (const workflow of [compileWorkflow(script(false)), compileIsolatedWorkflow(script(true)).compiled]) {
@@ -88,7 +89,7 @@ test("an undeclared phase fails the run with the authored source line", async ()
   const result = await workflow.run(null, { dispatch: unexpected, onProgress });
   assert.equal(result.status, "failed");
   assert.match(result.error.message, /undeclared phase.*Typo/i);
-  assert.match(result.error.stack, /preflight\.workflow\.js:6:/);
+  assert.match(result.error.stack, /preflight\.workflow\.js:7:/);
   assert.deepEqual(statuses(snapshots), [["running", "pending", "pending"], ["failed", "pending", "pending"]]);
 });
 
@@ -105,7 +106,7 @@ test("metadata is literal, unique, and first; invalid scripts fail before execut
     [script('undefined'), /literal array/i],
     [`${header}\nimport "./other.js";`, /imports and exports/i],
     [`${header}\nexport default 2;`, /imports and exports/i],
-    [`${header}\nconst broken = ;`, /bad.workflow.js:6:/i],
+    [`${header}\nconst broken = ;`, /bad.workflow.js:7:/i],
   ]) {
     assert.throws(() => compileWorkflow(source, "bad.workflow.js"), message);
   }
@@ -119,16 +120,17 @@ test("workflow grants are a frozen list of distinct literal tool names", () => {
   for (const [value, pattern] of [
     ['["bash", "bash"]', /duplicate workflow tool/i], ["chooseTools()", /literal array/i],
     ['["*"]', /invalid workflow tool/i], ['["bash", ...extra]', /non-empty string literal/i],
+    ['["agent"]', /was removed.*tools\.subagent/], ['["agent_group"]', /was removed.*tools\.subagent/],
   ]) assert.throws(() => compileWorkflow(source(value)), pattern);
 });
 
 test("agent replay requires explicit literal opt-in on a saved recoverable agent workflow", () => {
   const configured = (extra) => `export const meta = { name: "review", description: "review", ${extra} };`;
-  assert.equal(compileWorkflow(configured('agentReplay: true, recoverable: true, tools: ["agent"]')).meta.agentReplay, true);
-  assert.equal(compileWorkflow(configured('recoverable: true, tools: ["agent"]')).meta.agentReplay, undefined);
-  assert.throws(() => compileWorkflow(configured('agentReplay: true, tools: ["agent"]')), /requires a saved, recoverable/);
-  assert.throws(() => compileWorkflow(configured('agentReplay: true, recoverable: true')), /"agent" grant/);
-  assert.throws(() => compileWorkflow(configured('agentReplay: "yes", recoverable: true, tools: ["agent"]')), /boolean literal/);
+  assert.equal(compileWorkflow(configured('agentReplay: true, recoverable: true, tools: ["subagent"]')).meta.agentReplay, true);
+  assert.equal(compileWorkflow(configured('recoverable: true, tools: ["subagent"]')).meta.agentReplay, undefined);
+  assert.throws(() => compileWorkflow(configured('agentReplay: true, tools: ["subagent"]')), /requires a saved, recoverable/);
+  assert.throws(() => compileWorkflow(configured('agentReplay: true, recoverable: true')), /"subagent" grant/);
+  assert.throws(() => compileWorkflow(configured('agentReplay: "yes", recoverable: true, tools: ["subagent"]')), /boolean literal/);
 });
 
 test("a script may omit phases, and observer failures do not affect the run", async () => {
@@ -164,7 +166,7 @@ test("progress is per run, closes with the script, and reports cancellation only
   const workflow = compileWorkflow(`${header}
     phase(args.title);
     args.capture?.(phase);
-    return await activity("job", null);
+    return await tools.read({ path: "fixture.txt" });
   `);
   const controller = new AbortController();
   const { promise: cleanup, resolve } = Promise.withResolvers();

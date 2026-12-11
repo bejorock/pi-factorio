@@ -55,22 +55,22 @@ function harness(cwd, run, grants = [], toolOverrides = {}, disabled = []) {
     executeTool: async (...args) => { nested.push(args); return { result: { content: [], details: { normal: true } }, isError: false }; },
   };
   const submit = (input, signal) => tools.get("subagent").execute("run-1", input, signal, undefined, ctx);
-  const call = (agent, signal) => submit({ agent, task: "A task" }, signal);
+  const call = (agent, signal) => submit({ tasks: [{ agent, task: "A task" }] }, signal);
   const control = (name, input, signal, owner = ctx) => tools.get(name).execute(name, input, signal, undefined, owner);
   return { tools, commands, nested, ctx, call, submit, control, reload: () => hooks.get("session_shutdown")() };
 }
 
-test("basic delegation exposes only two required fields and runs a locked profile unchanged", async (t) => {
+test("one launcher requires only agent and task per entry and runs a locked profile unchanged", async (t) => {
   const { cwd, define } = await project(t);
   await define("project", "reader", definition("reader", "Read only", "[read]").replace("\ntools:", "\nallowOverride: false\ntools:"));
   const launches = [];
   const h = harness(cwd, async (options) => { launches.push(options); return { status: "completed", text: "RESULT" }; });
-  const schema = h.tools.get("subagent_run").parameters;
-  assert.deepEqual(Object.keys(schema.properties), ["agent", "task"]);
-  assert.deepEqual(schema.required, ["agent", "task"]);
+  const schema = h.tools.get("subagent").parameters;
+  assert.equal(h.tools.has("subagent_run"), false);
+  assert.deepEqual(schema.required, ["tasks"]);
+  assert.deepEqual(schema.properties.tasks.items.required, ["agent", "task"]);
   assert.equal(schema.additionalProperties, false);
-  assert.equal(h.tools.get("subagent").exposure, "codemode");
-  const result = await h.control("subagent_run", { agent: "reader", task: "Read a fixture" });
+  const result = await h.submit({ tasks: [{ agent: "reader", task: "Read a fixture" }] });
   assert.equal(result.content[0].text, "RESULT");
   assert.deepEqual(launches.map(({ task, localTools }) => [task, localTools]), [["Read a fixture", ["read"]]]);
 });
@@ -108,17 +108,20 @@ test("direct command runs fresh without a model-issued parent call and cancels v
   assert.deepEqual(h.nested, []);
 });
 
-test("skill names keep the legacy read requirement and inert fields do not read files", async (t) => {
+test("only skills is accepted; named skills still require read and inert fields do not read files", async (t) => {
   const { cwd, define } = await project(t);
   const yaml = (name, config, tools = "[]") => definition(name, "Fixture", tools).replace("\n---\nReturn", `\n${config}\n---\nReturn`);
-  await define("project", "blocked", yaml("blocked", "skill: fixture"));
-  await define("project", "compatible", yaml("compatible", "skills: []\nskill: ignored\nskillPath: /not/read\ndefaultReads: /not/read\nmemory: { scope: project, path: missing.md }"));
+  await define("project", "blocked", yaml("blocked", "skills: [fixture]"));
+  await define("project", "legacy", yaml("legacy", "skill: fixture"));
+  await define("project", "compatible", yaml("compatible", "skills: []\nskillPath: /not/read\ndefaultReads: /not/read\nmemory: { scope: project, path: missing.md }"));
   await writeFile(join(cwd, "MEMORY.md"), "PROJECT MEMORY SENT TO CHILD");
   await define("project", "memory", yaml("memory", "memory: { scope: project, path: MEMORY.md }"));
   await define("project", "escape", yaml("escape", "memory: { scope: project, path: ../outside.md }"));
   const launches = [];
   const h = harness(cwd, async (options) => { launches.push(options); return { status: "completed", text: "done" }; });
   assert.match((await h.call("blocked")).content[0].text, /does not grant the native read tool/);
+  assert.match((await h.control("list_agents", {})).content[0].text, /use "skills"/);
+  assert.match((await h.call("legacy")).content[0].text, /No configured subagent named legacy/);
   assert.match((await h.call("escape")).content[0].text, /must stay within its scope/);
   assert.equal((await h.call("compatible")).details.status, "completed");
   assert.equal((await h.call("memory")).details.status, "completed");
@@ -137,10 +140,10 @@ test("attached-only calls reject detachment before any member of the batch start
     return { status: "completed", text: task };
   });
   const task = { agent: "test-attached", task: "First task" };
-  assert.match((await h.submit({ ...task, attachedOnly: true, timeoutMs: 20 })).content[0].text, /cannot set a wait limit/);
+  assert.match((await h.submit({ tasks: [task], attachedOnly: true, timeoutMs: 20 })).content[0].text, /cannot set a wait limit/);
   assert.match((await h.submit({ tasks: [task, { agent: "test-supervised", task: "Second task" }], attachedOnly: true })).content[0].text, /granted ask_supervisor.*attached-only/);
   assert.deepEqual(launches, []);
-  assert.equal((await h.submit({ ...task, attachedOnly: true })).details.status, "completed");
+  assert.equal((await h.submit({ tasks: [task], attachedOnly: true })).details.status, "completed");
   assert.deepEqual(launches, [task.task]);
   assert.deepEqual((await h.control("subagent_wait", { status: true })).details, { runs: [] });
 });
@@ -171,19 +174,19 @@ test("list and run only use the trusted workspace profiles",  async (t) => {
     assert.equal(Object.hasOwn(h.tools.get(name).parameters.properties, "agentScope"), false);
   }
   assert.deepEqual(await list(), ["project:project-helper", "project:reviewer"]);
-  assert.equal((await h.submit(task)).isError, false);
+  assert.equal((await h.submit({ tasks: [task] })).isError, false);
   assert.equal((await h.submit({ tasks: [task, { ...task, agent: "personal-helper" }] })).isError, true);
   assert.deepEqual(launches, [["read"]]);
 
   // An invalid project definition must not silently run a different agent.
   await define("project", "shared", definition("reviewer", "Invalid override", "'read*'"));
-  assert.equal((await h.submit(task)).isError, true);
+  assert.equal((await h.submit({ tasks: [task] })).isError, true);
   assert.equal(launches.length, 1);
 
   h.ctx.isProjectTrusted = () => false;
   assert.deepEqual(await list(), []);
-  assert.equal((await h.submit({ ...task, agent: "project-helper" })).isError, true);
-  assert.equal((await h.submit(task)).isError, true);
+  assert.equal((await h.submit({ tasks: [{ ...task, agent: "project-helper" }] })).isError, true);
+  assert.equal((await h.submit({ tasks: [task] })).isError, true);
   assert.equal(launches.length, 1);
 });
 
@@ -224,7 +227,7 @@ test("per-call overrides replace the model and Markdown body without changing pr
   const launches = [];
   const h = harness(cwd, async (options) => { launches.push(options); return { status: "completed", text: "done" }; });
   const overrides = { model: "provider/other", instructions: "Only review correctness." };
-  assert.notEqual((await h.submit({ agent: "reviewer", task: "Original task", overrides })).isError, true);
+  assert.notEqual((await h.submit({ tasks: [{ agent: "reviewer", task: "Original task", overrides }] })).isError, true);
   assert.notEqual((await h.submit({ tasks: [{ agent: "reviewer", task: "Another task" },
     { agent: "reviewer", task: "New task", overrides: { instructions: "Focus on docs." } }] })).isError, true);
   const [changed, original, instructionsOnly] = launches;
@@ -288,8 +291,8 @@ test("a locked agent rejects overrides before any child in the batch starts", as
   const rejected = await h.submit({ tasks: [{ agent: "open", task: "Good task" }, locked] });
   assert.equal(rejected.isError, true);
   assert.match(rejected.content[0].text, /locked.*allowOverride: false.*Remove `overrides`/);
-  for (const overrides of [null, { instructions: 123 }, { instructions: " " }, { model: "bad value" }, { tools: ["write*"] }, { name: "locked" }, { allowOverride: true }, { configRoot: "/tmp" }, { turnBudget: { maxTurns: "3" } }, { skill: [], skills: [] }]) {
-    const decline = await h.submit({ agent: "open", task: "A task", overrides });
+  for (const overrides of [null, { instructions: 123 }, { instructions: " " }, { model: "bad value" }, { tools: ["write*"] }, { name: "locked" }, { allowOverride: true }, { configRoot: "/tmp" }, { turnBudget: { maxTurns: "3" } }, { skill: [] }, { skill: [], skills: [] }]) {
+    const decline = await h.submit({ tasks: [{ agent: "open", task: "A task", overrides }] });
     assert.equal(decline.isError, true);
     assert.match(decline.content[0].text, /overrides/);
   }
@@ -309,7 +312,7 @@ test("only supported caller tools use the caller dispatcher", async (t) => {
     assert.equal((await parentTools[0].invoke({ value: "hi" }, signal)).result.details.normal, true);
     return { status: "completed", text: "done" };
   }, ["questionnaire", "echo_local"]);
-  assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "list_subagent_instances", "subagent", "subagent_history", "subagent_reply", "subagent_run", "subagent_wait"]);
+  assert.deepEqual([...h.tools.keys()].sort(), ["list_agents", "list_subagent_instances", "subagent", "subagent_history", "subagent_reply", "subagent_wait"]);
   const { historyId, ...mapResult } = (await h.call("factorio-test-map")).details;
   assert.match(historyId, /^[a-f0-9-]{36}$/);
   assert.deepEqual(mapResult, { agent: "factorio-test-map", status: "completed" });
@@ -332,7 +335,7 @@ test("legacy Ask grants follow normal tool availability checks", async (t) => {
   }
   assert.deepEqual(h.nested, []);
   assert.equal(starts, 0);
-  assert.equal((await h.submit({ agent: "old", task: "Migrate the grant", overrides: { tools: ["questionnaire"] } })).isError, false);
+  assert.equal((await h.submit({ tasks: [{ agent: "old", task: "Migrate the grant", overrides: { tools: ["questionnaire"] } }] })).isError, false);
   assert.equal(starts, 1);
 });
 
@@ -348,7 +351,7 @@ test("single and parallel tasks resolve working directories without changing par
     return { status: "completed", text: "done" };
   });
   const task = { agent: "directory-agent", task: "Read the status" };
-  assert.equal((await h.submit({ ...task, cwd: "packages/one" })).isError, false);
+  assert.equal((await h.submit({ tasks: [{ ...task, cwd: "packages/one" }] })).isError, false);
   assert.equal((await h.submit({ tasks: [task, { ...task, cwd: childDir }] })).isError, false);
   assert.deepEqual(launches.map(({ cwd }) => cwd), [await realpath(childDir), cwd, await realpath(childDir)]);
   assert.ok(launches.every(({ parentContext }) => parentContext === undefined));
@@ -478,7 +481,7 @@ test("ask_supervisor is an explicit child grant and a reply resumes under the cu
     return { status: "completed", text: next.result.content[0].text };
   }, ["questionnaire"]);
   assert.equal(h.tools.has("ask_supervisor"), false);
-  assert.equal((await h.submit({ agent: "plain", task: "plain task" })).details.status, "completed");
+  assert.equal((await h.submit({ tasks: [{ agent: "plain", task: "plain task" }] })).details.status, "completed");
   const starter = new AbortController();
   const { details: notice } = await h.call("supervised", starter.signal);
   assert.equal(notice.status, "waiting_for_supervisor");
@@ -486,7 +489,7 @@ test("ask_supervisor is an explicit child grant and a reply resumes under the cu
   const { runId, questionId } = notice;
   starter.abort(); // The initial parent call no longer owns this run.
   assert.deepEqual((await h.control("subagent_wait", { runId })).details, notice);
-  assert.match((await h.call("plain")).content[0].text, /still open/);
+  assert.equal((await h.submit({ tasks: [{ agent: "plain", task: "plain task" }] })).details.status, "completed");
   assert.equal((await h.control("subagent_reply", { runId, questionId: "wrong", answer: "Ignore" })).isError, true);
   assert.equal((await h.control("subagent_reply", { runId, questionId, answer: "Keep it" })).isError, false);
   assert.equal((await h.control("subagent_reply", { runId, questionId, answer: "Duplicate" })).isError, true);
@@ -657,7 +660,7 @@ test("wait limits leave the same child alive and retain detached results until c
   });
   t.after(() => complete.resolve());
   const wait = (params) => h.control("subagent_wait", params);
-  const started = await h.submit({ agent, task: "Long task", timeoutMs: 5 });
+  const started = await h.submit({ tasks: [{ agent, task: "Long task" }], timeoutMs: 5 });
   const { runId } = started.details;
   assert.equal(started.isError, false);
   assert.equal(started.details.status, "wait_timed_out");
@@ -667,7 +670,7 @@ test("wait limits leave the same child alive and retain detached results until c
   assert.deepEqual((await wait({ status: true })).details, { runs: [{ runId, attached: false, resultsReady: false, tasks: [{ agent, taskIndex: 0, status: "running", historyId }] }] });
   assert.deepEqual((await wait({ runId, timeoutMs: 5 })).details, started.details);
   assert.equal(childSignal.aborted, false);
-  assert.equal((await h.call(agent)).isError, true, "cannot overwrite an open run");
+  assert.equal((await wait({ runId, status: true })).details.runs.length, 1, "a timed-out wait does not overwrite an open run");
   assert.equal((await wait({ status: true, cancel: true })).isError, true);
   assert.equal((await wait({ runId: "not-this-run", status: true })).isError, true);
   complete.resolve();
@@ -700,7 +703,7 @@ test("a wait limit does not interrupt a parent tool that is already running", { 
     await toolDone.promise;
     return { result: { content: [], details: { retained: true } }, isError: false };
   };
-  const run = h.submit({ agent, task: "Wait for the parent", timeoutMs: 5 });
+  const run = h.submit({ tasks: [{ agent, task: "Wait for the parent" }], timeoutMs: 5 });
   let returned = false;
   void run.then(() => { returned = true; });
   await started.promise;
@@ -759,11 +762,11 @@ test("invalid wait limits and unavailable rejoin controls fail before launch", a
   const run = async () => { starts++; return { status: "completed", text: "done" }; };
   const h = harness(cwd, run);
   for (const timeoutMs of [0, -1, 1.5, Infinity, 2_147_483_648]) {
-    assert.match((await h.submit({ agent, task: "Do not start", timeoutMs })).content[0].text, /positive integer/);
+    assert.match((await h.submit({ tasks: [{ agent, task: "Do not start" }], timeoutMs })).content[0].text, /positive integer/);
     assert.match((await h.control("subagent_wait", { timeoutMs })).content[0].text, /positive integer/);
   }
   const limited = harness(cwd, run, [], {}, ["subagent_wait"]);
-  assert.match((await limited.submit({ agent, task: "Do not start", timeoutMs: 10 })).content[0].text, /Enable subagent_wait/);
+  assert.match((await limited.submit({ tasks: [{ agent, task: "Do not start" }], timeoutMs: 10 })).content[0].text, /Enable subagent_wait/);
   assert.equal(starts, 0);
 });
 
@@ -783,7 +786,7 @@ test("detached parent-tool requests are cancelled on explicit cancel or shutdown
       assert.equal(signal.aborted, true);
       return { status: "cancelled", text: "cancelled" };
     }, ["questionnaire"]);
-    const { details: { runId } } = await h.submit({ agent, task: "Pause at tool call", timeoutMs: 5 });
+    const { details: { runId } } = await h.submit({ tasks: [{ agent, task: "Pause at tool call" }], timeoutMs: 5 });
     request.resolve();
     await toolQueued.promise;
     assert.equal((await h.control("subagent_wait", { runId, status: true })).details.runs[0].tasks[0].status, "waiting_for_parent_tool");
@@ -812,7 +815,7 @@ test("unavailable and arbitrary dispatch grants fail before launch; shutdown own
   assert.equal(runs, 0);
   const pending = h.call("factorio-test-wait");
   await started.promise;
-  assert.match((await h.call("factorio-test-wait")).content[0].text, /already running/);
+  assert.equal((await h.control("subagent_wait", { status: true })).details.runs.length, 1);
   await h.reload();
   assert.equal((await pending).details.status, "cancelled");
   assert.match((await h.call("factorio-test-wait")).content[0].text, /cancelled/);

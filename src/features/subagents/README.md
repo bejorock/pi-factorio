@@ -1,6 +1,6 @@
 # Standalone subagents
 
-Pi can delegate when a focused investigation, implementation task, or review helps reach the goal. `list_agents` finds matching profiles, and `subagent_run({ agent, task })` runs one profile as configured. Advanced `subagent` handles launch options and batches of up to eight tasks, with at most four live children at once. It stays callable by workflows and Pi codemode, but is not declared to the chat model by default. To expose it directly for a session, run `pi --tools +subagent`. Each child starts a separate Pi session in the parent's working directory by default.
+Pi can delegate when a focused investigation, implementation task, or review helps reach the goal. `list_agents` finds matching profiles. Call `subagent({ tasks: [{ agent, task }] })` for one job, or include up to eight jobs in the same list. Independent calls can overlap; standalone calls share four live worker slots. Each child starts a separate Pi session in the parent's working directory by default.
 
 For direct terminal use, open `/subagents`, pick a profile, and enter a task. The command starts in fresh context and displays the result without a parent-model call. Press Esc to cancel. Profiles with `questionnaire` or `ask_supervisor` require chat delegation because a Pi command cannot dispatch caller tools.
 
@@ -27,12 +27,12 @@ Omit `tools` to use the child Pi’s default selection (`read`, `bash`, `edit`, 
 - `model` selects the child model when no `modelCategory` is active. `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. A thinking suffix in the selected `model` (such as `:high`) takes priority. Omit `thinking` or use `false` to leave Pi’s thinking level unchanged. `fallbackModels` lists up to eight alternate selectors in priority order; omitted or empty means no fallback. Factorio only switches on recognized model failures before any tool call and does not switch when extensions or skills may have loaded (use `extensions: []` to disable inherited extensions), so switching cannot repeat a child action. The child’s deadline covers all attempts.
 - `systemPromptMode` defaults to `append`. `replace` uses the Markdown body instead of Pi’s normal system prompt. A workflow’s structured-output instructions still apply.
 - `allowOverride` defaults to `true`. Set `allowOverride: false` to reject calls that supply `overrides`, even `{}`. A rejected call starts no child and does not retry automatically. The caller can omit `overrides` and still provide any task.
-- Omit `extensions` to let Pi discover personal extensions in the child. `extensions: []` disables that discovery; a nonempty list replaces it. `subagentOnlyExtensions` adds local JavaScript or TypeScript files in either mode. Pi does not automatically approve workspace extensions for the child. Relative paths are based on `.pi/extensions/pi-factorio/`, the parent of `agents/`. Name any custom tool you need in `tools`; the child checks it before sending the model a task. Extension code runs with the child’s OS privileges, including at startup with `tools: []`; only configure trusted code. Workflow recovery does not treat such agents as tool-free.
+- Omit `extensions` to let Pi discover personal extensions in the child. `extensions: []` disables that discovery; a nonempty list replaces it. `subagentOnlyExtensions` adds local JavaScript or TypeScript files in either mode. Pi does not automatically approve workspace extensions for the child. Relative paths are based on `.pi/extensions/pi-factorio/`, the parent of `agents/`. Name any custom tool you need in `tools`; the child waits for startup and gives asynchronously registered tools up to two more seconds to appear before failing without prompting the model. New recoverable workflows record the personal selection before the run and refuse drift during recovery. Extension code runs with the child’s OS privileges, including at startup with `tools: []`; only configure trusted code. Workflow recovery does not treat such agents as tool-free.
 - Agent frontmatter `timeoutMs` is an optional hard deadline for each child process. It is different from the `subagent` and `subagent_wait` arguments named `timeoutMs`, which only stop the caller from waiting.
 - `turnBudget` defaults to `{ maxTurns: 50, graceTurns: 2 }`. If you set `maxTurns` and omit `graceTurns`, it defaults to one. Once the child completes `maxTurns`, further tool calls are blocked; if it cannot finalize within the grace turns, the runner stops it.
 - `toolBudget` is optional. `hard` is required, `soft` sends one wrap-up reminder, and `block` selects which tools are denied after `hard` is exceeded. The default is `[read, grep, find, ls]`; use `"*"` for every tool. `completionGuard: true` adds a prompt reminder, not a test of output quality.
 
-The selected model and its credentials must work in a fresh Pi CLI without loading the parent's extensions. The child starts without prior messages unless you explicitly continue a recorded child transcript. MCP is off unless the profile explicitly selects a server. The child connects only to selected, enabled servers from Pi’s personal `mcp.json` and, for a trusted caller project, `.pi/mcp.json`. Selected tools run directly in the child under Pi’s native dispatcher; no caller proxy, MCP resource tools, or tool discovery are needed. A missing server or tool prevents the child from starting its task. Selecting MCP means the agent is not tool-free for recovery. `inheritProjectContext: true` lets Pi load its usual context files from the configured agent directory and the child working directory’s ancestors. This requires a trusted caller project. The default is false, except for an agent named `delegate`; set `false` to override it. `inheritSkills: true` enables Pi’s native skill discovery; omitted or false disables it. `skills` (or `skill`, its alias) accepts a list or comma-separated names. As in pi-workflow, a nonempty list requires `read` if tools are explicitly listed, but the list does not itself load skill files. `skillPath` and `defaultReads` are parsed for compatibility and do not read files. Optional `memory: { scope: project | user, path: … }` appends UTF-8 text (up to 32 KiB) to the child prompt: project paths are relative to the child directory inside a trusted project, user paths to the home directory. Missing or empty memory files are ignored. Do not store secrets there. It uses the same local Pi model configuration and process environment; model requests can still use the network.
+The selected model and its credentials must work in a fresh Pi CLI without loading the parent's extensions. The child starts without prior messages unless you explicitly continue a recorded child transcript. MCP is off unless the profile explicitly selects a server. The child connects only to selected, enabled servers from Pi’s personal `mcp.json` and, for a trusted caller project, `.pi/mcp.json`. Selected tools run directly in the child under Pi’s native dispatcher; no caller proxy, MCP resource tools, or tool discovery are needed. A missing server or tool prevents the child from starting its task. Selecting MCP means the agent is not tool-free for recovery. `inheritProjectContext: true` lets Pi load its usual context files from the configured agent directory and the child working directory’s ancestors. This requires a trusted caller project. The default is false, except for an agent named `delegate`; set `false` to override it. `inheritSkills: true` enables Pi’s native skill discovery; omitted or false disables it. `skills` accepts a list or comma-separated names. As in pi-workflow, a nonempty list requires `read` if tools are explicitly listed, but the list does not itself load skill files. `skillPath` and `defaultReads` are parsed for compatibility and do not read files. Optional `memory: { scope: project | user, path: … }` appends UTF-8 text (up to 32 KiB) to the child prompt: project paths are relative to the child directory inside a trusted project, user paths to the home directory. Missing or empty memory files are ignored. Do not store secrets there. It uses the same local Pi model configuration and process environment; model requests can still use the network.
 
 ## Choose a model category
 
@@ -51,22 +51,24 @@ A selected category with no mapping or an unknown model fails before launch inst
 
 ```json
 {
-  "agent": "requirements-reviewer",
-  "task": "Review the API against the decisions we just made.",
-  "context": "fork",
-  "cwd": "packages/api"
+  "tasks": [{
+    "agent": "requirements-reviewer",
+    "task": "Review the API against the decisions we just made.",
+    "context": "fork",
+    "cwd": "packages/api"
+  }]
 }
 ```
 
 - **`context`** overrides `defaultContext: fresh | fork` in the agent definition. If neither is set, standalone tasks default to `fork`. Pi asks the parent model once per batch for a bounded summary of the active conversation. Forked children get only that summary, not raw messages, images, tool calls or results, or a session path. With no eligible text or if summarization fails, the child proceeds without a summary. Use `fresh` to avoid the extra request and share no parent conversation. This setting is separate from `inheritProjectContext`.
 - **`cwd`** defaults to the parent directory. Use an existing directory, absolute or relative to the parent. Native tools resolve relative paths and run commands from this child directory. Agent discovery still belongs to the caller. `cwd` does not limit which other directories the child can access.
 
-In parallel mode, set either field on the individual entries in `tasks`. Only opted-in entries receive the summary, and they share one summary request. All directories and tool grants are preflighted before launching any child.
+Set either field on each `tasks` entry. Only opted-in entries receive the summary, and they share one summary request per call. All directories and tool grants are preflighted before launching any child in that call.
 
 ## Override profile settings for one call
 
 ```js
-subagent({
+subagent({ tasks: [{
   agent: "requirements-reviewer",
   task: "Review the login flow.",
   overrides: {
@@ -75,7 +77,7 @@ subagent({
     tools: ["read", "grep"],
     turnBudget: { maxTurns: 8 },
   },
-});
+}] });
 ```
 
 `overrides` can replace any supported frontmatter setting except `name` and `allowOverride`, without editing the profile. Omitted fields keep their profile values. Supplied lists and budget objects replace whole fields, not individual entries. Tool grants, extensions, and memory still have to pass the normal launch checks. See the [frontmatter and override reference](../../../skills/factorio-subagents/references/frontmatter.md#per-call-overrides-not-yaml-properties) for the full contract.
@@ -92,7 +94,7 @@ The child sees granted tools with their real names and parameter schemas. Native
 
 A child granted `subagent` can delegate one task at a time and receives `subagent_reply` and `subagent_wait` for that task. `maxSubagentDepth` can lower the inherited ceiling: the default is 2 (main → child → grandchild), and 0 or 1 prevents the first child from delegating. At the ceiling the delegation tools are not available. Nested tasks start fresh; pass needed context in the task. An `ask_supervisor` question goes to the immediate caller, while `questionnaire` goes to the main Pi UI. Results go back only to the immediate caller.
 
-Nested runs share the enclosing batch's eight-task and four-live-process limits. A request that would exceed either limit fails rather than waiting for a slot held by its own caller. Nested runs cannot detach by timer and are cancelled when their caller exits. A non-recoverable workflow-owned agent can also delegate; see [Workflow agents](../workflow/README.md).
+Standalone nested runs count toward the enclosing batch's eight tasks and the same four live worker slots shared across standalone calls. A nested request that would exceed either limit fails rather than waiting for a slot held by its caller. Nested runs cannot detach by timer and are cancelled when their caller exits. A non-recoverable workflow-owned agent can also delegate; see [Workflow agents](../workflow/README.md).
 
 ## Let a child ask its supervisor
 
@@ -107,17 +109,17 @@ If you restrict the parent's active tools, enable both `subagent_reply` and `sub
 ## Check or rejoin a long run
 
 - **Wait normally:** omit `timeoutMs` from `subagent` and `subagent_wait`. There is no whole-task deadline unless one is set in the agent profile. Separate watchdogs cover startup (15 seconds), model output idle time or recovery (five minutes), a hard cap per model response (20 minutes), and native Bash/PowerShell calls without an explicit timeout (ten minutes). A model stall can get one fresh attempt only with no tool grants, extension/skill loaders, inherited project context, or observed tool calls. Missing, empty, or output-limited responses fail. A stop that cannot confirm cleanup within four seconds reports `unknown` rather than claiming it was safe.
-- **Stop waiting without stopping the child:** set a top-level wait limit in milliseconds, for example `subagent({ agent: "reader", task: "Review the package", timeoutMs: 30000 })`. This starts counting after preflight and any context summary. You can also set `timeoutMs` on `subagent_wait`. If the wait ends first, its result is `wait_timed_out` with the `runId`, not an error. A forwarded tool already in progress (such as `questionnaire`) is allowed to finish before detaching, so this is not a hard wall-clock limit.
-- **Check progress:** `subagent_wait({ status: true })` shows the open run ID and per-task state, including queued work, supervisor waits, and whether results are ready. Add `runId` to check a specific run. Status does not rejoin, deliver replies, or consume results.
+- **Stop waiting without stopping the child:** set a top-level wait limit in milliseconds, for example `subagent({ tasks: [{ agent: "reader", task: "Review the package" }], timeoutMs: 30000 })`. This starts counting after preflight and any context summary. You can also set `timeoutMs` on `subagent_wait`. If the wait ends first, its result is `wait_timed_out` with the `runId`, not an error. A forwarded tool already in progress (such as `questionnaire`) is allowed to finish before detaching, so this is not a hard wall-clock limit.
+- **Check progress:** `subagent_wait({ status: true })` shows open run IDs and per-task state, including queued work, supervisor waits, and whether results are ready. Add `runId` to check a specific run. Status does not rejoin, deliver replies, or consume results.
 - **Collect or cancel:** `subagent_wait({ runId })` rejoins the same run; `subagent_wait({ runId, cancel: true })` instead stops any unfinished work. While detached, live children can keep making model calls and using native tools, but new caller-session requests and unstarted batch tasks wait for a rejoin. Rejoin rather than polling if a child is `waiting_for_parent_tool`.
 
-Only one run or batch can be open per parent session. Completed detached results occupy that slot until collected. Open runs, live process IDs, pending questions, and `subagent_wait` handles are in memory and cannot be reattached after Pi exits.
+Several runs can be open. When detached runs hold all worker slots, an otherwise queued call can return `waiting_for_admission` with `waitingFor` run IDs. Rejoin or cancel those runs, then collect the queued run without resubmitting its tasks. Open runs and pending questions are in memory and cannot be reattached after Pi exits.
 
 ## Record and continue a child
 
 Standalone runs always record their child Pi sessions under `.pi/extensions/pi-factorio/runs/subagents/<historyId>/`, even if the caller uses `--no-session`. A per-task `cwd` changes where the child works, not where its transcript lives. `subagent_history({})` lists recent IDs, outcomes, and relative storage directories from any Pi session started in that workspace.
 
-Ask Pi to continue an eligible run with `subagent({ agent, task: "New instruction", continueFrom: "…" })`. This starts a **new** process with a copy of the child transcript and a new history ID. It does not rerun the original task or modify the original transcript. Effective settings and child `cwd` must match. Unconfirmed tool-enabled attempts and explicit `unknown` outcomes cannot continue. An interrupted tool-free child can continue only if its previous owner is gone and there is a usable transcript.
+Ask Pi to continue an eligible run with `subagent({ tasks: [{ agent, task: "New instruction" }], continueFrom: "…" })`. This starts a **new** process with a copy of the child transcript and a new history ID. It does not rerun the original task or modify the original transcript. Effective settings and child `cwd` must match. Unconfirmed tool-enabled attempts and explicit `unknown` outcomes cannot continue. An interrupted tool-free child can continue only if its previous owner is gone and there is a usable transcript.
 
 Transcripts retain prompts and tool outputs; the history tool only shows metadata. Continuation reads at most 16 MiB. Workspace recordings are not automatically pruned or removed when the caller session is deleted. Never share a writable Pi session between processes.
 
@@ -125,7 +127,7 @@ Transcripts retain prompts and tool outputs; the history tool only shows metadat
 
 Run `/subagent-instances` in Pi to browse saved conversations in the current trusted workspace, or ask the main agent to call `list_subagent_instances({})`. Both list the instance name, bound profile, and child working directory for standalone and workflow sessions. The list and model tool show only metadata. In the terminal press **`T`** on a named instance to open the saved conversation read-only. Browsing doesn't start children or check whether a session is idle or can be reopened. `list_agents({})` lists profiles, not conversations.
 
-Call `subagent({ agent: "worker", instance: "bob", task: "Review the parser changes" })`, then use the same `agent` and `instance` for Bob's next task. Factorio opens Bob's existing **Pi session** in a new process. Nothing runs between calls. `context: "fork"` (or the profile default) only applies when Bob first gets a session; later calls do not inject caller context again.
+Call `subagent({ tasks: [{ agent: "worker", instance: "bob", task: "Review the parser changes" }] })`, then use the same `agent` and `instance` for Bob's next task. Factorio opens Bob's existing **Pi session** in a new process. Nothing runs between calls. `context: "fork"` (or the profile default) only applies when Bob first gets a session; later calls do not inject caller context again.
 
 - Names are workspace-local, 1–64 characters: lowercase ASCII letters, digits, `_`, or `-`, starting with a letter or digit. A name is bound to its effective profile and working directory. Use the same settings or choose a different name.
 - Set `instance` per entry in a mixed batch. Calls for one name queue FIFO across Pi processes; a waiting task does not take a child slot. Other names and unnamed children can run while it waits. Queued work belongs to the live caller, not an offline job queue.
@@ -137,7 +139,7 @@ For both standalone and Workflow children, `FACTORIO_SUBAGENT_GENERATION_TIMEOUT
 
 ## Run independent tasks together
 
-Use `{ "agent": "reader", "task": "Summarize the README" }` for one task, or submit a `tasks` array instead:
+Use the same `tasks` array for one task or several independent tasks:
 
 ```json
 {
@@ -150,8 +152,6 @@ Use `{ "agent": "reader", "task": "Summarize the README" }` for one task, or sub
 
 A batch validates every agent and tool grant before any child starts. Ready tasks start in input order as slots open; waiting named instances do not block later ready tasks. Results stay in input order as `details.results` entries with `{ agent, status, text }`. An ordinary child failure does not stop its siblings. An `unknown` cleanup outcome stops the batch from admitting more work. Cancelling the batch stops live children and marks queued tasks cancelled without launching them. Different working directories do not sandbox tasks, so avoid parallel writes to the same files.
 
-If more than one child calls `questionnaire`, the parent shows one dialog at a time in request order. Esc dismisses the visible questionnaire and returns cancellation to that child only. Cancelling the `subagent` call or shutting down the parent cancels all its active children and their queued questions.
+If more than one child calls `questionnaire`, the parent shows one dialog at a time in request order. Esc dismisses the visible questionnaire and returns cancellation to that child only. Cancelling a `subagent` call stops only its children and their queued questions. Shutting down the parent stops all its runs.
 
 Each child can make up to 64 calls to the caller and has its own private connection, separate from the public event bus. No prompt/answer files or reconnect support are used. Cancellation cannot undo actions a tool already took.
-
-Workflow and teams can later consume standalone runner behavior. Scheduling and graph state do not belong here.

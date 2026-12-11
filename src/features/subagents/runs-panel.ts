@@ -9,15 +9,10 @@ import { showTranscript } from "../../core/transcript-panel.ts";
 import { workspaceRunId, workspaceRuns } from "../../core/workspace-storage.ts";
 import { listSubagentHistory } from "./history.ts";
 
-type LiveRun = {
-  runId: string;
-  attached: boolean;
-  resultsReady: boolean;
-  tasks: { agent: string; taskIndex: number; status: string; model?: string; instance?: string; historyId?: string }[];
-};
+import type { LiveRun } from "./supervisor.ts";
 
 /** Standalone runs only. Viewing a transcript is explicit and cannot dispatch work. */
-export function registerSubagentRuns(pi: ExtensionAPI, liveRun: (cwd: string) => LiveRun | undefined) {
+export function registerSubagentRuns(pi: ExtensionAPI, liveRuns: (cwd: string) => readonly LiveRun[]) {
   let close: (() => void) | undefined;
   let opening = false;
   let stopped = false;
@@ -40,12 +35,14 @@ export function registerSubagentRuns(pi: ExtensionAPI, liveRun: (cwd: string) =>
         await ctx.ui.custom<void>((tui, theme, keys, done) => {
           close = () => done();
           const lifetime = new AbortController();
-          let live = liveRun(ctx.cwd);
+          let live = liveRuns(ctx.cwd);
           let history = listSubagentHistory(ctx);
           const rows = () => {
-            const openIds = new Set(live?.tasks.map((task) => task.historyId));
+            const openIds = new Set(live.flatMap(({ tasks }) => tasks.map(({ historyId }) => historyId)));
             return [
-              ...(live?.tasks.map(({ historyId, taskIndex, ...row }) => ({ ...row, key: historyId ?? `${live!.runId}:${taskIndex}`, historyId, live: true as const })) ?? []),
+              ...live.flatMap(({ tasks, runId, resultsReady, attached }) => tasks.map(({ historyId, taskIndex, ...row }) => ({
+                ...row, key: historyId ?? `${runId}:${taskIndex}`, historyId, runId, resultsReady, attached, live: true as const,
+              }))),
               ...history.filter(({ id }) => !openIds.has(id)).map(({ id, ...row }) => ({ ...row, key: id, historyId: id, live: false as const })),
             ];
           };
@@ -53,9 +50,9 @@ export function registerSubagentRuns(pi: ExtensionAPI, liveRun: (cwd: string) =>
           let detail = false;
           const current = () => { const all = rows(); return all.find(({ key }) => key === selected) ?? all[0]; };
           const timer = setInterval(() => {
-            const next = liveRun(ctx.cwd);
+            const next = liveRuns(ctx.cwd);
             if (JSON.stringify(next) === JSON.stringify(live)) return;
-            if (next?.runId !== live?.runId) history = listSubagentHistory(ctx);
+            if (next.length !== live.length || next.some(({ runId }, i) => live[i]?.runId !== runId)) history = listSubagentHistory(ctx);
             live = next;
             tui.requestRender();
           }, 250);
@@ -82,7 +79,7 @@ export function registerSubagentRuns(pi: ExtensionAPI, liveRun: (cwd: string) =>
                 const label = (name: string, value: string) => panelLabel(theme, name, value);
                 const body = [theme.bold(text(row.agent)), label("Status:", coloredStatus(row)), label("Model:", text(row.model ?? "Not recorded"))];
                 if (row.instance) body.push(label("Instance:", text(row.instance)));
-                if (row.live && live) body.push(label("Open batch:", `${text(live.runId)} · ${live.resultsReady ? "results ready" : live.attached ? "attached" : "detached"}`));
+                if (row.live) body.push(label("Open batch:", `${text(row.runId)} · ${row.resultsReady ? "results ready" : row.attached ? "attached" : "detached"}`));
                 if (row.historyId) body.push(label("History ID:", text(row.historyId)));
                 if (!row.live && row.continuationOf) body.push(label("Continued from:", text(row.continuationOf)));
                 const lines = body.flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width - 4)));

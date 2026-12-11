@@ -6,7 +6,11 @@ import { resolveProfileOverrides } from "../subagents/prepare.ts";
 export type OverrideDiagnostic = { code: "override"; severity: "warning" | "error"; message: string; line?: number; column?: number };
 const dynamic = Symbol("not a static JSON value");
 type StaticJson = null | boolean | number | string | StaticJson[] | { [key: string]: StaticJson };
-const kinds = new Set(["agent", "agent_group", "subagent"]);
+function directToolMember(node: AnyNode): string | undefined {
+  if (node.type !== "MemberExpression" || node.object.type !== "Identifier" || node.object.name !== "tools") return;
+  if (!node.computed && node.property.type === "Identifier") return node.property.name;
+  if (node.computed && node.property.type === "Literal" && typeof node.property.value === "string") return node.property.value;
+}
 
 function children(node: AnyNode): AnyNode[] {
   const result: AnyNode[] = [];
@@ -71,7 +75,7 @@ function literal(node: AnyNode | undefined, depth = 0): StaticJson | typeof dyna
 export async function inspectWorkflowOverrides(statements: readonly AnyNode[], cwd: string, trusted: () => boolean, isolated: boolean, signal?: AbortSignal) {
   const candidates: { node: Node; warningOnly?: string; agent?: string; fields?: string[]; invalidField?: boolean; value?: StaticJson | typeof dynamic; partial?: Record<string, StaticJson> }[] = [];
   let truncated = false;
-  let ambiguousActivity = false;
+  let ambiguousTools = false;
   const add = (candidate: typeof candidates[number]) => {
     if (candidates.length < 24) candidates.push(candidate);
     else truncated = true;
@@ -110,22 +114,18 @@ export async function inspectWorkflowOverrides(statements: readonly AnyNode[], c
   while (stack.length) {
     signal?.throwIfAborted();
     const { node, parent } = stack.pop()!;
-    if (node.type === "Identifier" && node.name === "activity" && !(parent?.type === "CallExpression" && parent.callee === node)
+    if (node.type === "Identifier" && node.name === "tools"
       && !(parent?.type === "MemberExpression" && !parent.computed && parent.property === node)
-      && !(parent?.type === "Property" && !parent.computed && !parent.shorthand && parent.key === node)) ambiguousActivity = true;
-    if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "activity") {
-      const kind = literal(node.arguments[0]);
-      const input = node.arguments[1];
-      if (kind === dynamic) defer(node);
-      else if (typeof kind === "string" && kinds.has(kind) && input) {
-        if (kind === "agent_group") inspectList(input);
-        else if (kind === "subagent" && input.type === "ObjectExpression") {
-          const tasks = field(input, "tasks");
-          if (tasks === dynamic) defer(input);
-          else if (tasks) inspectList(tasks);
-          else inspectTask(input);
-        } else inspectTask(input);
-      }
+      && !(parent?.type === "Property" && !parent.computed && !parent.shorthand && parent.key === node)
+      && !(parent?.type === "MemberExpression" && parent.object === node && directToolMember(parent) !== undefined)) ambiguousTools = true;
+    if (node.type === "MemberExpression" && directToolMember(node) === "subagent" && !(parent?.type === "CallExpression" && parent.callee === node)) ambiguousTools = true;
+    if (node.type === "CallExpression" && directToolMember(node.callee) === "subagent") {
+      const input = node.arguments[0];
+      if (input?.type === "ObjectExpression") {
+        const tasks = field(input, "tasks");
+        if (tasks === dynamic) defer(input);
+        else if (tasks) inspectList(tasks);
+      } else if (input) defer(input);
     }
     const nested = children(node);
     for (let i = nested.length - 1; i >= 0; i--) stack.push({ node: nested[i], parent: node });
@@ -137,12 +137,12 @@ export async function inspectWorkflowOverrides(statements: readonly AnyNode[], c
     diagnostics.push({ code: "override", severity, message: message.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "?").slice(0, 1024),
       ...(loc && { line: loc.line, column: loc.column + 1 }) });
   };
-  const catalog = !ambiguousActivity && candidates.some(({ agent }) => agent)
+  const catalog = !ambiguousTools && candidates.some(({ agent }) => agent)
     ? new Map((await discoverAgents(cwd, trusted())).agents.map((agent) => [agent.name, agent])) : undefined;
   signal?.throwIfAborted();
   for (const { node, warningOnly, agent, fields, value, partial, invalidField } of candidates) {
     if (warningOnly) { report(node, "warning", warningOnly); continue; }
-    if (ambiguousActivity) { report(node, "warning", "The activity binding may be shadowed, changed or aliased; any overrides will be checked at runtime."); continue; }
+    if (ambiguousTools) { report(node, "warning", "The tools binding may be shadowed, changed or aliased; any overrides will be checked at runtime."); continue; }
     const profile = agent ? catalog?.get(agent) : undefined;
     const label = agent ? `Agent ${agent}` : "Computed agent name";
     try {
@@ -158,10 +158,10 @@ export async function inspectWorkflowOverrides(statements: readonly AnyNode[], c
     const deferred = value === dynamic || !profile;
     report(node, "warning", `${label}: overrides supplied${list}. ${deferred ? "Computed values or unresolved profiles are checked at runtime." : "Confirm these changes are intentional; launch checks still apply."}`);
   }
-  if (truncated || (ambiguousActivity && !diagnostics.length)) {
+  if (truncated || (ambiguousTools && !diagnostics.length)) {
     diagnostics.push({ code: "override", severity: "warning", message: truncated
       ? "Override diagnostics limited to 24 sites; remaining calls are checked at runtime."
-      : "The activity binding is used indirectly; overrides passed through aliases or helpers are checked at runtime." });
+      : "The tools binding is used indirectly; overrides passed through aliases or helpers are checked at runtime." });
   }
   return diagnostics;
 }

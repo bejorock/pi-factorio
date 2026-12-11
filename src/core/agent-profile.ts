@@ -45,8 +45,9 @@ function stringList(raw: unknown, field: string): string[] | undefined {
 
 export function parseAgentSettings(raw: Record<string, unknown>): Partial<AgentSettings> {
   const { description, tools, model, modelCategory, fallbackModels, package: group, thinking, systemPromptMode, timeoutMs, maxSubagentDepth,
-    defaultContext, inheritProjectContext, inheritSkills, skill, skills, skillPath, defaultReads, memory, turnBudget, toolBudget,
+    defaultContext, inheritProjectContext, inheritSkills, skills, skillPath, defaultReads, memory, turnBudget, toolBudget,
     completionGuard, extensions, subagentOnlyExtensions } = raw;
+  if (Object.hasOwn(raw, "skill")) throw new Error('The "skill" setting was removed; use "skills".');
   if (description !== undefined && (typeof description !== "string" || !description.trim() || description.length > 500)) throw new Error("Invalid agent description.");
   if (model !== undefined && (typeof model !== "string" || !modelSelector.test(model))) throw new Error("Invalid model selector.");
   const category = modelCategories.find((category) => category === modelCategory);
@@ -91,7 +92,7 @@ export function parseAgentSettings(raw: Record<string, unknown>): Partial<AgentS
     timeoutMs: deadline, maxSubagentDepth: depth, defaultContext, inheritProjectContext: projectContext,
     turnBudget: parseTurnBudget(turnBudget), toolBudget: parseToolBudget(toolBudget),
     completionGuard: completionGuard === undefined ? undefined : guarded, inheritSkills: inheritSkills === undefined ? undefined : skillsInherited,
-    skills: stringList(skills ?? skill, "skills"), skillPath: stringList(skillPath, "skillPath"), defaultReads: stringList(defaultReads, "defaultReads"),
+    skills: stringList(skills, "skills"), skillPath: stringList(skillPath, "skillPath"), defaultReads: stringList(defaultReads, "defaultReads"),
     memory: memorySource, extensions: stringList(extensions, "extensions"), subagentOnlyExtensions: stringList(subagentOnlyExtensions, "subagentOnlyExtensions"),
   };
 }

@@ -6,51 +6,34 @@ import { TOOL_NAME, toolError, type ParentTool } from "../../core/tool-bridge.ts
 import { DELEGATE_TOOL, type ChildCaller, type loadChildPreparation } from "./prepare.ts";
 import type { RunOptions, RunSubagent } from "./runner.ts";
 import { createSubagentBatches, type CallerDispatch } from "./supervisor.ts";
+import { createChildSlots, type ChildSlots } from "./slots.ts";
 
 export const NESTED_TOOL_NAMES = [DELEGATE_TOOL, "subagent_reply", "subagent_wait"] as const;
 const taskSchema = Type.Object({
-  agent: Type.String({ pattern: TOOL_NAME.source }),
-  task: Type.String({ minLength: 1, maxLength: 32_000, description: "Delegated task and any context needed by the child." }),
-  cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4_096 })),
-  context: Type.Optional(Type.Literal("fresh")),
-  overrides: Type.Optional(childOverridesSchema),
+  tasks: Type.Array(Type.Object({
+    agent: Type.String({ pattern: TOOL_NAME.source }),
+    task: Type.String({ minLength: 1, maxLength: 32_000, description: "Delegated task and any context needed by the child." }),
+    cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4_096 })),
+    context: Type.Optional(Type.Literal("fresh")),
+    overrides: Type.Optional(childOverridesSchema),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 1 }),
 }, { additionalProperties: false });
 
-export function createNestedBudget(maxChildren: number, maxLive: number, admit?: () => boolean) {
+export function createNestedBudget(maxChildren: number, maxLive: number, admit?: () => boolean, slots: ChildSlots = createChildSlots(maxLive)) {
   let started = 0;
-  let live = 0;
-  const available = new Set<() => void>();
-  const hold = () => {
-    live++;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      live--;
-      for (const notify of [...available]) notify();
-    };
-  };
   return {
     claim() {
-      // No waiting for a slot occupied by an ancestor that is waiting on us.
-      if (live >= maxLive) throw new Error("Subagent tree concurrency limit reached.");
-      if (started >= maxChildren || (admit && !admit())) throw new Error("Subagent tree launch limit reached.");
-      started++;
-      return hold();
-    },
-    async holdRoot(signal: AbortSignal) {
-      while (live >= maxLive) {
-        signal.throwIfAborted();
-        const { promise, resolve } = Promise.withResolvers<void>();
-        available.add(resolve);
-        const wake = () => resolve();
-        signal.addEventListener("abort", wake, { once: true });
-        try { await promise; }
-        finally { available.delete(resolve); signal.removeEventListener("abort", wake); }
+      // Don't wait behind an ancestor that needs our result to make progress.
+      const release = slots.tryHold();
+      if (!release) throw new Error("Subagent tree concurrency limit reached.");
+      if (started >= maxChildren || (admit && !admit())) {
+        release();
+        throw new Error("Subagent tree launch limit reached.");
       }
-      signal.throwIfAborted();
-      return hold();
+      started++;
+      return release;
     },
+    holdRoot: slots.hold,
   };
 }
 
@@ -67,11 +50,12 @@ export function createNestedCaller(
   let launching = false;
   const tools: ParentTool[] = [{
     name: DELEGATE_TOOL,
-    description: "Delegate one focused task to a configured subagent. Include the relevant context and expected result. If it asks for a decision, answer using subagent_reply and rejoin using subagent_wait.",
+    description: 'Delegate one focused task: { tasks: [{ agent, task }] }. Include the relevant context and expected result. Answer supervisor questions with subagent_reply and rejoin with subagent_wait.',
     parameters: taskSchema,
     async invoke(input, signal) {
-      const args = asRecord(input);
-      if (!args || Object.keys(args).some((key) => !["agent", "task", "cwd", "context", "overrides"].includes(key))) return failure("Invalid nested subagent task.");
+      const envelope = asRecord(input);
+      const args = Array.isArray(envelope?.tasks) && envelope.tasks.length === 1 && Object.keys(envelope).length === 1 ? asRecord(envelope.tasks[0]) : undefined;
+      if (!args || Object.keys(args).some((key) => !["agent", "task", "cwd", "context", "overrides"].includes(key))) return failure("Provide one nested job in tasks: [{ agent, task }].");
       const { agent, task, cwd, context, overrides } = args;
       if (typeof agent !== "string" || !TOOL_NAME.test(agent) || typeof task !== "string" || !task.trim() || task.length > 32_000
         || (context !== undefined && context !== "fresh")
